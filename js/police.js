@@ -11,7 +11,7 @@
    由 police.js 直接写 throttle / steer，目标就是 LKP。
    ============================================================ */
 
-import { G, worldToCell, isDrivable, isRoad, heightAtWorld, hasLineOfSight } from './state.js';
+import { G, worldToCell, isDrivable, isRoad, heightAtWorld, hasLineOfSight, isInViewFrustum } from './state.js';
 import { createVehicle, removeVehicle } from './vehicles.js';
 import { spawnPed, disposePed } from './npc.js';
 import {
@@ -146,8 +146,22 @@ function spawnPoliceCar(pressure, p, lkp, seen) {
   const radius = getSearchRadius() || 20;
   const baseAng = p.inVehicle ? (p.inVehicle.angle || 0) : (p.angle || 0);
 
+  /* 前 20 次尝试避开镜头：车不该当着玩家的面凭空出现 */
+  let hiddenOnly = 20;
+
   for (let attempt = 0; attempt < 60; attempt++) {
     let x, z, ang;
+    if (attempt === 20) {
+      /* 镜头里挑不出来：退一步，直接刷在玩家正后方 120~160 米 */
+      const back = baseAng + Math.PI + randRange(rng, -0.28, 0.28);
+      const d = randRange(rng, 120, 160);
+      const bx = p.x + Math.cos(back) * d;
+      const bz = p.z + Math.sin(back) * d;
+      const bc = worldToCell(bx, bz);
+      if (!isDrivable(bc.cx, bc.cy)) return;      // 背后是江/楼：这一轮不刷
+      placePursuitCar(pressure, heavy, bx, bz, back);
+      return;
+    }
     if (seen) {
       // 看见玩家：刷在前方道路上（GTA 的拦截感）
       ang = baseAng + randRange(rng, -0.5, 0.5);
@@ -164,31 +178,38 @@ function spawnPoliceCar(pressure, p, lkp, seen) {
     const c = worldToCell(x, z);
     if (!isDrivable(c.cx, c.cy)) continue;
     if (attempt < 40 && !isRoad(c.cx, c.cy)) continue;   // 优先刷在路面上
+    // 镜头里看得见就别刷（前 20 次硬性要求；之后放宽，免得永远刷不出来）
+    if (hiddenOnly > 0 && isInViewFrustum(x, z)) { hiddenOnly--; continue; }
 
-    /* 涂装在建网格前就要定好：公安深色，4★ 特警卡车更厚重 */
-    const v = createVehicle(heavy ? 'truck' : 'police', x, z, ang, {
-      faction: 'police',
-      color: heavy ? 0x1b1f2a : 0x14161d,
-      roof: 0x0d0f14,
-    });
-    v.driver = PURSUIT_DRIVER;
-    v.ctrlMode = 'external';
-    v.sirenOn = true;
-    v.aggressive = pressure.ram;
-    v.fireTimer = randRange(rng, 0.8, 1.6);
-    v.y = heightAtWorld(x, z);
-    v.heavy = heavy;
-    /* 3★ 起：警车调得更快（只改这一辆，不动共享的 VEHICLE_TYPES） */
-    if (pressure.fast && !heavy) {
-      v.spec = { ...v.spec, maxSpeed: v.spec.maxSpeed * 1.16, accel: v.spec.accel * 1.18 };
-    }
-    G.vehicles.push(v);
-    /* 新车出动 = 调度台在无线电里派车（限流 4 秒，路上多车时不叠成一片） */
-    if (chatterCd.dispatch <= 0) {
-      say('dispatch');
-      chatterCd.dispatch = 4;
-    }
+    placePursuitCar(pressure, heavy, x, z, ang);
     return;
+  }
+}
+
+/** 真正造车入列（涂装 / 驾驶员 / 火力都在建网格前定好） */
+function placePursuitCar(pressure, heavy, x, z, ang) {
+  /* 涂装在建网格前就要定好：公安深色，4★ 特警卡车更厚重 */
+  const v = createVehicle(heavy ? 'truck' : 'police', x, z, ang, {
+    faction: 'police',
+    color: heavy ? 0x1b1f2a : 0x14161d,
+    roof: 0x0d0f14,
+  });
+  v.driver = PURSUIT_DRIVER;
+  v.ctrlMode = 'external';
+  v.sirenOn = true;
+  v.aggressive = pressure.ram;
+  v.fireTimer = randRange(rng, 0.8, 1.6);
+  v.y = heightAtWorld(x, z);
+  v.heavy = heavy;
+  /* 3★ 起：警车调得更快（只改这一辆，不动共享的 VEHICLE_TYPES） */
+  if (pressure.fast && !heavy) {
+    v.spec = { ...v.spec, maxSpeed: v.spec.maxSpeed * 1.16, accel: v.spec.accel * 1.18 };
+  }
+  G.vehicles.push(v);
+  /* 新车出动 = 调度台在无线电里派车（限流 4 秒，路上多车时不叠成一片） */
+  if (chatterCd.dispatch <= 0) {
+    say('dispatch');
+    chatterCd.dispatch = 4;
   }
 }
 
@@ -231,6 +252,7 @@ function updatePursuitCars(dt, p, pressure, lkp) {
 /**
  * 简易警车驾驶：转向目标、控制速度、卡住时倒车。
  * 只写 throttle / steer / brake，物理仍由 vehicles.js 负责。
+ * // P6.2a: switch to roadnet route when available
  */
 function driveTo(v, target, dt, pressure) {
   const dx = target.x - v.x, dz = target.z - v.z;

@@ -6,7 +6,7 @@ import * as THREE from '../vendor/three.module.js';
 import { G, hasLineOfSight, worldToCell, isDrivable, heightAtWorld } from './state.js';
 import { clamp, randRange } from './core.js';
 import { circleVsOBB } from './physics.js';
-import { addHeat, CRIMES } from './wanted.js';
+import { reportCrime } from './wanted.js';
 
 const BULLET_POOL = 64;
 
@@ -190,8 +190,10 @@ export function damageNpc(npc, dmg, kx = 0, kz = 0) {
     npc.state = 'dead';
     npc.deathFall = 0;
     G.onNpcKilled?.(npc);
-    // 杀人引来通缉
-    if (npc.civilian) addHeat(CRIMES.pedKill);
+    // 杀人引来通缉：要有目击者（警察/路人）才算
+    if (npc.isCop) reportCrime('copKill', npc.x, npc.z);
+    else if (npc.isGuard) reportCrime('guardKill', npc.x, npc.z);
+    else if (npc.civilian) reportCrime('pedKill', npc.x, npc.z);
   }
 }
 
@@ -204,7 +206,7 @@ export function damageVehicle(v, dmg) {
     v.hp = 0;
     v.speed = 0;
     explode(v.x, v.y + 0.8, v.z, 7.5, 95);
-    if (v.isPolice) addHeat(CRIMES.carDestroy);
+    if (v.isPolice) reportCrime('carDestroy', v.x, v.z);
   }
 }
 

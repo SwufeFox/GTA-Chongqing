@@ -19,7 +19,7 @@ import { createPlayer, placePlayer, updatePlayer, updateDriveBy, damagePlayer, r
 import { createVehicle, spawnTraffic, updateVehicle, despawnFarVehicles, resolveVehicleCollisions, removeVehicle } from './vehicles.js';
 import { spawnPed, updatePeds, despawnFarPeds, maintainPedDensity, disposePed } from './npc.js';
 import { initCombat, spawnBullet, updateBullets, updateEffects, damageNpc } from './combat.js';
-import { addHeat, updateWanted, clearWanted, wantedPressure, CRIMES } from './wanted.js';
+import { raiseStars, reportCrime, updateWanted, clearWanted, wantedPressure } from './wanted.js';
 import { updatePolice, clearPursuit } from './police.js';
 import { initPickups, updatePickups } from './pickups.js';
 import { initAtmosphere, updateAtmosphere } from './atmosphere.js';
@@ -490,8 +490,8 @@ const combatCtx = {
     }
     panicTrafficNear(muzzle.x, muzzle.z, 30);
   },
-  /* 扣一次扳机只加一次热度（霰弹的 7 颗弹丸不叠加） */
-  onShotFired: () => { addHeat(8); },
+  /* 扣一次扳机只报一次案（霰弹的 7 颗弹丸不叠加） */
+  onShotFired: (x, z) => { reportCrime('gunshot', x, z); },
   onMelee: (p, w, heavy) => {
     const fx = Math.sin(p.angle), fz = Math.cos(p.angle);
     let best = null, bestScore = 99;
@@ -508,7 +508,7 @@ const combatCtx = {
     if (best) {
       damageNpc(best, heavy ? Math.round(w.dmg * 1.45) : w.dmg, fx, fz);
       G.camShake = Math.max(G.camShake || 0, heavy ? 0.16 : 0.08);
-      addHeat(CRIMES.pedHit);
+      reportCrime('pedKill', best.x, best.z);
     }
   },
   onEnterVehicle: (v) => {
@@ -814,7 +814,7 @@ function presentChoice(spec, done) {
         G.choices[spec.key] = opt.id;
         const eff = opt.effect || {};
         if (eff.expose) G.choices.expose = (G.choices.expose || 0) + eff.expose;
-        if (eff.heat) addHeat(eff.heat);
+        if (eff.heat) raiseStars(1);
         if (eff.toast) showToast(eff.toast[0], eff.toast[1], 3.2);
         Audio?.sfx('ui');
         UI.choice.classList.add('hidden');

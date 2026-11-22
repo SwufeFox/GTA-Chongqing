@@ -9,6 +9,7 @@
 
 import * as THREE from '../vendor/three.module.js';
 import { MAP_W, MAP_H, CELL, DISTRICTS, LANDMARKS, START_CELL, cellToWorld } from './mapdata.js';
+import { DAY, DUSK, NIGHT, BLOOM, EXPOSURE, NEON_SHARE, WINDOW_NIGHT, LAMP } from './art/palette.js';
 
 // 静态网格按世界格分块，兼顾视锥裁剪和绘制次数。
 const CHUNK_CELLS = 30;
@@ -257,7 +258,9 @@ function makeFacadeTextures(style) {
     // 4×4 真实尺度楼层窗格（配合 applyFacadeUV span = tile * 4 = 12.8m，每层严格 3.2m）
     const N = 4;
     const cell = S / N;
-    const litRate = variant ? 0.22 : 0.28;
+    // 每层 4×4 窗格：夜里亮灯比例取自 palette 的 WINDOW_NIGHT（0.40），
+    // 住宅立面（wall2）比写字楼略低，幕墙略高，但都以它为准绳。
+    const litRate = variant ? WINDOW_NIGHT * 0.55 : WINDOW_NIGHT * 0.72;
     for (let gy = 0; gy < N; gy++) {
         for (let gx = 0; gx < N; gx++) {
             const ox = gx * cell;
@@ -273,7 +276,7 @@ function makeFacadeTextures(style) {
                 cd.fillRect(ox + cell - 5, oy, 5, cell);
                 cd.fillStyle = '#8fa4ba';
                 cd.fillRect(ox + cell * 0.5 - 1.5, oy + 4, 3, cell - 11);
-                if (rng() < 0.30) {
+                if (rng() < WINDOW_NIGHT * 0.75) {
                     const col = CYBER_WINDOW_COLORS[Math.floor(rng() * CYBER_WINDOW_COLORS.length)];
                     const blind = rng() < 0.45;
                     const winH = blind ? (cell - 12) * 0.68 : (cell - 10);
@@ -1129,19 +1132,41 @@ function neonSignGeo(textIndex, w, h, x, y, z, rotY, colorHex, layout) {
 
 /* ------------------------------------------------------------
    昼夜关键帧
+   ------------------------------------------------------------
+   9 行等距表（t = 0 / 5 / 6.6 / 9 / 15 / 18.2 / 19.6 / 21 / 24），
+   相邻行之间线性插值。颜色全部来自 art/palette.js 的三套调色板，
+   这里只负责「几点用哪套、多亮、多少霓虹」。
    ------------------------------------------------------------ */
 
+/** 把调色板展开成一行关键帧 */
+function paletteRow(t, pal, { sun, neon, amb, stars }) {
+    return {
+        t,
+        amb,
+        sun,
+        sunCol: pal.sun,
+        hemiSky: pal.hemiSky,
+        hemiGnd: pal.hemiGnd,
+        fog: pal.fog,
+        fogD: pal.fogD,
+        skyTop: pal.skyTop,
+        skyMid: pal.skyMid,
+        skyHor: pal.skyHor,
+        neon,
+        stars,
+    };
+}
+
 const DAY_KEYS = [
-    // 霓虹雨夜/赛博山城核心时段：平衡夜间可读性与雨夜湿地霓虹反光
-    { t: 0,    amb: 0.72, sun: 0.48, sunCol: '#9eb8ff', hemiSky: '#524c90', hemiGnd: '#25223a', fog: '#14182c', fogD: 0.00155, skyTop: '#0b0e24', skyMid: '#261c4e', skyHor: '#74366b', neon: 1.0,  stars: 0.95 },
-    { t: 5,    amb: 0.72, sun: 0.48, sunCol: '#a4bcff', hemiSky: '#565094', hemiGnd: '#26233d', fog: '#161a30', fogD: 0.00155, skyTop: '#0e1129', skyMid: '#2d2156', skyHor: '#823f72', neon: 1.0,  stars: 0.90 },
-    { t: 7,    amb: 0.85, sun: 1.55, sunCol: '#ffb884', hemiSky: '#b08fb0', hemiGnd: '#544a48', fog: '#8c96b2', fogD: 0.00150, skyTop: '#31265c', skyMid: '#8a5274', skyHor: '#f29564', neon: 0.52, stars: 0.12 },
-    { t: 9,    amb: 1.05, sun: 2.45, sunCol: '#fff2da', hemiSky: '#a8cbe8', hemiGnd: '#57524a', fog: '#aec2d8', fogD: 0.00105, skyTop: '#3a6fb0', skyMid: '#8fc0e8', skyHor: '#dceaf5', neon: 0.08, stars: 0.0 },
-    { t: 17,   amb: 1.02, sun: 2.35, sunCol: '#ffeed0', hemiSky: '#accbe6', hemiGnd: '#58524a', fog: '#b2c5da', fogD: 0.00110, skyTop: '#3a6fb0', skyMid: '#8fc0e8', skyHor: '#dceaf5', neon: 0.15, stars: 0.0 },
-    { t: 18.5, amb: 0.86, sun: 1.45, sunCol: '#ff905a', hemiSky: '#ba6c96', hemiGnd: '#4e3946', fog: '#6c4f74', fogD: 0.00150, skyTop: '#381652', skyMid: '#923564', skyHor: '#ff7a52', neon: 0.72, stars: 0.25 },
-    { t: 19.5, amb: 0.74, sun: 0.72, sunCol: '#ff7890', hemiSky: '#6e4a88', hemiGnd: '#2f223b', fog: '#242040', fogD: 0.00160, skyTop: '#160f36', skyMid: '#46225a', skyHor: '#bf4676', neon: 0.94, stars: 0.65 },
-    { t: 21,   amb: 0.72, sun: 0.48, sunCol: '#9eb8ff', hemiSky: '#524c90', hemiGnd: '#25223a', fog: '#14182c', fogD: 0.00155, skyTop: '#0b0e24', skyMid: '#261c4e', skyHor: '#74366b', neon: 1.0,  stars: 0.95 },
-    { t: 24,   amb: 0.72, sun: 0.48, sunCol: '#9eb8ff', hemiSky: '#524c90', hemiGnd: '#25223a', fog: '#14182c', fogD: 0.00155, skyTop: '#0b0e24', skyMid: '#261c4e', skyHor: '#74366b', neon: 1.0,  stars: 0.95 },
+    paletteRow(0, NIGHT, { sun: 0.06, neon: 0.55, amb: 0.72, stars: 0.95 }),   // 深夜
+    paletteRow(5, NIGHT, { sun: 0.10, neon: 0.50, amb: 0.74, stars: 0.88 }),   // 拂晓前
+    paletteRow(6.6, DAY, { sun: 0.90, neon: 0.30, amb: 0.92, stars: 0.10 }),   // 日出（玩家起始时刻）
+    paletteRow(9, DAY, { sun: 2.30, neon: 0.06, amb: 1.05, stars: 0.0 }),      // 上午
+    paletteRow(15, DAY, { sun: 2.35, neon: 0.05, amb: 1.06, stars: 0.0 }),     // 下午
+    paletteRow(18.2, DUSK, { sun: 1.10, neon: 0.28, amb: 0.88, stars: 0.0 }),  // 日落
+    paletteRow(19.6, DUSK, { sun: 0.30, neon: 0.45, amb: 0.78, stars: 0.35 }), // 蓝调
+    paletteRow(21, NIGHT, { sun: 0.08, neon: 0.55, amb: 0.72, stars: 0.92 }),  // 入夜
+    paletteRow(24, NIGHT, { sun: 0.06, neon: 0.55, amb: 0.72, stars: 0.95 }),  // 回到深夜
 ];
 
 const _colA = new THREE.Color();
@@ -1251,6 +1276,14 @@ function landmarkBuilder(x, z, colliders, extra, baseY) {
 }
 
 /** 各式地标：返回 { tick(t, night) } 供动画使用 */
+/** 构建器支持的 18 种地标 kind —— 必须与 mapdata.js 的 LANDMARKS.kind 集合完全一致。
+ *  _smoke.mjs 会断言两者相等，防止「数据加了地标、渲染没实现」的静默缺楼。 */
+export const LANDMARK_KINDS = [
+    'wugong', 'ropeway', 'radio', 'transmitter', 'hq', 'studio',
+    'police', 'hospital', 'market', 'safehouse', 'club', 'hangar',
+    'apartment', 'gates', 'archive', 'depot', 'coastguard', 'press',
+];
+
 function buildLandmarkShape(kind, lm, colliders, extra) {
     const gy = lm.gy || 0;
     const b = landmarkBuilder(lm.x, lm.z, colliders, extra, gy);
@@ -1488,30 +1521,6 @@ function buildLandmarkShape(kind, lm, colliders, extra) {
             b.collider(14.8, -6, 0.4, 0.4, 12);
             break;
         }
-        case 'seawall': {
-            // 横跨水面的混凝土闸门 + 警示灯
-            b.box(4.5, 14, 4.5, -17, 7, 0, '#9aa0a6');
-            b.box(4.5, 14, 4.5, 17, 7, 0, '#9aa0a6');
-            b.box(40, 3.4, 3.4, 0, 12.6, 0, '#aab0b6');
-            b.box(42, 0.8, 6, 0, 14.6, 0, '#8d949b');
-            for (let i = -1; i <= 1; i++) {
-                b.box(9, 9, 0.8, i * 11, 4.5, 0, '#5f6a72');
-                b.box(9.6, 0.6, 1.4, i * 11, 9.4, 0, '#7c868e');
-            }
-            for (let i = -1; i <= 1; i++) b.cyl(0.5, 0.5, 2, 8, i * 11, 10.6, 0, '#5a636b');
-            b.collider(-17, 0, 2.4, 2.4, 14);
-            b.collider(17, 0, 2.4, 2.4, 14);
-            const warn = new THREE.Mesh(
-                new THREE.SphereGeometry(0.8, 10, 8),
-                new THREE.MeshBasicMaterial({ color: 0xffb020, toneMapped: false })
-            );
-            warn.position.set(lm.x, gy + 15.4, lm.z);
-            extra.extraMeshes.push(warn);
-            tick = (t) => {
-                warn.material.color.setHex((t % 1.6) < 0.8 ? 0xffb020 : 0x3a2405);
-            };
-            break;
-        }
         case 'safehouse': {
             // 洪崖洞巴渝吊脚楼：木撑吊脚底座 + 三层重檐坡顶 + 朱木走廊栏杆 + 满檐金暖灯笼
             for (const [sx, sz] of [[-4.2, -3.6], [4.2, -3.6], [-4.2, 3.6], [4.2, 3.6], [0, -3.6], [0, 3.6]]) {
@@ -1612,67 +1621,6 @@ function buildLandmarkShape(kind, lm, colliders, extra) {
             b.glowBox(2.2, 2.2, 0.25, 0, 2.2, 5.6, '#ffd490');
             b.glowBox(14.0, 0.25, 0.3, 0, 23.5, 7.2, '#3df0ff');
             b.collider(0, 0, 8.8, 6.8, 23.8);
-            break;
-        }
-        case 'tide': {
-            // 七号码头潮位站：两层混凝土小楼 + 屋顶水塔 + 测潮杆
-            b.box(16, 8, 9, 0, 4, 0, '#b7b3a8');
-            b.box(16.8, 0.6, 9.8, 0, 8.3, 0, '#8d8a81');
-            b.box(5, 2.4, 0.5, -4.5, 1.2, 4.8, '#6d6a62');
-            // 屋顶水塔（圆柱 + 四条支腿）
-            b.cyl(2.2, 2.2, 3.4, 12, 4, 11.4, 0, '#8d939a');
-            b.cyl(2.4, 2.4, 0.3, 12, 4, 13.3, 0, '#767c84');
-            for (let i = 0; i < 4; i++) {
-                const a = (i / 4) * Math.PI * 2 + Math.PI / 4;
-                b.box(0.28, 1.9, 0.28, 4 + Math.cos(a) * 1.5, 9.6, Math.sin(a) * 1.5, '#7b818a');
-            }
-            // 测潮杆（红白相间）
-            b.cyl(0.12, 0.14, 7.4, 6, -5.5, 12.2, -2.4, '#c3c7cc');
-            b.cyl(0.16, 0.16, 1.2, 6, -5.5, 15.4, -2.4, '#d9463a');
-            b.cyl(0.16, 0.16, 1.0, 6, -5.5, 14.2, -2.4, '#e8e8e8');
-            // 门灯与侧牌
-            b.glowBox(0.6, 0.5, 0.5, 2.2, 3.3, 4.7, '#ffd08a');
-            b.glowBox(1.8, 1.4, 0.25, -4, 6.2, 4.65, '#ffcf8a');
-            b.sign(0, 2.2, 5.8, 8.2, 4.6, 0, Math.PI / 2, '#7fd8ff');
-            // 通向码头的栈桥
-            b.quad(4, 12, 0, 0.16, 10.5, '#3a352e');
-            b.box(0.3, 0.9, 12, -1.9, 0.55, 10.5, '#4a443b');
-            b.box(0.3, 0.9, 12, 1.9, 0.55, 10.5, '#4a443b');
-            b.collider(0, 0, 8, 4.5, 8.6);
-            break;
-        }
-        case 'pump': {
-            // 三号泵站：钢结构厂房 + 排气管道 + 侧墙风扇
-            b.box(24, 16, 13, 0, 8, 0, '#46525e');
-            b.box(25, 0.7, 14, 0, 16.3, 0, '#39434e');
-            // 正面一排通风窗（夜里亮着）
-            for (let i = 0; i < 4; i++) {
-                b.glowBox(3.4, 1.7, 0.3, -7.5 + i * 5, 6.2, 6.65, '#ffcf82');
-            }
-            // 侧墙三台工业风扇
-            for (let i = 0; i < 3; i++) {
-                const pz = -4 + i * 4;
-                b.cyl(2.3, 2.3, 0.5, 14, -12.2, 10, pz, '#8a9199', { z: Math.PI / 2 });
-                b.cyl(2.9, 2.9, 0.25, 14, -12.6, 10, pz, '#5a626b', { z: Math.PI / 2 });
-            }
-            // 屋顶四根排气管道（含弯头）
-            for (let i = 0; i < 4; i++) {
-                const px = -7.5 + i * 5;
-                b.cyl(1, 1, 6, 10, px, 19.6, -3, '#6b7480');
-                b.cyl(1, 1, 3, 10, px, 22.6, -1.6, '#6b7480', { x: Math.PI / 2 });
-            }
-            // 侧面管道与阀门
-            b.cyl(0.6, 0.6, 11, 8, 13.5, 4.5, -2, '#7d858e', { z: Math.PI / 2 });
-            b.cyl(0.6, 0.6, 9, 8, 12.5, 8, -4, '#7d858e', { x: Math.PI / 2 });
-            b.sphere(0.7, 13.5, 4.5, 2.4, '#3fd6c0');
-            b.sphere(0.55, 13.5, 4.5, -0.6, '#3fd6c0');
-            // 钢梯
-            for (let i = 0; i < 9; i++) {
-                b.box(3, 0.22, 0.9, 9.5, 0.9 + i * 1.7, -6 + i * 1.1, '#6f7880');
-            }
-            b.box(0.2, 3.2, 12, 11, 9, -2, '#6f7880', { x: -0.2 });
-            b.collider(0, 0, 12, 6.6, 16.7);
-            b.collider(-7.5, -3, 1.3, 1.3, 22.5);
             break;
         }
         case 'gates': {
@@ -2823,8 +2771,11 @@ export function buildCity(scene, map, opts = {}) {
     const occupied = new Uint8Array(MAP_W * MAP_H);
     let buildingCount = 0;
     let signCount = 0;
+    let neonBuildingCount = 0;
     let palmCount = 0;
     let lampCount = 0;
+    // B8：每栋建筑的 { x, z, h }（世界坐标 + 高度米），供 NBGame.debug.tallest 使用
+    const buildingHeights = [];
 
     const insetOf = (cx, cy) => ({
         l: isRoad(cx - 1, cy) ? 5 : 2,
@@ -2975,6 +2926,7 @@ export function buildCity(scene, map, opts = {}) {
                 occupied[i] = 1;
                 if (cx + 1 < MAP_W) occupied[cy * MAP_W + cx + 1] = 1;
                 buildingCount++;
+                buildingHeights.push({ x: bx, z: bz, h: rowH });
                 continue;
             }
 
@@ -3018,6 +2970,7 @@ export function buildCity(scene, map, opts = {}) {
                 if (cy + 1 < MAP_H) occupied[(cy + 1) * MAP_W + cx] = 1;
                 if (cx + 1 < MAP_W && cy + 1 < MAP_H) occupied[(cy + 1) * MAP_W + cx + 1] = 1;
                 buildingCount++;
+                buildingHeights.push({ x: bx, z: bz, h: shedH });
                 continue;
             }
 
@@ -3066,6 +3019,7 @@ export function buildCity(scene, map, opts = {}) {
                     signCount++;
                 }
                 buildingCount++;
+                buildingHeights.push({ x: bx, z: bz, h });
                 continue;
             }
 
@@ -3137,6 +3091,10 @@ export function buildCity(scene, map, opts = {}) {
             const wallCol = d ? pick(rng, d.wall) : '#9aa0a8';
             const roofCol = d ? d.roof : '#6b6b6b';
             const neonCol = d ? (rng() < 0.5 ? d.neon : d.accent) : '#ff6bd6';
+            // 霓虹招牌只铺在 NEON_SHARE 的楼面上（其余楼只留暖色门灯/橱窗）。
+            // 用 hash01 而不是 rng()：不消耗确定性 PRNG 流，城市布局与之前逐格一致。
+            const neonBuilding = hash01(i * 7 + 9919) < NEON_SHARE;
+            if (neonBuilding) neonBuildingCount++;
 
             // 基底：建筑坐在足迹地表上（最高角为准），低处补基座防止悬空
             const fb = footBase(bx, bz, bw, bd);
@@ -3305,7 +3263,9 @@ export function buildCity(scene, map, opts = {}) {
             colliders.push({ x: bx, z: bz, hw: colHw, hd: colHd, h: baseY + h + tierH + 0.4 });
 
             // 霓虹招牌：0~2 块，高楼贴墙，中低层带悬挑钢架双面伸出人行道上方（港味/山城夜街视觉纵深）
-            const signNum = rng() < 0.28 ? 0 : (rng() < 0.62 ? 1 : 2);
+            // 两个 rng() 无条件消耗，保证 gating 不挪动随机流（城市布局逐格不变）。
+            const signRoll = rng() < 0.28 ? 0 : (rng() < 0.62 ? 1 : 2);
+            const signNum = neonBuilding ? signRoll : 0;
             for (let s = 0; s < signNum; s++) {
                 const vertical = h >= 10;
                 const sw = vertical ? rr(rng, 2.2, 3.4) : rr(rng, 3.0, 5.4);
@@ -3370,6 +3330,8 @@ export function buildCity(scene, map, opts = {}) {
                 pushChunked(propGeos, g);
             }
             buildingCount++;
+            // 塔楼/裙房合计高度（米），供 NBGame.debug.tallest 空间查询
+            buildingHeights.push({ x: bx, z: bz, h: h + tierH });
         }
     }
 
@@ -3576,7 +3538,7 @@ export function buildCity(scene, map, opts = {}) {
     const seaMat = new THREE.MeshStandardMaterial({
         color: 0x16294a, roughness: 0.18, metalness: 0.15,
         normalMap: waterNormal, normalScale: new THREE.Vector2(0.42, 0.42),
-        emissive: 0x0a1428, emissiveIntensity: 1.0,
+        emissive: 0x0a1428, emissiveIntensity: 0,
         envMapIntensity: 0.6,
     });
     ownedMaterials.push(seaMat);
@@ -3788,6 +3750,8 @@ export function buildCity(scene, map, opts = {}) {
     const _dir = _sunDir;
     const _sunColor = new THREE.Color();
     const _fogColor = new THREE.Color();
+    // 路灯色温：LAMP.mix 比例的钠灯，其余 LED —— 唯一真源在 art/palette.js
+    const lampTint = new THREE.Color(LAMP.sodium).lerp(new THREE.Color(LAMP.led), 1 - LAMP.mix);
 
     let dayShadowOk = true;
 
@@ -3846,30 +3810,40 @@ export function buildCity(scene, map, opts = {}) {
         fog.density = k.fogD;
 
         // 窗户、商铺与路灯：大停电时同步压暗，仅留零星应急霓虹与车灯
+        // B7：任何 emissiveIntensity 不得超过当前 k.neon；
+        // A3：白天（k.sun > 1.2）窗灯必须完全熄灭 —— 之前白天楼面泛白就是这里没关。
+        const winK = k.sun > 1.2 ? 0 : k.neon;
         matWall.emissive.setHex(0xffffff);
         matWall2.emissive.setHex(0xffffff);
         matShop.emissive.setHex(0xffffff);
         matGlass.emissive.setHex(0xffffff);
-        matWall.emissiveIntensity = k.neon * 1.15 * gridPow;
-        matWall2.emissiveIntensity = k.neon * 1.05 * gridPow;
-        matShop.emissiveIntensity = (0.25 + k.neon * 1.15) * gridPow;
-        matGlass.emissiveIntensity = k.neon * 0.95 * gridPow;
+        matWall.emissiveIntensity = Math.min(winK, winK * 1.15 * gridPow);
+        matWall2.emissiveIntensity = Math.min(winK, winK * 1.05 * gridPow);
+        matShop.emissiveIntensity = Math.min(winK, (0.25 + winK * 1.15) * gridPow);
+        matGlass.emissiveIntensity = Math.min(winK, winK * 0.95 * gridPow);
 
-        matGround.emissiveIntensity = (0.16 + k.neon * 0.28) * (1 - blackoutMix * 0.78);
+        // 路面 / 地面 / 人行道：白天完全归零，夜里也压在 k.neon 以下。
+        // 之前这里的 0.08~0.16 常量项让白天的沥青泛灰光、雨夜泛光糊在路面上。
+        const groundDay = k.neon < 0.2;
         matGround.emissive.setHex(0x242432);
-        matRoad.emissiveIntensity = (0.08 + k.neon * 0.14) * (1 - blackoutMix * 0.85);
+        matGround.emissiveIntensity = groundDay ? 0 : Math.min(k.neon, k.neon * 0.28 * (1 - blackoutMix * 0.78));
         matRoad.emissive.setHex(0x161826);
-        matSidewalk.emissiveIntensity = (0.14 + k.neon * 0.24) * (1 - blackoutMix * 0.80);
+        matRoad.emissiveIntensity = groundDay ? 0 : Math.min(k.neon, k.neon * 0.14 * (1 - blackoutMix * 0.85));
         matSidewalk.emissive.setHex(0x262634);
+        matSidewalk.emissiveIntensity = groundDay ? 0 : Math.min(k.neon, k.neon * 0.24 * (1 - blackoutMix * 0.80));
+        // 江面自发光也只跟霓虹系数走，白天为 0（否则江面在正午泛紫）
+        seaMat.emissiveIntensity = Math.min(k.neon, k.neon * 0.55 * (1 - blackoutMix * 0.7));
+
         const flicker = 1 + 0.05 * Math.sin(clock * 9.3) + 0.03 * Math.sin(clock * 23.7);
         const signMul = 1 - blackoutMix * 0.72;
         matNeonVGlow.opacity = clamp(k.neon * 0.85 * flicker * signMul, 0, 1);
         matNeonHGlow.opacity = clamp(k.neon * 0.85 * flicker * signMul, 0, 1);
         for (const g of extra.glowOverlays) g.material.opacity = clamp(k.neon * 0.9 * flicker * signMul, 0, 1);
 
-        // 路灯
+        // 路灯：钠灯为主、LED 为辅（配比见 art/palette.js 的 LAMP）
         const lampK = clamp(k.neon * 1.2 * gridPow, 0, 1);
-        matLamp.color.setRGB(1 * lampK, 0.86 * lampK, 0.62 * lampK);
+        const lampC = lampTint;
+        matLamp.color.setRGB(lampC.r * lampK, lampC.g * lampK, lampC.b * lampK);
 
         // 星空 / 日月
         starMat.opacity = k.stars * 0.9;
@@ -3972,14 +3946,19 @@ export function buildCity(scene, map, opts = {}) {
         colliders: colliders,
         roadNetwork: roadNetwork,
         landmarks: landmarks,
+        // B8：塔楼高度表（世界坐标 + 高度米），NBGame.debug.tallest 直接读这张表
+        buildingHeights: buildingHeights,
         randomRoadPoint: randomRoadPoint,
         update: update,
         dispose: dispose,
         setQuality: setQuality,
         setBlackout: (on) => { blackoutTarget = on ? 1 : 0; },
+        // B5：调色板驱动的渲染参数（渲染器/后处理应读这里，不要各自硬编码）
+        render: { exposure: EXPOSURE, bloom: BLOOM },
         // 附加信息，便于其它系统（交通、天气、任务）使用
         stats: {
             buildings: buildingCount,
+            neonBuildings: neonBuildingCount,
             signs: signCount,
             palms: palmCount,
             lamps: lampCount,

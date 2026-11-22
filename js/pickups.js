@@ -110,6 +110,7 @@ export function updatePickups(dt) {
   const p = G.player;
   if (!p) return;
   for (const pk of G.pickups) {
+    if (!pk.kind) continue;              // 街头现金（street.js 的 dropCash）由 updateStreetCash 负责
     if (pk.taken) continue;
     pk.bob += dt * 2.2;
     pk.mesh.rotation.y += dt * 1.6;

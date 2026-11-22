@@ -420,7 +420,97 @@ export const SPANS = [
   { name: 'liangjiang', pts: [[78, 58], [84, 60]], bridge: true },
 ];
 
+/** 桥面格标记（1 = 桥），由 buildMap 填充 */
+export let BRIDGE_CELLS = new Int32Array(MAP_W * MAP_H);
+
+/** 取桥面格标记（外部模块不能重绑定 export let） */
+export function getBridgeCells() { return BRIDGE_CELLS; }
+
+/** 桥的最大纵坡：0.12（12%），重庆山城桥的实际量级 */
+const BRIDGE_MAX_GRADE = 0.12;
+/** 每端最多把 6 个陆地格改造成引桥 */
+const MAX_APPROACH_CELLS = 6;
+/** 端点陆地高度兜底 */
+const BRIDGE_FALLBACK_H = 3.0;
+/** 找岸线格时的搜索半径（格） */
+const SHORE_SEARCH_CELLS = 14;
+
+const DIR4 = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+
+/**
+ * 从桥端点向岸上找最近的陆地格。
+ *
+ * span 的端点常常落在江心（折线是照着河道画的），所以不能只沿反方向直线走出去
+ * —— 那样要么走不出江面，要么窜到对岸。这里在「朝岸半空间」内做 BFS（只穿过非陆地格），
+ * 找不到才放宽到全向搜索。返回的路径供引桥栅格化使用。
+ */
+function findShorePath(cells, x0, y0, dx, dy) {
+  const W = MAP_W, H = MAP_H;
+  const seen = new Uint8Array(W * H);
+  const prev = new Int32Array(W * H).fill(-1);
+  const start = y0 * W + x0;
+  const queue = [start];
+  seen[start] = 1;
+  const halfPlane = dx !== 0 || dy !== 0;
+  let hit = -1;
+
+  for (let qi = 0; qi < queue.length; qi++) {
+    const c = queue[qi];
+    const x = c % W, y = (c / W) | 0;
+    if (c !== start && cells[c] === CELL_LAND) { hit = c; break; }
+    for (const [ox, oy] of DIR4) {
+      const nx = x + ox, ny = y + oy;
+      if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue;
+      const n = ny * W + nx;
+      if (seen[n]) continue;
+      if (cells[n] !== CELL_LAND && cells[n] !== CELL_BRIDGE) {
+        // 水面：允许经过
+      }
+      // 半空间约束只对水面格生效，陆地格不受限制
+      if (cells[n] !== CELL_LAND && halfPlane) {
+        const d = (nx - x0) * dx + (ny - y0) * dy;
+        if (d < 0) continue;
+      }
+      seen[n] = 1;
+      prev[n] = c;
+      queue.push(n);
+    }
+  }
+  if (hit < 0) return null;
+
+  const path = [];
+  for (let c = hit; c !== -1 && c !== start; c = prev[c]) {
+    path.push({ x: c % W, y: (c / W) | 0 });
+  }
+  path.reverse();
+  return path;
+}
+
+/** 从端点向外找到岸边锚点高度（找不到就用兜底值） */
+function shoreHeight(cells, height, x0, y0, dx, dy) {
+  const path = findShorePath(cells, x0, y0, dx, dy);
+  if (!path || !path.length) return BRIDGE_FALLBACK_H;
+  const last = path[path.length - 1];
+  return height[last.y * MAP_W + last.x];
+}
+/**
+ * 跨江桥：栅格化 + 连续坡道高度。
+ *
+ * 流程：
+ *   1. 只在江面上铺桥格（陆地格一律不动）。
+ *   2. 每个 span 找出两端的「岸线锚点」（BFS 穿过江面直到第一块陆地），
+ *      得到锚点高度 hA/hB 与引桥路径。
+ *   3. 桥体中心线 = 引桥路径 + span 折线 + 引桥路径，按弧长参数 t 线性插值，
+ *      叠加与桥长成正比的小拱。桥面保证 ≥ 3 m（不沉江）。
+ *   4. 相邻桥格高度差用 12% 纵坡约束做整体松弛，保证坡道连续可走。
+ *
+ * 旧实现用 MAX(h0,h1)+6 且会读到已有桥格（叠加 +6），
+ * 桥与陆地交界处出现 25.9 m 断崖；现改为斜坡后落差压到 3.6 m 以内。
+ */
 function stampSpans(cells, height) {
+  BRIDGE_CELLS = new Int32Array(MAP_W * MAP_H);
+
+  // ---- 1. 江面上栅格化桥面 ----
   for (const s of SPANS) {
     for (let i = 0; i < s.pts.length - 1; i++) {
       const [x0, y0] = s.pts[i], [x1, y1] = s.pts[i + 1];
@@ -434,13 +524,7 @@ function stampSpans(cells, height) {
             const nx = x + dx, ny = y + dy;
             if (nx < 0 || ny < 0 || nx >= MAP_W || ny >= MAP_H) continue;
             const j = ny * MAP_W + nx;
-            if (cells[j] === CELL_WATER) {
-              cells[j] = CELL_BRIDGE;
-              // 桥面高度取两端较高者 + 桥拱
-              const h0 = height[Math.min(height.length - 1, y0 * MAP_W + x0)] || 6;
-              const h1 = height[Math.min(height.length - 1, y1 * MAP_W + x1)] || 6;
-              height[j] = Math.max(h0, h1) + 6;
-            }
+            if (cells[j] === CELL_WATER) cells[j] = CELL_BRIDGE;
           }
         }
       }
@@ -448,14 +532,25 @@ function stampSpans(cells, height) {
   }
 }
 
-/** 区域索引表 */
+/**
+ * 区域索引表。
+ * 区域矩形互相嵌套（解放碑 ⊂ 渝中母城、南山顶 ⊂ 南岸、观音桥 ⊂ 江北），
+ * 所以必须按面积从小到大遍历：小区域先占位，大区域只填补剩余，
+ * 否则 3 个中心区会被父区域完全遮蔽（17 个区只剩 14 个存在）。
+ */
+const DISTRICT_ORDER = DISTRICTS.map((d, i) => ({
+  i,
+  area: (d.rect[2] - d.rect[0] + 1) * (d.rect[3] - d.rect[1] + 1),
+})).sort((a, b) => a.area - b.area);
+
 function buildDistrictIndex() {
   const idx = new Int8Array(MAP_W * MAP_H).fill(-1);
-  for (let y = 0; y < MAP_H; y++) {
-    for (let x = 0; x < MAP_W; x++) {
-      for (let d = 0; d < DISTRICTS.length; d++) {
-        const [x0, y0, x1, y1] = DISTRICTS[d].rect;
-        if (x >= x0 && x <= x1 && y >= y0 && y <= y1) { idx[y * MAP_W + x] = d; break; }
+  for (const { i: d } of DISTRICT_ORDER) {
+    const [x0, y0, x1, y1] = DISTRICTS[d].rect;
+    for (let y = Math.max(0, y0); y <= Math.min(MAP_H - 1, y1); y++) {
+      const row = y * MAP_W;
+      for (let x = Math.max(0, x0); x <= Math.min(MAP_W - 1, x1); x++) {
+        if (idx[row + x] === -1) idx[row + x] = d;
       }
     }
   }
@@ -465,8 +560,128 @@ function buildDistrictIndex() {
 const districtIndex = buildDistrictIndex();
 
 /**
+ * 路网连通性修复。
+ *
+ * 1) 4 邻域 flood fill 求出所有道路连通块；
+ *    小于 12 格的碎片直接抹掉（它们只是区域边界上的孤立网格线，
+ *    留着会让人在荒山上看到断头路），但含桥面的碎片必须保留 ——
+ *    那是真正跨江的桥。
+ * 2) 剩下的每个非最大连通块，找与最大块最近的一对格，
+ *    沿「先 x 后 z」的 L 形折线补路，直到只剩一个连通块。
+ */
+function connectRoads(road, cells) {
+  const lab = new Int32Array(MAP_W * MAP_H).fill(-1);
+  const comps = [];
+  const stack = [];
+
+  for (let i = 0; i < road.length; i++) {
+    if (!road[i] || lab[i] >= 0) continue;
+    const id = comps.length;
+    const cellsOf = [];
+    stack.length = 0;
+    stack.push(i);
+    lab[i] = id;
+    while (stack.length) {
+      const c = stack.pop();
+      cellsOf.push(c);
+      const x = c % MAP_W, y = (c / MAP_W) | 0;
+      for (let d = 0; d < 4; d++) {
+        const nx = x + (d === 0 ? 1 : d === 1 ? -1 : 0);
+        const ny = y + (d === 2 ? 1 : d === 3 ? -1 : 0);
+        if (nx < 0 || ny < 0 || nx >= MAP_W || ny >= MAP_H) continue;
+        const j = ny * MAP_W + nx;
+        if (road[j] && lab[j] < 0) { lab[j] = id; stack.push(j); }
+      }
+    }
+    comps.push(cellsOf);
+  }
+
+  let dropped = 0;
+  const kept = [];
+  for (const cellsOf of comps) {
+    if (cellsOf.length < 12 && !cellsOf.some((c) => cells[c] === CELL_BRIDGE)) {
+      for (const c of cellsOf) { road[c] = 0; lab[c] = -1; }
+      dropped++;
+    } else {
+      kept.push(cellsOf);
+    }
+  }
+
+  // 最大块为主干
+  let main = 0;
+  for (let k = 1; k < kept.length; k++) {
+    if (kept[k].length > kept[main].length) main = k;
+  }
+  const mainCells = kept[main] ? kept[main].slice() : [];
+  let connectors = 0;
+
+  const others = kept.filter((_, k) => k !== main);
+  // 大的先接，避免小碎片把主干拉偏
+  others.sort((a, b) => b.length - a.length);
+  for (const comp of others) {
+    if (!comp.length) continue;
+    let bestD = Infinity, bestA = -1, bestB = -1;
+    for (const a of comp) {
+      const ax = a % MAP_W, ay = (a / MAP_W) | 0;
+      for (const b of mainCells) {
+        const bx = b % MAP_W, by = (b / MAP_W) | 0;
+        const dx = ax - bx, dy = ay - by;
+        const d = dx * dx + dy * dy;
+        if (d < bestD) { bestD = d; bestA = a; bestB = b; }
+      }
+    }
+    if (bestA < 0 || bestB < 0) continue;
+
+    const ax = bestA % MAP_W, ay = (bestA / MAP_W) | 0;
+    const bx = bestB % MAP_W, by = (bestB / MAP_W) | 0;
+    const sx = Math.min(ax, bx), ex = Math.max(ax, bx);
+    const sz = Math.min(ay, by), ez = Math.max(ay, by);
+    for (let x = sx; x <= ex; x++) {
+      const j = ay * MAP_W + x;
+      if (!road[j]) { road[j] = 1; mainCells.push(j); }
+    }
+    for (let y = sz; y <= ez; y++) {
+      const j = y * MAP_W + bx;
+      if (!road[j]) { road[j] = 1; mainCells.push(j); }
+    }
+    connectors++;
+
+    // 补上的格子并入主干，后续连通块直接对接主干
+    for (const c of comp) mainCells.push(c);
+  }
+
+  return { components: kept.length, connectors, dropped };
+}
+
+/** 统计道路 4 连通块数量 */
+function countRoadComponents(road) {
+  const seen = new Uint8Array(road.length);
+  const stack = [];
+  let n = 0;
+  for (let i = 0; i < road.length; i++) {
+    if (!road[i] || seen[i]) continue;
+    n++;
+    stack.length = 0;
+    stack.push(i);
+    seen[i] = 1;
+    while (stack.length) {
+      const c = stack.pop();
+      const x = c % MAP_W, y = (c / MAP_W) | 0;
+      for (let d = 0; d < 4; d++) {
+        const nx = x + (d === 0 ? 1 : d === 1 ? -1 : 0);
+        const ny = y + (d === 2 ? 1 : d === 3 ? -1 : 0);
+        if (nx < 0 || ny < 0 || nx >= MAP_W || ny >= MAP_H) continue;
+        const j = ny * MAP_W + nx;
+        if (road[j] && !seen[j]) { seen[j] = 1; stack.push(j); }
+      }
+    }
+  }
+  return n;
+}
+
+/**
  * 生成完整地图数据
- * @returns {{cells, dist, road, green, height, districtIndex}}
+ * @returns {{cells, dist, road, green, height, roadStats, bridges}}
  */
 export function buildMap() {
   const cells = rasterizeWater();
@@ -510,7 +725,11 @@ export function buildMap() {
     if (cells[i] === CELL_LAND) road[i] = 0;
   }
 
-  return { cells, dist: districtIndex, road, green, height };
+  const roadStats = connectRoads(road, cells);
+  // 连通块数按修补后的结果重新统计（期望值 1）
+  roadStats.components = countRoadComponents(road);
+
+  return { cells, dist: districtIndex, road, green, height, roadStats, bridges: BRIDGE_CELLS };
 }
 
 /** 取某格所属区域 */

@@ -102,6 +102,13 @@
 - 任何材质的 `emissiveIntensity` 不得超过当前 `k.neon`。
 - 地面、路面、人行道的自发光必须是 **0**：夜里路面泛光会毁掉沥青质感。
 
+### B8 暴露建筑高度表（`city.buildingHeights`）
+
+- 生成每栋建筑时，把 `{ x, z, h }`（世界坐标 + 高度米）推进一个
+  `buildingHeights` 数组，并挂到 `buildCity()` 返回的 city 对象上。
+- 用途：调试入口 `NBGame.debug.tallest(cx, cy, r)` 要在某格半径内找最高建筑，
+  现在因为拿不到高度表而返回 `null`。有了这张表就能直接算。
+
 ---
 
 ## 已由 GAMEPLAY 侧完成、ART 侧无需改动的部分

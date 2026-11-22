@@ -100,13 +100,18 @@ export function isPlayerSeen() {
   return seenNow;
 }
 
-/** 落一个最后已知位置（main.js 的调试入口 / 内部报案用） */
+/**
+ * 落一个最后已知位置（main.js 的调试入口 / 内部报案用）。
+ * 同时起一段「警方正在赶来」宽限：否则 isSearched() 永远等不到警力
+ * 进圈（增援依赖 isSearched()），调试强设星级后街上会一直空着。
+ */
 export function setLkp(x, z, r) {
   lkp.x = x;
   lkp.z = z;
   lkpValid = true;
   searchRadius = Math.max(R_MIN, r ?? SEARCH_R[G.wanted] ?? R_MIN);
   decayTimer = 0;
+  dispatchGrace = DISPATCH_GRACE;
 }
 
 /** 调试：把降星所需时间除以 k（k 越大掉得越快） */

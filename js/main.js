@@ -10,7 +10,7 @@ import { UnrealBloomPass } from '../vendor/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from '../vendor/postprocessing/OutputPass.js';
 import {
   G, initMap, buildColliderIndex, worldToCell, cellToWorld,
-  isDrivable, terrainHeightAt,
+  isDrivable, terrainHeightAt, surfaceHeightAt, lineOfSight,
 } from './state.js';
 import { Input, clamp, damp, dampAngle, formatMoney, makeRng } from './core.js';
 import { START_CELL, LANDMARKS, RADIO_STATIONS, DISTRICTS, MAP_W, MAP_H, CELL } from './mapdata.js';
@@ -19,7 +19,10 @@ import { createPlayer, placePlayer, updatePlayer, updateDriveBy, damagePlayer, r
 import { createVehicle, spawnTraffic, updateVehicle, despawnFarVehicles, resolveVehicleCollisions, removeVehicle } from './vehicles.js';
 import { spawnPed, updatePeds, despawnFarPeds, maintainPedDensity, disposePed } from './npc.js';
 import { initCombat, spawnBullet, updateBullets, updateEffects, damageNpc } from './combat.js';
-import { raiseStars, reportCrime, updateWanted, clearWanted, wantedPressure } from './wanted.js';
+import {
+  raiseStars, reportCrime, updateWanted, clearWanted, wantedPressure,
+  STAR_HEAT, SEARCH_R, setLkp, setDecayScale, isPlayerSeen,
+} from './wanted.js';
 import { updatePolice, clearPursuit } from './police.js';
 import { initPickups, updatePickups } from './pickups.js';
 import { initAtmosphere, updateAtmosphere } from './atmosphere.js';
@@ -31,6 +34,7 @@ import {
 import { buildStreetProps } from './props.js';
 import { initPaint, updatePaint } from './paint.js';
 import { buildRoadNetwork } from './world/roadnet.js';
+import { setWeather } from './world/weather.js';
 import { buildMinimapBase, drawMinimap, drawBigMap } from './minimap.js';
 import { saveGame, loadGame, hasSave } from './save.js';
 import { CHAPTERS, FIRST_CHAPTER, CHAPTER_LABELS } from './missions.js';
@@ -1808,6 +1812,27 @@ addEventListener('keydown', () => Audio?.init(), { once: true });
 
 boot();
 
+/**
+ * 点到路网最近路段的垂直距离（米）。调试用：AI 车是否走在车道里。
+ * 路段两端就是两个路口节点，直接取节点世界坐标做点-线段距离。
+ */
+function nearestSegmentDist(net, x, z) {
+  let best = Infinity;
+  for (const seg of net.segments) {
+    const a = net.nodes[seg.from], b = net.nodes[seg.to];
+    if (!a || !b) continue;
+    const dx = b.x - a.x, dz = b.z - a.z;
+    const len2 = dx * dx + dz * dz;
+    if (len2 < 1e-6) continue;
+    let t = ((x - a.x) * dx + (z - a.z) * dz) / len2;
+    t = t < 0 ? 0 : (t > 1 ? 1 : t);
+    const px = a.x + dx * t, pz = a.z + dz * t;
+    const d = Math.hypot(x - px, z - pz);
+    if (d < best) best = d;
+  }
+  return best === Infinity ? 0 : best;
+}
+
 window.NBGame = {
   G,
   city: () => city,
@@ -1845,5 +1870,167 @@ window.NBGame = {
     const pr = level === 'low' ? 1 : level === 'medium' ? Math.min(devicePixelRatio, 1.1) : Math.min(devicePixelRatio, 1.25);
     renderer.setPixelRatio(pr);
     composer.setSize(window.innerWidth, window.innerHeight);
+  },
+
+  /* ============================================================
+     调试入口（控制台）：都返回可直接打印的字面量，不抛异常
+     ============================================================ */
+  debug: {
+    /** 传送到格子中心 */
+    warp(cx, cy) {
+      const w = cellToWorld(cx, cy);
+      placePlayer(player, w.x, w.z);
+      player.y = surfaceHeightAt(w.x, w.z);
+      return { x: w.x, z: w.z };
+    },
+
+    /** 传送到地标旁 6 米（city.landmarks 里存的是世界坐标，不是格子） */
+    warpLandmark(id) {
+      const lm = city?.landmarks?.[id];
+      if (!lm) return null;
+      placePlayer(player, lm.x + 6, lm.z + 6);
+      player.y = surfaceHeightAt(player.x, player.z);
+      return { x: player.x, z: player.z };
+    },
+
+    /** 强设通缉星级（0..5），同时把搜索圈落到玩家脚下 */
+    setWanted(n) {
+      const s = clamp(Math.round(n) || 0, 0, 5);
+      G.wanted = s;
+      G.heat = STAR_HEAT[s];
+      setLkp(player.x, player.z, SEARCH_R[s]);
+      return G.wanted;
+    },
+
+    /** 调试：降星计时所需时间除以 k */
+    decayScale(k) {
+      setDecayScale(k);
+      return k;
+    },
+
+    /** 让当前任务失败（内部有「没有任务」的守卫） */
+    failMission() {
+      missionFailed();
+    },
+
+    /** 从检查点 / 本单开头重来 */
+    retry(kind) {
+      if (kind === 'checkpoint') return restoreCheckpoint();
+      startChapter(G.chapterIndex);
+      return true;
+    },
+
+    /** 世界实体计数（真源；JS 15.1 的 debug.counts） */
+    counts() {
+      let police = 0, traffic = 0, parked = 0;
+      for (const v of G.vehicles) {
+        if (v.isPolice) police++;
+        else if (v.parked) parked++;
+        else traffic++;
+      }
+      return {
+        police,
+        traffic,
+        parked,
+        npcs: G.npcs.length,
+        helis: (G.helis || []).length,
+        vehicles: G.vehicles.length,
+      };
+    },
+
+    /** 120 帧的帧率与渲染开销采样 */
+    perf() {
+      return new Promise((resolve) => {
+        const info = renderer.info;
+        info.autoReset = false;
+        info.reset();
+        let frames = 0, calls = 0, tris = 0;
+        const t0 = performance.now();
+        const tick = () => {
+          calls += info.render.calls;
+          tris += info.render.triangles;
+          info.reset();
+          if (++frames < 120) { requestAnimationFrame(tick); return; }
+          const ms = performance.now() - t0;
+          info.autoReset = true;
+          resolve({
+            fps: ms > 0 ? Math.round((frames * 1000) / ms) : 0,
+            calls: Math.round(calls / frames),
+            triangles: Math.round(tris / frames),
+            pixelRatio: Math.round(renderer.getPixelRatio() * 100) / 100,
+          });
+        };
+        requestAnimationFrame(tick);
+      });
+    },
+
+    /** 采样一段时间内每帧的垂直位移（楼梯/台阶手感） */
+    maxStepY(ms = 4000) {
+      return new Promise((resolve) => {
+        const target = () => (player.inVehicle || player);
+        let last = target().y ?? 0;
+        let max = 0;
+        const t0 = performance.now();
+        const tick = () => {
+          const y = target().y ?? 0;
+          const dy = Math.abs(y - last);
+          if (dy > max) max = dy;
+          last = y;
+          if (performance.now() - t0 < ms) { requestAnimationFrame(tick); return; }
+          resolve({ max: Math.round(max * 1000) / 1000 });
+        };
+        requestAnimationFrame(tick);
+      });
+    },
+
+    /** 格子属于哪个行政区 */
+    district(cx, cy) {
+      const id = G.map?.dist?.[cy * MAP_W + cx];
+      return DISTRICTS[id]?.id ?? null;
+    },
+
+    /** 最高建筑（需要 city.buildingHeights） */
+    tallest() {
+      // needs city.buildingHeights (GEMINI-PATCH B8)
+      return null;
+    },
+
+    /** 切天气（'clear' | 'rain' | …，非法值忽略） */
+    setWeather(kind) {
+      setWeather(kind);
+      return G.weather?.kind ?? null;
+    },
+
+    /** 两点 3D 视线判定（眼高 +1.2） */
+    losCheck(a, b) {
+      if (!a || !b) return null;
+      return lineOfSight(a.x, (a.y ?? 0) + 1.2, a.z, b.x, (b.y ?? 0) + 1.2, b.z);
+    },
+
+    /** 所有 AI 车偏离最近路段中线的最大值（米） */
+    laneDeviation(seconds = 5) {
+      return new Promise((resolve) => {
+        const net = G.roadnet;
+        let max = 0;
+        const t0 = performance.now();
+        const tick = () => {
+          if (net) {
+            for (const v of G.vehicles) {
+              if (v.driver !== 'ai') continue;
+              const dev = nearestSegmentDist(net, v.x, v.z);
+              if (dev > max) max = dev;
+            }
+          }
+          if (performance.now() - t0 < seconds * 1000) { requestAnimationFrame(tick); return; }
+          resolve({ max: Math.round(max * 100) / 100 });
+        };
+        requestAnimationFrame(tick);
+      });
+    },
+
+    /** 当前速度（m/s） */
+    speed() {
+      return player.inVehicle ? Math.abs(player.inVehicle.speed) : Math.hypot(player.vx, player.vz);
+    },
   },
 };

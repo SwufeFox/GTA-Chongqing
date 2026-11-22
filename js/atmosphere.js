@@ -6,8 +6,8 @@
 
 import * as THREE from '../vendor/three.module.js';
 import { G } from './state.js';
-import { heightAtWorld } from './state.js';
 import { damp } from './core.js';
+import { rainAmount, fogMul } from './world/weather.js';
 
 let fogGroup = null;
 let fogLayers = [];
@@ -64,47 +64,93 @@ function makeFogTexture() {
  * @param scene
  */
 let rainLines = null;
-let rainGeo = null;
-let rainPosAttr = null;
+let rainMat = null;
 const RAIN_COUNT = 850;
 const RAIN_W = 48;
 const RAIN_H = 26;
 const RAIN_D = 48;
-const RAIN_LEN = 0.90;
-const RAIN_SLANT_X = 0.14;
-const RAIN_SLANT_Z = 0.08;
-const rainSeeds = new Float32Array(RAIN_COUNT * 3);
 
+/**
+ * 雨的几何体：只有每个雨丝的起点（seed）作为属性，
+ * 实际位置在顶点着色器里用 mod(seed - uTime*speed + uCam, size) 循环包裹。
+ * CPU 每帧只更新三个 uniform（uTime / uCam / uAmount），
+ * 850 段 × 6 个浮点再也不用每帧重写。
+ */
+const RAIN_VERT = /* glsl */`
+  uniform float uTime;
+  uniform vec3 uCam;
+  uniform float uAmount;
+  attribute vec3 aSeed;
+  attribute vec3 aTip;
+  varying float vFade;
+
+  const vec3 SIZE = vec3(${RAIN_W.toFixed(1)}, ${RAIN_H.toFixed(1)}, ${RAIN_D.toFixed(1)});
+  const float SPEED = 28.0;
+  const float SLANT_X = 0.14;
+  const float SLANT_Z = 0.08;
+
+  void main() {
+    vec3 fall = vec3(SLANT_X, 1.0, SLANT_Z) * (uTime * SPEED);
+    vec3 rel = aSeed - fall - uCam;
+    // 与旧 JS 包装公式一致：把相对坐标卷回 [-size/2, size/2)
+    vec3 wrapped = mod(rel + SIZE * 0.5, SIZE) - SIZE * 0.5;
+    vec3 world = wrapped + uCam;
+    world += aTip * mix(0.35, 1.0, uAmount);
+    vFade = mix(0.25, 1.0, uAmount);
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(world, 1.0);
+  }
+`;
+
+const RAIN_FRAG = /* glsl */`
+  uniform vec3 uColor;
+  uniform float uAmount;
+  varying float vFade;
+  void main() {
+    gl_FragColor = vec4(uColor, 0.05 + 0.16 * uAmount * vFade);
+  }
+`;
+
+/**
+ * 雨幕：一次建好几何，之后只改 uniform。
+ * 每根雨丝 = 两个顶点（起点 + 沿斜向的尖端偏移，存在 aTip 里）。
+ */
 function initRain(scene) {
-  const positions = new Float32Array(RAIN_COUNT * 6);
+  const seeds = new Float32Array(RAIN_COUNT * 2 * 3);
+  const tips = new Float32Array(RAIN_COUNT * 2 * 3);
   for (let i = 0; i < RAIN_COUNT; i++) {
     const x = (Math.random() - 0.5) * RAIN_W;
     const y = Math.random() * RAIN_H;
     const z = (Math.random() - 0.5) * RAIN_D;
-    rainSeeds[i * 3] = x;
-    rainSeeds[i * 3 + 1] = y;
-    rainSeeds[i * 3 + 2] = z;
-    const k = i * 6;
-    positions[k] = x;
-    positions[k + 1] = y;
-    positions[k + 2] = z;
-    positions[k + 3] = x + RAIN_SLANT_X * RAIN_LEN;
-    positions[k + 4] = y + RAIN_LEN;
-    positions[k + 5] = z + RAIN_SLANT_Z * RAIN_LEN;
+    for (let k = 0; k < 2; k++) {
+      const o = (i * 2 + k) * 3;
+      seeds[o] = x; seeds[o + 1] = y; seeds[o + 2] = z;
+      // 第二顶点 = 尖端（沿斜向下落的线段长度）
+      tips[o] = k === 0 ? 0 : 0.14 * 0.90;
+      tips[o + 1] = k === 0 ? 0 : 0.90;
+      tips[o + 2] = k === 0 ? 0 : 0.08 * 0.90;
+    }
   }
-  rainGeo = new THREE.BufferGeometry();
-  rainPosAttr = new THREE.BufferAttribute(positions, 3);
-  rainPosAttr.setUsage(THREE.DynamicDrawUsage);
-  rainGeo.setAttribute('position', rainPosAttr);
-  const rainMat = new THREE.LineBasicMaterial({
-    color: 0x8ab4e8,
+  const geo = new THREE.BufferGeometry();
+  // position 属性是着色器要求的占位（真实位置全在 aSeed/aTip 里算）
+  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(RAIN_COUNT * 2 * 3), 3));
+  geo.setAttribute('aSeed', new THREE.BufferAttribute(seeds, 3));
+  geo.setAttribute('aTip', new THREE.BufferAttribute(tips, 3));
+
+  rainMat = new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: { value: 0 },
+      uCam: { value: new THREE.Vector3() },
+      uAmount: { value: 0 },
+      uColor: { value: new THREE.Color(0x8ab4e8) },
+    },
+    vertexShader: RAIN_VERT,
+    fragmentShader: RAIN_FRAG,
     transparent: true,
-    opacity: 0.18,
     depthWrite: false,
     blending: THREE.NormalBlending,
     fog: false,
   });
-  rainLines = new THREE.LineSegments(rainGeo, rainMat);
+  rainLines = new THREE.LineSegments(geo, rainMat);
   rainLines.frustumCulled = false;
   rainLines.renderOrder = 6;
   scene.add(rainLines);
@@ -147,13 +193,16 @@ export function initAtmosphere(scene) {
 }
 
 /**
- * 每帧更新：雾层跟随玩家并随风漂移 + 3D 雨夜斜雨滴围绕相机循环下落
+ * 每帧更新：雾层跟随玩家并随风漂移 + 雨幕 uniform 推进。
+ * 雨量只由天气决定（不再由时刻推导），雾密度同样受天气倍率影响。
  */
 export function updateAtmosphere(dt, timeOfDay) {
   if (!fogGroup || !G.player) return;
   const p = G.player;
+  const rain = rainAmount();
+  const wet = fogMul();
 
-  // 夜间与清晨雾最浓，正午最淡
+  // 时刻只影响雾的基线浓度（清晨最浓、正午最淡），不再影响是否有雨
   const h = ((timeOfDay % 24) + 24) % 24;
   let density;
   if (h < 7) density = 0.95;
@@ -162,68 +211,45 @@ export function updateAtmosphere(dt, timeOfDay) {
   else if (h < 20) density = 0.5;
   else density = 0.85;
 
-  // 场景雾：低处更浓，高处更清
+  // 场景雾：低处更浓，高处更清；再乘天气雾倍率
   if (G.scene && G.scene.fog && G.scene.fog.isFogExp2) {
     const base = G.scene.fog.userData?.baseDensity ?? G.scene.fog.density;
     G.scene.fog.userData = G.scene.fog.userData || {};
     G.scene.fog.userData.baseDensity = base;
-    // 玩家所在高度越低，雾越浓
     const altFactor = Math.max(0.4, 1 - (p.y / 150) * 0.6);
-    G.scene.fog.density = base * (0.55 + density * 0.8) * altFactor;
+    G.scene.fog.density = base * (0.55 + density * 0.8) * altFactor * wet;
   }
 
   // 雾的基准高度：脚下的地形高度（江面为 0，山顶为 150）
   fogBaseY = damp(fogBaseY, Math.max(0, p.y - 2), 1.2, dt);
 
   for (const layer of fogLayers) {
-    // 雾层跟着地形基准高度走：山顶雾稀，江边雾浓
     layer.mesh.position.y = fogBaseY + layer.level;
     layer.mesh.position.x = p.x;
     layer.mesh.position.z = p.z;
 
-    // 缓慢漂移
     const t = G.time * 0.008;
     layer.mat.map.offset.x = (t * (0.6 + layer.level * 0.01)) % 1;
     layer.mat.map.offset.y = (t * 0.35) % 1;
 
-    // 玩家所在高度附近的雾层最浓
     const dy = Math.abs(layer.mesh.position.y - p.y);
     const near = Math.max(0, 1 - dy / 40);
-    // 海拔越高，整体越薄
     const altThin = Math.max(0.25, 1 - (p.y / 150) * 0.75);
-    layer.mat.opacity = density * layer.weight * near * 0.16 * altThin;
+    layer.mat.opacity = density * layer.weight * near * 0.16 * altThin * wet;
   }
 
-  // 雨夜细雨：柔冷蓝色细丝，避免强加法刺眼划痕
-  if (rainLines && rainPosAttr) {
-    const nightWeight = (h >= 18 || h <= 6.5) ? 1.0 : (h < 8 ? (8 - h) / 1.5 : (h > 16.5 ? (h - 16.5) / 1.5 : 0.12));
-    rainLines.material.opacity = 0.05 + 0.16 * nightWeight;
-    const cx = G.camera ? G.camera.position.x : p.x;
-    const cy = G.camera ? G.camera.position.y : (p.y + 4);
-    const cz = G.camera ? G.camera.position.z : p.z;
-    const arr = rainPosAttr.array;
-    const fallY = G.time * 28.0;
-    const windX = G.time * 28.0 * RAIN_SLANT_X;
-    const windZ = G.time * 28.0 * RAIN_SLANT_Z;
-    const halfW = RAIN_W * 0.5;
-    const halfH = RAIN_H * 0.5;
-    const halfD = RAIN_D * 0.5;
-    for (let i = 0; i < RAIN_COUNT; i++) {
-      const s = i * 3;
-      const sx = (((rainSeeds[s] - windX - cx) % RAIN_W) + RAIN_W + halfW) % RAIN_W - halfW + cx;
-      const sy = (((rainSeeds[s + 1] - fallY - cy) % RAIN_H) + RAIN_H + halfH) % RAIN_H - halfH + cy;
-      const sz = (((rainSeeds[s + 2] - windZ - cz) % RAIN_D) + RAIN_D + halfD) % RAIN_D - halfD + cz;
-      const k = i * 6;
-      arr[k] = sx;
-      arr[k + 1] = sy;
-      arr[k + 2] = sz;
-      arr[k + 3] = sx + RAIN_SLANT_X * RAIN_LEN;
-      arr[k + 4] = sy + RAIN_LEN;
-      arr[k + 5] = sz + RAIN_SLANT_Z * RAIN_LEN;
-    }
-    rainPosAttr.needsUpdate = true;
+  // 雨幕：位置在顶点着色器里算，这里只推进 uniform
+  if (rainLines && rainMat) {
+    const u = rainMat.uniforms;
+    u.uTime.value = G.time;
+    const cam = G.camera ? G.camera.position : null;
+    if (cam) u.uCam.value.copy(cam);
+    else u.uCam.value.set(p.x, p.y + 4, p.z);
+    u.uAmount.value = rain;
+    rainLines.visible = rain > 0.01;
   }
 }
+
 
 /**
  * 玩家当前所处的雾浓度（0-1），用于影响视野/音效

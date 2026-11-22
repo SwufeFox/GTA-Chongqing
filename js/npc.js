@@ -4,7 +4,7 @@
 
 import * as THREE from '../vendor/three.module.js';
 import { loftY, roundedBox } from './shapes.js';
-import { G, resolveCollisions, worldToCell, cellToWorld, isDrivable, isRoad, hasLineOfSight, heightAtWorld, slopeAt } from './state.js';
+import { G, resolveCollisions, worldToCell, cellToWorld, isDrivable, isRoad, lineOfSight, terrainHeightAt, slopeAt } from './state.js';
 import { clamp, damp, dampAngle, randRange, randInt, pick, makeRng } from './core.js';
 import { circleVsOBB } from './physics.js';
 
@@ -486,7 +486,7 @@ export function spawnPed(x, z, opts = {}) {
 
   const role = opts.role || (opts.isCop ? 'cop' : opts.isGuard ? 'guard' : 'civilian');
   const mesh = makePedMesh(opts.tint, role);
-  mesh.position.set(x, heightAtWorld(x, z), z);
+  mesh.position.set(x, terrainHeightAt(x, z), z);
   G.scene.add(mesh);
 
   /* 性格：抽烟的、以及另外约两成人愿意在街上闲站，其余慢慢走 */
@@ -495,7 +495,7 @@ export function spawnPed(x, z, opts = {}) {
   const ped = {
     mesh,
     role,
-    x, z, y: heightAtWorld(x, z),
+    x, z, y: terrainHeightAt(x, z),
     angle: rng() * Math.PI * 2,
     speed: 0,
     radius: PED_RADIUS,
@@ -631,7 +631,7 @@ export function updatePeds(dt, ctx) {
         ped.deathFall = Math.min(1, ped.deathFall + dt / 0.35);
         const ease = 1 - (1 - ped.deathFall) * (1 - ped.deathFall);
         if (ped.mesh) {
-          ped.y = damp(ped.y ?? heightAtWorld(ped.x, ped.z), heightAtWorld(ped.x, ped.z), 12, dt);
+          ped.y = damp(ped.y ?? terrainHeightAt(ped.x, ped.z), terrainHeightAt(ped.x, ped.z), 12, dt);
           ped.mesh.rotation.x = -Math.PI * 0.5 * ease;
           ped.mesh.position.set(ped.x, ped.y + 0.4 * ease, ped.z);
         }
@@ -871,21 +871,23 @@ function applyAnimation(ped, dt) {
 
 function syncMesh(ped, dt = 0.016) {
   // 贴地：跟随地形高度
-  ped.y = damp(ped.y, heightAtWorld(ped.x, ped.z), 10, dt);
+  ped.y = damp(ped.y, terrainHeightAt(ped.x, ped.z), 10, dt);
   ped.mesh.position.set(ped.x, ped.y, ped.z);
   ped.mesh.rotation.y = ped.angle;
 }
 
 /** 守卫向玩家开火 */
 function fireAt(ped, player) {
-  // 看不到玩家就别开枪。state.js 目前只导出 4 参 hasLineOfSight；
-  // upgrade to 6-arg lineOfSight when state.js lands
-  if (!hasLineOfSight(ped.x, ped.z, player.x, player.z)) return;
+  // 看不到玩家就别开枪。6 参 3D 视线判定：眼高参与遮挡测试，
+  // 所以站在楼顶/桥上俯射不会被误判成「隔着一栋楼」。
+  const pedEye = (ped.y ?? terrainHeightAt(ped.x, ped.z)) + 1.3;
+  const playerEye = (player.y ?? terrainHeightAt(player.x, player.z)) + 1.2;
+  if (!lineOfSight(ped.x, pedEye, ped.z, player.x, playerEye, player.z)) return;
   ped.shootRecoil = 1;
   const Audio = window.NB?.Audio;
   Audio?.sfx('shot');
-  const pedY = ped.y ?? heightAtWorld(ped.x, ped.z);
-  const playerY = player.y ?? heightAtWorld(player.x, player.z);
+  const pedY = ped.y ?? terrainHeightAt(ped.x, ped.z);
+  const playerY = player.y ?? terrainHeightAt(player.x, player.z);
   const fx = ped.x, fy = pedY + 1.3, fz = ped.z;
   // 警卫开枪也会吓跑附近路人（警卫自己不会逃，由 startPanic 过滤）
   panicPedsAround(fx, fz, 25, 4);

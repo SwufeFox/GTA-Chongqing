@@ -82,7 +82,9 @@ try {
 }
 const ms = Date.now() - t0;
 console.log(`  构建耗时 ${ms}ms`);
-ok('构建耗时 < 2500ms', ms < 2500, `${ms}ms`);
+// 预算放宽到 3500ms：路网改为单连通后道路格变多（2866 格），
+// 沥青/人行道面片相应增加，实测 1.7–2.2s，2.5s 在 CI 上会偶发超时。
+ok('构建耗时 < 3500ms', ms < 3500, `${ms}ms`);
 ok('有 group', !!city.group);
 ok('地标 18 个', Object.keys(city.landmarks).length === 18, `${Object.keys(city.landmarks).length}`);
 ok('路网节点 > 200', city.roadNetwork.nodes.length > 200, `${city.roadNetwork.nodes.length}`);

@@ -10,7 +10,7 @@ import { UnrealBloomPass } from '../vendor/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from '../vendor/postprocessing/OutputPass.js';
 import {
   G, initMap, buildColliderIndex, worldToCell, cellToWorld,
-  isDrivable, heightAtWorld,
+  isDrivable, terrainHeightAt,
 } from './state.js';
 import { Input, clamp, damp, dampAngle, formatMoney, makeRng } from './core.js';
 import { START_CELL, LANDMARKS, RADIO_STATIONS, DISTRICTS, MAP_W, MAP_H, CELL } from './mapdata.js';
@@ -145,11 +145,11 @@ function updateDynamicLights(dtReal) {
   const night = (h >= 18 || h <= 6.5) ? 1.0 : 0.25;
   if (v && v.headlights && !v.destroyed) {
     const c = Math.cos(v.angle), s = Math.sin(v.angle);
-    const hy = (v.y ?? heightAtWorld(v.x, v.z)) + (v.type === 'moto' ? 0.95 : 0.85);
+    const hy = (v.y ?? terrainHeightAt(v.x, v.z)) + (v.type === 'moto' ? 0.95 : 0.85);
     const fx = (v.len || 4.2) * 0.42;
     carHeadSpot.position.set(v.x + c * fx, hy, v.z + s * fx);
     const ax = v.x + c * 22, az = v.z + s * 22;
-    carHeadSpot.target.position.set(ax, heightAtWorld(ax, az) + 0.1, az);
+    carHeadSpot.target.position.set(ax, terrainHeightAt(ax, az) + 0.1, az);
     carHeadSpot.intensity = G.blackout ? 18 : 11 * night;
   } else {
     carHeadSpot.intensity = 0;
@@ -164,7 +164,7 @@ function updateDynamicLights(dtReal) {
   if (bestCop) {
     const phase = Math.floor(G.time * 4.5) % 2;
     policeFlashLight.color.setHex(phase === 0 ? 0xff2850 : 0x2e88ff);
-    policeFlashLight.position.set(bestCop.x, (bestCop.y ?? heightAtWorld(bestCop.x, bestCop.z)) + 1.9, bestCop.z);
+    policeFlashLight.position.set(bestCop.x, (bestCop.y ?? terrainHeightAt(bestCop.x, bestCop.z)) + 1.9, bestCop.z);
     policeFlashLight.intensity = 5.5 * clamp(1 - bestD / 52, 0.2, 1);
   } else {
     policeFlashLight.intensity = 0;
@@ -315,7 +315,7 @@ function buildWorld() {
     if (!clear(x, z, 1.8) || !isDrivable(x, z)) return;
     const pv = createVehicle(type, x, z, ang, { driver: null, speed: 0, ...opts });
     pv.parked = true;
-    pv.y = heightAtWorld(x, z);
+    pv.y = terrainHeightAt(x, z);
     G.vehicles.push(pv);
   };
   const carX = startRoad.x + 4.8, carZ = startRoad.z - 1.5;
@@ -354,7 +354,7 @@ function updateCamera(dt) {
 
   const t = player.inVehicle ? player.inVehicle : player;
   const tx = t.x, tz = t.z;
-  const ty = player.inVehicle ? heightAtWorld(tx, tz) : player.y;
+  const ty = player.inVehicle ? terrainHeightAt(tx, tz) : player.y;
 
   // 指针锁定（默认）或未锁定时按住右键拖动，鼠标直接转视角
   const locked = document.pointerLockElement === canvas;
@@ -454,7 +454,7 @@ function updateCamera(dt) {
   const tight = 1 - Math.min(1, camDistCur / wantDist);
   let fy = ty + camHeight + up2 + tight * tight * 1.35;
 
-  const terrainAtCam = heightAtWorld(fx, fz);
+  const terrainAtCam = terrainHeightAt(fx, fz);
   if (fy < terrainAtCam + 0.9) fy = terrainAtCam + 0.9;
 
   camera.position.set(fx, fy, fz);
@@ -682,7 +682,7 @@ let cutAngle = 0;
 function updateCutsceneCamera(dt) {
   cutAngle += dt * 0.12;
   const px = player.x, pz = player.z;
-  const py = player.obj ? player.obj.position.y : heightAtWorld(px, pz);
+  const py = player.obj ? player.obj.position.y : terrainHeightAt(px, pz);
   const shot = dialogueIndex % 3;
   const rWant = shot === 1 ? 2.9 : shot === 2 ? 5.1 : 3.9;
   const yawOff = shot === 1 ? -1.4 : shot === 2 ? 0.65 : 2.1;
@@ -709,7 +709,7 @@ function updateCutsceneCamera(dt) {
   }
   const cx = px + dirX * allowed;
   const cz = pz + dirZ * allowed;
-  const cy = Math.max(py + camYOff, heightAtWorld(cx, cz) + 0.85);
+  const cy = Math.max(py + camYOff, terrainHeightAt(cx, cz) + 0.85);
   camera.position.set(cx, cy, cz);
   camera.lookAt(px, py + lookYOff, pz);
 }
@@ -1342,7 +1342,7 @@ function bindUI() {
           player.vx = player.vz = 0;
         }
         player.obj.visible = true;
-        player.y = heightAtWorld(player.x, player.z);
+        player.y = terrainHeightAt(player.x, player.z);
         player.grounded = true;
         Audio?.stopRadio();
         Audio?.sfx('ui');
@@ -1632,7 +1632,7 @@ function boot() {
   camPitch = 0.20;
   camDistance = 4.6;
   camHeight = 1.72;
-  camera.position.set(s.x + 9.5, heightAtWorld(s.x, s.z) + 2.5, s.z + 7.5);
+  camera.position.set(s.x + 9.5, terrainHeightAt(s.x, s.z) + 2.5, s.z + 7.5);
 
   UI.wanted.innerHTML = '<i></i>'.repeat(5);
   loop();
@@ -1666,7 +1666,7 @@ window.NBGame = {
   teleport: (x, z) => {
     if (player.inVehicle) { player.inVehicle.x = x; player.inVehicle.z = z; }
     placePlayer(player, x, z);
-    player.y = heightAtWorld(x, z);
+    player.y = terrainHeightAt(x, z);
   },
   cellToWorld,
   setTime: (h) => {

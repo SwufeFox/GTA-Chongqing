@@ -7,6 +7,7 @@ import {
   MAP_W, MAP_H, CELL, CELL_LAND, CELL_BRIDGE,
   buildMap, cellToWorld, worldToCell,
 } from './mapdata.js';
+import { ASPHALT_HALF, ASPHALT_LIFT, WALK_LIFT } from './world/streets.js';
 
 export const G = {
   /* 渲染 */
@@ -31,6 +32,15 @@ export const G = {
   pickups: [],
   markers: [],          // 任务标记 {x,z,kind}
 
+  /* 渲染 / 世界扩展 */
+  renderAlpha: 0,       // 载入淡入
+  gpsTarget: null,      // GPS 指向 {x,z,label}
+  waypoint: null,       // 玩家自定义路点
+  helis: [],            // 直升机
+  assets: {},           // 运行时资源清单
+  weather: { kind: 'clear', since: 0, mix: 0 },
+  decals: [],           // 弹孔 / 胎痕
+
   /* 数值状态 */
   money: 0,
   wanted: 0,            // 0..5 通缉星
@@ -41,7 +51,7 @@ export const G = {
   armor: 0,
   radioIndex: 0,
   time: 0,              // 累计秒
-  timeOfDay: 20.6, // 默认霓虹雨夜氛围      // 起始黄金黄昏（逐步转入霓虹夜幕）
+  timeOfDay: 6.6,       // 清晨，能见度最好
 
   /* 流程 */
   mode: 'title',        // 'title' | 'play' | 'dialog' | 'paused' | 'brief' | 'result'
@@ -86,32 +96,96 @@ export function groundHeight(cx, cy) {
   return G.map.height[cy * MAP_W + cx] ?? 0;
 }
 
+/** 地形细分：city.js 的 groundPatch 每格 4×4 子格（TERRAIN_SUBDIV） */
+const TERRAIN_SUBDIV = 4;
+
+/** 双线性采样（格中心高度场），u/v 为格内归一化坐标 */
+function bilinearCell(cx, cz, u, v) {
+  const h00 = groundHeight(cx, cz);
+  const h10 = groundHeight(cx + 1, cz);
+  const h01 = groundHeight(cx, cz + 1);
+  const h11 = groundHeight(cx + 1, cz + 1);
+  const a = h00 + (h10 - h00) * u;
+  const b = h01 + (h11 - h01) * u;
+  return a + (b - a) * v;
+}
+
 /**
- * 取世界坐标处的地面海拔（米）。
- * 与 city.js 的地面网格完全一致：网格顶点就是用这个函数采样的，
- * 所以引擎查询与几何表面不会出现错位（角色不会浮空或陷地）。
+ * 世界坐标处的地面海拔（米）。
+ *
+ * 与 city.js 的 groundPatch 渲染网格逐三角形一致：每格细分 4×4 子格，
+ * 每个子四边形切成 (a,c,b) 与 (b,c,d) 两个三角形，
+ * a=(i,j), b=(i+1,j), c=(i,j+1), d=(i+1,j+1)（子格索引）。
+ * 因此查询结果与看到的坡面零误差（误差只来自浮点）。
+ *
+ * 桥面高度已由 mapdata.js 写成连续坡道，不再需要特殊分支。
  */
-export function heightAtWorld(x, z) {
+export function terrainHeightAt(x, z) {
   if (!G.map) return 0;
   const fx = x / CELL + MAP_W / 2;
   const fz = z / CELL + MAP_H / 2;
   const cx = Math.floor(fx), cz = Math.floor(fz);
-  const tx = fx - cx, tz = fz - cz;
-  // 桥面采用平铺高度 deckY：不得与两侧 0m 江水做双线性插值，否则人车会沉进桥墩；
-  // 仅在与陆地格共享的精确格线边界上回落双线性，以与地形网格顶点严格一致。
-  if (cx >= 0 && cz >= 0 && cx < MAP_W && cz < MAP_H &&
-      G.map.cells[cz * MAP_W + cx] === CELL_BRIDGE) {
-    const onLandEdge =
-      (tx < 1e-6 && cx > 0 && G.map.cells[cz * MAP_W + (cx - 1)] === CELL_LAND) ||
-      (tz < 1e-6 && cz > 0 && G.map.cells[(cz - 1) * MAP_W + cx] === CELL_LAND) ||
-      (tx < 1e-6 && tz < 1e-6 && cx > 0 && cz > 0 && G.map.cells[(cz - 1) * MAP_W + (cx - 1)] === CELL_LAND);
-    if (!onLandEdge) return groundHeight(cx, cz);
+  const u = fx - cx, v = fz - cz;
+  const N = TERRAIN_SUBDIV;
+  const gx = u * N, gz = v * N;
+  const si = Math.min(N - 1, Math.max(0, Math.floor(gx)));
+  const sj = Math.min(N - 1, Math.max(0, Math.floor(gz)));
+  const fu = gx - si, fv = gz - sj;
+  const u0 = si / N, v0 = sj / N, u1 = (si + 1) / N, v1 = (sj + 1) / N;
+  // 四个子格角点：p00 (u0,v0) p10 (u1,v0) p01 (u0,v1) p11 (u1,v1)
+  const p00 = bilinearCell(cx, cz, u0, v0);
+  const p10 = bilinearCell(cx, cz, u1, v0);
+  const p01 = bilinearCell(cx, cz, u0, v1);
+  const p11 = bilinearCell(cx, cz, u1, v1);
+  let h;
+  if (fu + fv <= 1) {
+    // 三角形 (p00, p10, p01)
+    h = p00 * (1 - fu - fv) + p10 * fu + p01 * fv;
+  } else {
+    // 三角形 (p10, p01, p11)
+    h = p10 * (1 - fv) + p01 * (1 - fu) + p11 * (fu + fv - 1);
   }
-  const h00 = groundHeight(cx, cz), h10 = groundHeight(cx + 1, cz);
-  const h01 = groundHeight(cx, cz + 1), h11 = groundHeight(cx + 1, cz + 1);
-  const a = h00 + (h10 - h00) * tx;
-  const b = h01 + (h11 - h01) * tx;
-  return a + (b - a) * tz;
+  return Number.isFinite(h) ? h : 0;
+}
+
+/**
+ * 地表高度（含街道剖面抬升）。
+ * 地形之上的沥青/人行道由 city.js 铺设：路面 +0.02 m，人行道 +0.10 m。
+ * 车辆与角色踩的是这一层，不是裸地形。
+ */
+export function surfaceHeightAt(x, z) {
+  const base = terrainHeightAt(x, z);
+  if (!G.map) return base;
+  const fx = x / CELL + MAP_W / 2;
+  const fz = z / CELL + MAP_H / 2;
+  const cx = Math.floor(fx), cz = Math.floor(fz);
+  if (cx < 0 || cz < 0 || cx >= MAP_W || cz >= MAP_H) return base;
+  const i = cz * MAP_W + cx;
+  if (G.map.cells[i] === CELL_BRIDGE) return base + ASPHALT_LIFT;
+  if (G.map.road[i] !== 1) return base;
+
+  const xc = (cx + 0.5) * CELL - (MAP_W * CELL) / 2;
+  const zc = (cz + 0.5) * CELL - (MAP_H * CELL) / 2;
+  const dx = Math.abs(x - xc), dz = Math.abs(z - zc);
+  const onAsphaltX = dx <= ASPHALT_HALF;
+  const onAsphaltZ = dz <= ASPHALT_HALF;
+
+  // 路网朝向：是否有南北向 / 东西向的相邻道路格
+  const ns = isRoad(cx, cz - 1) || isRoad(cx, cz + 1);
+  const ew = isRoad(cx - 1, cz) || isRoad(cx + 1, cz);
+
+  let onAsphalt;
+  if (ns && ew) {
+    // 路口：两个方向都铺满沥青
+    onAsphalt = onAsphaltX || onAsphaltZ;
+  } else if (ew) {
+    onAsphalt = onAsphaltZ;      // 东西向路：沥青沿 z 方向的窄带
+  } else if (ns) {
+    onAsphalt = onAsphaltX;      // 南北向路：沥青沿 x 方向的窄带
+  } else {
+    onAsphalt = onAsphaltX || onAsphaltZ;
+  }
+  return base + (onAsphalt ? ASPHALT_LIFT : WALK_LIFT);
 }
 
 /**
@@ -127,6 +201,15 @@ export function slopeAt(cx, cy) {
   return max;
 }
 
+/* ---------- 碰撞查询的复用缓冲（避免每帧分配数组/Set） ---------- */
+const _queryOut = [];
+const _querySeen = new Set();
+/** 查询重入计数器：dev 环境下重复进入说明调用方没读完结果就再次查询 */
+let _queryDepth = 0;
+let _queryReentryWarned = false;
+const _isDevEnv = typeof location !== 'undefined' &&
+  /^(localhost|127\.0\.0\.1)$/.test(location.hostname);
+
 /**
  * 碰撞体空间哈希：按 30 单位网格分桶。
  * colliders: [{x, z, hw, hd, h}]  x/z 为中心，hw/hd 为半宽/半深
@@ -134,7 +217,8 @@ export function slopeAt(cx, cy) {
 export function buildColliderIndex(colliders) {
   const CELL_SIZE = 30;
   const buckets = new Map();
-  const key = (i, j) => i * 10007 + j;
+  // 桶键：(i + 4096) * 8192 + (j + 4096)，无冲突且可逆
+  const key = (i, j) => (i + 4096) * 8192 + (j + 4096);
 
   const insert = (i, j, c) => {
     const k = key(i, j);
@@ -151,26 +235,35 @@ export function buildColliderIndex(colliders) {
     for (let i = i0; i <= i1; i++) for (let j = j0; j <= j1; j++) insert(i, j, c);
   }
 
-  /** 返回与圆 (x,z,r) 相交的碰撞体数组（同一碰撞体可能重复出现，需去重） */
+  /**
+   * 返回与圆 (x,z,r) 相交的候选碰撞体。
+   * 结果数组是复用的模块级缓冲：调用方**必须**在用完后才发起下一次查询。
+   */
   function query(x, z, r) {
+    if (_isDevEnv && _queryDepth > 0 && !_queryReentryWarned) {
+      _queryReentryWarned = true;
+      console.error('collider.query re-entered: 上一次查询结果还没用完就再次查询（结果缓冲被复用）');
+    }
+    _queryDepth++;
+    _queryOut.length = 0;
+    _querySeen.clear();
     const i0 = Math.floor((x - r) / CELL_SIZE);
     const i1 = Math.floor((x + r) / CELL_SIZE);
     const j0 = Math.floor((z - r) / CELL_SIZE);
     const j1 = Math.floor((z + r) / CELL_SIZE);
-    const out = [];
-    const seen = new Set();
     for (let i = i0; i <= i1; i++) {
       for (let j = j0; j <= j1; j++) {
         const b = buckets.get(key(i, j));
         if (!b) continue;
         for (const c of b) {
-          if (seen.has(c)) continue;
-          seen.add(c);
-          out.push(c);
+          if (_querySeen.has(c)) continue;
+          _querySeen.add(c);
+          _queryOut.push(c);
         }
       }
     }
-    return out;
+    _queryDepth--;
+    return _queryOut;
   }
 
   return { query, size: colliders.length };
@@ -219,22 +312,59 @@ export function resolveCollisions(pos, radius) {
   return hit;
 }
 
-/** 视线检测：两点之间是否被建筑遮挡 */
-export function hasLineOfSight(x0, z0, x1, z1) {
+/**
+ * 视线检测：两点之间是否被建筑遮挡（3D，带高度）。
+ *
+ * 建筑是竖直的盒子（从 baseY 到 h），所以必须比较射线在采样点的高度：
+ * 站在楼顶开枪、从桥上俯射都得判断正确，纯 2D 判定会把人「关」在楼里。
+ *
+ * @param {number} x0 起点 X
+ * @param {number} y0 起点眼高 Y
+ * @param {number} z0 起点 Z
+ * @param {number} x1 终点 X
+ * @param {number} y1 终点眼高 Y
+ * @param {number} z1 终点 Z
+ * @returns {boolean} true = 看得见
+ */
+export function lineOfSight(x0, y0, z0, x1, y1, z1) {
   if (!G.colliders) return true;
   const dx = x1 - x0, dz = z1 - z0;
+  const dy = y1 - y0;
   const len = Math.hypot(dx, dz);
   if (len < 1e-4) return true;
-  const steps = Math.min(64, Math.ceil(len / 4));
+  const steps = Math.min(96, Math.ceil(len / 2));
   for (let s = 1; s < steps; s++) {
     const t = s / steps;
-    const px = x0 + dx * t, pz = z0 + dz * t;
+    const px = x0 + dx * t;
+    const pz = z0 + dz * t;
+    const py = y0 + dy * t;
     const list = G.colliders.query(px, pz, 0.6);
-    for (const b of list) {
-      if (px > b.x - b.hw && px < b.x + b.hw && pz > b.z - b.hd && pz < b.z + b.hd) return false;
+    for (let k = 0; k < list.length; k++) {
+      const b = list[k];
+      if (px <= b.x - b.hw || px >= b.x + b.hw || pz <= b.z - b.hd || pz >= b.z + b.hd) continue;
+      if (py < (b.h ?? Infinity) && py > (b.baseY ?? -Infinity)) return false;
     }
   }
   return true;
+}
+
+/**
+ * 点是否在视锥内（简化：朝向点积 + 远裁剪面）。
+ * 用于剔除远处特效/行人更新：背对镜头的东西不值得算。
+ */
+export function isInViewFrustum(x, z) {
+  const cam = G.camera;
+  if (!cam) return false;
+  const dx = x - cam.position.x, dy = 0 - cam.position.y, dz = z - cam.position.z;
+  const len = Math.hypot(dx, dy, dz);
+  if (!(len > 1e-6)) return true;
+  if (len > (cam.far ?? 2000)) return false;
+  // 相机朝向：-Z 轴
+  const m = cam.matrixWorld ? cam.matrixWorld.elements : null;
+  let fx = 0, fz = -1;
+  if (m) { fx = -m[8]; fz = -m[10]; }
+  const dot = (dx * fx + dz * fz) / (Math.hypot(dx, dz) || 1);
+  return dot > 0.55;
 }
 
 /** 初始化地图数据（main.js 启动时调用一次） */

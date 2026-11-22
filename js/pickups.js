@@ -3,7 +3,7 @@
    ============================================================ */
 
 import * as THREE from '../vendor/three.module.js';
-import { G, isDrivable, cellToWorld, heightAtWorld } from './state.js';
+import { G, isDrivable, cellToWorld, terrainHeightAt } from './state.js';
 import { makeRng, randRange } from './core.js';
 
 const rng = makeRng(884422);
@@ -42,7 +42,7 @@ export function initPickups(scene, map) {
 export function addPickup(x, z, kind, value = 0) {
   if (!group) return null;
 
-  const y = heightAtWorld(x, z) + 0.85;
+  const y = terrainHeightAt(x, z) + 0.85;
   const item = new THREE.Group();
   const colors = { ammo: 0x3b4d2b, cash: 0x62ba6e, armor: 0x1e2c3e, medkit: 0xf4f7fb };
   const col = colors[kind] ?? 0xffffff;

@@ -3,7 +3,7 @@
    ============================================================ */
 
 import * as THREE from '../vendor/three.module.js';
-import { G, hasLineOfSight, worldToCell, isDrivable, heightAtWorld } from './state.js';
+import { G, lineOfSight, worldToCell, isDrivable, terrainHeightAt } from './state.js';
 import { clamp, randRange } from './core.js';
 import { circleVsOBB } from './physics.js';
 import { reportCrime } from './wanted.js';
@@ -115,7 +115,7 @@ export function updateBullets(dt) {
         const p = G.player;
         if (p && p.alive && (!p.inVehicle || p.inVehicle.type === 'moto')) {
           const dx = p.x - b.x, dz = p.z - b.z;
-          const py = p.y ?? heightAtWorld(p.x, p.z);
+          const py = p.y ?? terrainHeightAt(p.x, p.z);
           if (dx * dx + dz * dz < 0.72 && b.y >= py && b.y <= py + 1.85) {
             G.onPlayerDamaged?.(b.dmg);
             makeSpark(b.x, b.y, b.z);
@@ -125,7 +125,7 @@ export function updateBullets(dt) {
         // 敌对子弹命中玩家载具（OBB 精确判定）
         if (!hit && G.inVehicle) {
           const v = G.inVehicle;
-          const vy = v.y ?? heightAtWorld(v.x, v.z);
+          const vy = v.y ?? terrainHeightAt(v.x, v.z);
           if (b.y >= vy - 0.1 && b.y <= vy + 2.2 &&
               circleVsOBB(b.x, b.z, 0.22, v.x, v.z, v.spec.len * 0.5, v.spec.wid * 0.5, v.angle)) {
             damageVehicle(v, b.dmg * 0.35);
@@ -137,7 +137,7 @@ export function updateBullets(dt) {
 
       // 命中地面 / 超出射程
       if (!hit) {
-        const groundY = heightAtWorld(b.x, b.z);
+        const groundY = terrainHeightAt(b.x, b.z);
         if (b.y <= groundY + 0.05 || b.travelled > b.range) {
           hit = true;
           if (b.y <= groundY + 0.05) makeSpark(b.x, groundY + 0.15, b.z);

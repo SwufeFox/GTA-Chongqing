@@ -11,7 +11,7 @@
    由 police.js 直接写 throttle / steer，目标就是 LKP。
    ============================================================ */
 
-import { G, worldToCell, isDrivable, isRoad, heightAtWorld, hasLineOfSight, isInViewFrustum } from './state.js';
+import { G, worldToCell, isDrivable, isRoad, terrainHeightAt, lineOfSight, isInViewFrustum } from './state.js';
 import { createVehicle, removeVehicle } from './vehicles.js';
 import { spawnPed, disposePed } from './npc.js';
 import {
@@ -199,7 +199,7 @@ function placePursuitCar(pressure, heavy, x, z, ang) {
   v.sirenOn = true;
   v.aggressive = pressure.ram;
   v.fireTimer = randRange(rng, 0.8, 1.6);
-  v.y = heightAtWorld(x, z);
+  v.y = terrainHeightAt(x, z);
   v.heavy = heavy;
   /* 3★ 起：警车调得更快（只改这一辆，不动共享的 VEHICLE_TYPES） */
   if (pressure.fast && !heavy) {
@@ -241,7 +241,9 @@ function updatePursuitCars(dt, p, pressure, lkp) {
     v.spotTimer = (v.spotTimer ?? 0) - dt;
     if (v.spotTimer <= 0) {
       v.spotTimer = 0.25;
-      v.seesPlayer = dp < 95 && hasLineOfSight(v.x, v.z, p.x, p.z);
+      v.seesPlayer = dp < 95 && lineOfSight(
+        v.x, (v.y ?? terrainHeightAt(v.x, v.z)) + 1.3, v.z,
+        p.x, (p.y ?? terrainHeightAt(p.x, p.z)) + 1.2, p.z);
     }
 
     // 看得见 → 追人；看不见 → 追 LKP（警察也不知道你在哪）
@@ -341,7 +343,9 @@ function updateGunfire(dt, p, pressure) {
     if (v.fireTimer > 0) continue;
     v.fireTimer = 0.7 + rng() * 0.9;
     // 不隔着楼开枪
-    if (!hasLineOfSight(v.x, v.z, p.x, p.z)) continue;
+    if (!lineOfSight(
+      v.x, (v.y ?? terrainHeightAt(v.x, v.z)) + 1.3, v.z,
+      p.x, (p.y ?? terrainHeightAt(p.x, p.z)) + 1.2, p.z)) continue;
     shootAtPlayer(v, p, pressure.heavy ? 13 : 9);
   }
 }
@@ -351,8 +355,8 @@ function shootAtPlayer(car, player, dmg) {
   const Audio = window.NB?.Audio;
   if (Audio?.sfxAt) Audio.sfxAt('shot', car.x, car.z);
   else Audio?.sfx('shot');
-  const carY = car.y ?? heightAtWorld(car.x, car.z);
-  const playerY = player.y ?? heightAtWorld(player.x, player.z);
+  const carY = car.y ?? terrainHeightAt(car.x, car.z);
+  const playerY = player.y ?? terrainHeightAt(player.x, player.z);
   const from = { x: car.x, y: carY + 1.5, z: car.z };
   const dx = player.x - from.x, dz = player.z - from.z;
   const len = Math.hypot(dx, dz) || 1;
@@ -488,7 +492,7 @@ function pinRoadblockCar(v) {
   v.brake = 1;
   v.steer = 0;
   v.handbrake = true;
-  v.y = heightAtWorld(v.x, v.z);
+  v.y = terrainHeightAt(v.x, v.z);
   v.sirenOn = true;
   if (v.mesh) {
     v.mesh.position.set(v.x, v.y, v.z);
@@ -556,7 +560,7 @@ function spawnRoadblock(p) {
     v.blockX = x;
     v.blockZ = z;
     v.blockAngle = blockAng;
-    v.y = heightAtWorld(x, z);
+    v.y = terrainHeightAt(x, z);
     G.vehicles.push(v);
     pinRoadblockCar(v);
 

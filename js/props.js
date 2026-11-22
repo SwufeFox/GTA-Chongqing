@@ -5,7 +5,7 @@
    ============================================================ */
 
 import * as THREE from '../vendor/three.module.js';
-import { G, heightAtWorld } from './state.js';
+import { G, terrainHeightAt } from './state.js';
 import { makeRng } from './core.js';
 
 const rng = makeRng(778899);
@@ -110,7 +110,7 @@ export function buildStreetProps(scene, map, existingColliders = []) {
       const px = wx + d[0] * edgeDist + d[1] * along;
       const pz = wz + d[1] * edgeDist + d[0] * along;
 
-      const py = heightAtWorld(px, pz);
+      const py = terrainHeightAt(px, pz);
       const r = rng();
       if (r < 0.06 && i === 0 && !overlapsBuilding(px, pz, 2.3)) {
         const yaw = d[0] !== 0 ? (d[0] > 0 ? Math.PI / 2 : -Math.PI / 2) : (d[1] > 0 ? 0 : Math.PI);

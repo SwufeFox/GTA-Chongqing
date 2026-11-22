@@ -3,7 +3,7 @@
    ============================================================ */
 
 import * as THREE from '../vendor/three.module.js';
-import { G, resolveCollisions, worldToCell, isDrivable, heightAtWorld, slopeAt } from './state.js';
+import { G, resolveCollisions, worldToCell, isDrivable, terrainHeightAt, slopeAt } from './state.js';
 import { clamp, damp, dampAngle, normAngle } from './core.js';
 import { loftY, roundedBox, mergeGeos } from './shapes.js';
 import { circleVsOBB } from './physics.js';
@@ -545,7 +545,7 @@ export function createPlayer() {
 /** 让玩家出现在世界某点 */
 export function placePlayer(p, x, z) {
   p.x = x; p.z = z; p.vx = 0; p.vz = 0; p.vy = 0;
-  p.y = heightAtWorld(x, z);
+  p.y = terrainHeightAt(x, z);
   p.grounded = true;
   p.obj.position.set(x, p.y, z);
 }
@@ -605,7 +605,7 @@ function computeCrosshairTarget(ray, maxRange = 180) {
         }
       }
     }
-    const gy = heightAtWorld(px, pz);
+    const gy = terrainHeightAt(px, pz);
     if (py <= gy + 0.05) {
       return new THREE.Vector3(px, gy + 0.05, pz);
     }
@@ -631,6 +631,11 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
   p.landSquash = Math.max(0, (p.landSquash || 0) - dt);
   p.recoil = damp(p.recoil, 0, 12, dt);
 
+  /* 脱战回复：8 秒没挨打、站着不动、不在车上 → 慢慢回到 50 HP */
+  if (p.alive && !p.inVehicle && p.speed < 2 && G.time - (p.lastDamageAt ?? -99) > 8) {
+    p.health = Math.min(50, p.health + 4 * dt);
+  }
+
   if (p.muzzleFlash) {
     p.muzzleFlash.visible = p.muzzleFlashTimer > 0 && p.weapon !== 'fists';
     if (p.muzzleFlash.visible) p.muzzleFlash.rotation.z += dt * 45;
@@ -644,7 +649,7 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
       p.obj.visible = true;
       p.gun.visible = false;
       const c = Math.cos(v.angle), s = Math.sin(v.angle);
-      const seatY = (v.y ?? heightAtWorld(v.x, v.z)) + 0.34;
+      const seatY = (v.y ?? terrainHeightAt(v.x, v.z)) + 0.34;
       p.obj.position.set(v.x - c * 0.14, seatY, v.z - s * 0.14);
       p.obj.rotation.set(0, Math.PI * 0.5 - v.angle, -(v.bodyRoll || 0) * 0.85);
       p.legs[0].rotation.set(-0.78, 0, -0.34);
@@ -679,7 +684,7 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
       const ease = k * (2 - k);
       p.x = ent.startX + (doorX - ent.startX) * ease;
       p.z = ent.startZ + (doorZ - ent.startZ) * ease;
-      p.y = heightAtWorld(p.x, p.z);
+      p.y = terrainHeightAt(p.x, p.z);
       p.angle = Math.atan2(doorX - ent.startX, doorZ - ent.startZ);
       p.walkPhase += 11 * dt;
       const sw = Math.sin(p.walkPhase);
@@ -722,7 +727,7 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
     if (aiming) sp *= AIM_SPEED_MUL;
 
     // 山城手感：上坡略慢，下坡略快
-    const ahead = heightAtWorld(p.x + dx * 2.2, p.z + dz * 2.2);
+    const ahead = terrainHeightAt(p.x + dx * 2.2, p.z + dz * 2.2);
     const grade = (ahead - p.y) / 2.2;
     if (grade > 0.12) sp *= clamp(1 - (grade - 0.12) * 1.9, 0.35, 1);
     else if (grade < -0.12) sp *= 1.12;
@@ -760,7 +765,7 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
     const tc = worldToCell(tx, tz);
     if (!isDrivable(tc.cx, tc.cy)) return false;
     if (tc.cx !== curC.cx || tc.cy !== curC.cy) {
-      if (heightAtWorld(tx, tz) - p.y > maxStepH) return false;
+      if (terrainHeightAt(tx, tz) - p.y > maxStepH) return false;
     }
     return true;
   };
@@ -820,7 +825,7 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
 
   // 垂直物理 + 落地屈膝缓冲触发
   const wasGrounded = p.grounded;
-  const groundY = heightAtWorld(p.x, p.z);
+  const groundY = terrainHeightAt(p.x, p.z);
   if (!p.grounded || p.y > groundY + 0.08) {
     p.vy = (p.vy || 0) - 19.5 * dt;
     p.y += p.vy * dt;
@@ -991,7 +996,7 @@ export function setWeapon(p, name) {
 
 /** 开火：生成子弹或近战判定 */
 function fire(p, ray, w, ctx) {
-  const py = p.y ?? heightAtWorld(p.x, p.z);
+  const py = p.y ?? terrainHeightAt(p.x, p.z);
   const dir = ray.ray.direction.clone();
 
   if (w.ammo === null) {
@@ -1051,7 +1056,7 @@ export function updateDriveBy(p, input, camera, canvas, ctx) {
 
   const ray = computeAimRay(camera, input, canvas);
   const v = p.inVehicle;
-  const vy = v.y ?? heightAtWorld(v.x, v.z);
+  const vy = v.y ?? terrainHeightAt(v.x, v.z);
   const muzzleOrigin = new THREE.Vector3(v.x, vy + 1.35, v.z);
   const targetPt = computeCrosshairTarget(ray, w.range + 30);
   const d = targetPt.sub(muzzleOrigin).normalize();
@@ -1066,16 +1071,31 @@ export function updateDriveBy(p, input, camera, canvas, ctx) {
   ctx.onShoot?.(muzzle, d, w.dmg, w.range);
 }
 
-/** 玩家受伤 */
-export function damagePlayer(p, amount, ctx) {
-  if (!p.alive || p.hurtCooldown > 0) return;
-  p.hurtCooldown = 0.25;
+/**
+ * 玩家受伤
+ * @param p      玩家
+ * @param amount 伤害量
+ * @param ctx    战斗上下文（audio / onDeath / hitX / hitZ）
+ * @param src    伤害来源：'bullet' | 'blast' | 'crash' | 'melee' …（爆炸与撞车不吃无敌帧）
+ */
+export function damagePlayer(p, amount, ctx, src) {
+  if (!p.alive) return;
+  const ignoreCd = src === 'blast' || src === 'crash';
+  if (!ignoreCd && p.hurtCooldown > 0) return;
+  p.hurtCooldown = 0.06;
+
+  /* 护甲全额吃伤害，穿甲后才掉血 */
   if (p.armor > 0) {
-    const absorbed = Math.min(p.armor, amount * 0.7);
+    const absorbed = Math.min(p.armor, amount);
     p.armor -= absorbed;
     amount -= absorbed;
   }
   p.health -= amount;
+
+  /* 回复的刹车与「谁打我」记录（AI 反击用） */
+  p.lastDamageAt = G.time;
+  p.lastHit = { x: ctx?.hitX ?? p.x, z: ctx?.hitZ ?? p.z, at: G.time };
+
   if (ctx?.audio) ctx.audio.sfx('hurt');
   if (p.health <= 0) {
     p.health = 0;
@@ -1100,7 +1120,7 @@ export function revivePlayer(p, x, z) {
   p.armor = 0;
   p.alive = true;
   p.x = x; p.z = z; p.vx = 0; p.vz = 0; p.vy = 0;
-  p.y = heightAtWorld(x, z);
+  p.y = terrainHeightAt(x, z);
   p.grounded = true;
   p.obj.position.set(x, p.y, z);
 }

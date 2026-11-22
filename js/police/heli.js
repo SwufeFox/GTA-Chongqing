@@ -8,7 +8,7 @@
    ============================================================ */
 
 import * as THREE from '../vendor/three.module.js';
-import { G, heightAtWorld, hasLineOfSight } from '../state.js';
+import { G, terrainHeightAt, lineOfSight } from '../state.js';
 import { loftY } from '../shapes.js';
 import { clamp, damp } from '../core.js';
 import { spawnBullet } from '../combat.js';
@@ -149,11 +149,11 @@ function spawnHeli(p) {
     spot: parts.spot,
     cone: parts.cone,
     x, z,
-    y: (heightAtWorld(x, z) ?? 0) + ALT,
+    y: (terrainHeightAt(x, z) ?? 0) + ALT,
     angle: ang + Math.PI,
     orbit: ang,
     rotorSpin: 0,
-    targetY: (heightAtWorld(x, z) ?? 0) + ALT,
+    targetY: (terrainHeightAt(x, z) ?? 0) + ALT,
     firing: 0,
     fireCd: 4 + Math.random() * 3,
     idleTimer: 0,
@@ -229,7 +229,7 @@ export function updateHelis(dt) {
     h.z = p.z + Math.sin(h.orbit) * ORBIT_R;
 
     // 高度：贴地 + 38 米，再叠一层慢速正弦（悬停修正感）
-    const groundY = heightAtWorld(h.x, h.z) ?? 0;
+    const groundY = terrainHeightAt(h.x, h.z) ?? 0;
     h.targetY = groundY + ALT;
     h.y = damp(h.y, h.targetY + Math.sin(G.time * 0.42 + h.orbit) * 2.2, 1.6, dt);
 
@@ -252,7 +252,10 @@ export function updateHelis(dt) {
     /* ---- 开火：只有 4★+ 的硬单位才打，且要看得见、够近 ---- */
     h.fireCd = Math.max(0, h.fireCd - dt);
     if (!pressure.heavy) { h.firing = 0; continue; }
-    const canSee = dist < FIRE_RANGE && hasLineOfSight(h.x, h.z, p.x, p.z);
+    // 直升机在空中：从机身高度向玩家射线判定，楼顶/桥面上的人也能被打到
+    const hEye = (h.y ?? terrainHeightAt(h.x, h.z)) + 1.0;
+    const pEye = (p.y ?? terrainHeightAt(p.x, p.z)) + 1.2;
+    const canSee = dist < FIRE_RANGE && lineOfSight(h.x, hEye, h.z, p.x, pEye, p.z);
     if (h.fireCd > 0 || !canSee) { h.firing = 0; continue; }
     h.firing = 1;
     h.fireCd = BURST_CD;

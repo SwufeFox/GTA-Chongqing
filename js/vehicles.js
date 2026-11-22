@@ -18,7 +18,7 @@
 import * as THREE from '../vendor/three.module.js';
 import { loftX } from './shapes.js';
 import { obbVsAABB, obbVsOBB } from './physics.js';
-import { G, resolveCollisions, worldToCell, isDrivable, isRoad, heightAtWorld, slopeAt } from './state.js';
+import { G, resolveCollisions, worldToCell, isDrivable, isRoad, terrainHeightAt, slopeAt } from './state.js';
 import { clamp, lerp, normAngle, angleDiff, makeRng, randRange, randInt, pick, Input, TAU, damp } from './core.js';
 import { spawnPed, spawnPedCar } from './npc.js';
 
@@ -1125,7 +1125,7 @@ export function createVehicle(type, x, z, angle = 0, opts = {}) {
   const v = {
     type: VEHICLE_TYPES[type] ? type : 'sedan',
     spec,
-    x, z, y: opts.y != null ? opts.y : (G.map ? heightAtWorld(x, z) : 0), angle,
+    x, z, y: opts.y != null ? opts.y : (G.map ? terrainHeightAt(x, z) : 0), angle,
     speed: opts.speed || 0,          // 带符号的前向速度 (m/s)
     vx: 0, vz: 0,
     steer: 0, throttle: 0, brake: 0, handbrake: false,
@@ -1357,8 +1357,8 @@ export function updateVehicle(v, dt, ctx) {
   /* ---------- 坡度阻力：纯地表高差（前轮减后轮），消除 v.y 阻尼滞后带来的平路虚阻力 ---------- */
   if (G.map && fwd !== 0) {
     const halfLen = spec.len * 0.5;
-    const frontY = heightAtWorld(v.x + c2 * halfLen, v.z + s2 * halfLen);
-    const backY = heightAtWorld(v.x - c2 * halfLen, v.z - s2 * halfLen);
+    const frontY = terrainHeightAt(v.x + c2 * halfLen, v.z + s2 * halfLen);
+    const backY = terrainHeightAt(v.x - c2 * halfLen, v.z - s2 * halfLen);
     const gradeAhead = (frontY - backY) / Math.max(1, spec.len);
     if (gradeAhead !== 0) {
       const climbMul = (v.type === 'suv' || v.type === 'truck') ? 0.58 : 1.0;
@@ -1396,7 +1396,7 @@ export function updateVehicle(v, dt, ctx) {
     }
     if (!offRoad) {
       // 山城放宽陡坡夹紧（>8.5m 才阻挡，正倒车均生效且仅柔和减速）
-      const stepH = Math.abs(heightAtWorld(nx, nz) - heightAtWorld(v.x, v.z));
+      const stepH = Math.abs(terrainHeightAt(nx, nz) - terrainHeightAt(v.x, v.z));
       if (stepH > 8.5) steepBlocked = true;
     }
   }
@@ -1466,13 +1466,13 @@ export function updateVehicle(v, dt, ctx) {
 
   /* ---------- 四轮四角贴地：车身随纵向坡度俯仰 + 横向侧倾 ---------- */
   if (G.map) {
-    const groundY = heightAtWorld(v.x, v.z);
+    const groundY = terrainHeightAt(v.x, v.z);
     const halfL = spec.len * 0.42, halfW = spec.wid * 0.42;
     const rx3 = -s3, rz3 = c3;
-    const hFL = heightAtWorld(v.x + c3 * halfL - rx3 * halfW, v.z + s3 * halfL - rz3 * halfW);
-    const hFR = heightAtWorld(v.x + c3 * halfL + rx3 * halfW, v.z + s3 * halfL + rz3 * halfW);
-    const hBL = heightAtWorld(v.x - c3 * halfL - rx3 * halfW, v.z - s3 * halfL - rz3 * halfW);
-    const hBR = heightAtWorld(v.x - c3 * halfL + rx3 * halfW, v.z - s3 * halfL + rz3 * halfW);
+    const hFL = terrainHeightAt(v.x + c3 * halfL - rx3 * halfW, v.z + s3 * halfL - rz3 * halfW);
+    const hFR = terrainHeightAt(v.x + c3 * halfL + rx3 * halfW, v.z + s3 * halfL + rz3 * halfW);
+    const hBL = terrainHeightAt(v.x - c3 * halfL - rx3 * halfW, v.z - s3 * halfL - rz3 * halfW);
+    const hBR = terrainHeightAt(v.x - c3 * halfL + rx3 * halfW, v.z - s3 * halfL + rz3 * halfW);
     const wheelAvg = (hFL + hFR + hBL + hBR) * 0.25;
     v.y = damp(v.y, Math.max(groundY, wheelAvg - 0.04), 14, dt);
     const frontH = (hFL + hFR) * 0.5, rearH = (hBL + hBR) * 0.5;
@@ -1591,7 +1591,7 @@ function updateVehicleVisual(v, dt, lat, longitudinalAccel) {
   const rtx = v.x - c * wx + rx * wz, rtz = v.z - s * wx + rz * wz;
   if (skidding) {
     if (v._prevTire && Math.hypot(ltx - v._prevTire[0], ltz - v._prevTire[1]) >= 0.32) {
-      const groundY = v.y ?? heightAtWorld(v.x, v.z);
+      const groundY = v.y ?? terrainHeightAt(v.x, v.z);
       addSkidMark(v._prevTire[0], v._prevTire[1], ltx, ltz, groundY);
       if (wz > 0.05) addSkidMark(v._prevTire[2], v._prevTire[3], rtx, rtz, groundY);
       v._prevTire = [ltx, ltz, rtx, rtz];

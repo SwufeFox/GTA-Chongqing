@@ -12,6 +12,7 @@ import { G, resolveCollisions, worldToCell, isDrivable, heightAtWorld } from './
 import { clamp, randRange, randInt, pick, makeRng } from './core.js';
 import { addHeat, CRIMES } from './wanted.js';
 import { spawnPed, spawnPedCar, panicPedsAround } from './npc.js';
+import { damageNpc } from './combat.js';
 
 const rng = makeRng(4711);
 
@@ -77,7 +78,7 @@ export function initStreet(scene) {
 
 /* ---------------- 街头现金 ---------------- */
 
-const CASH_DROP_VALUES = [20, 50, 100, 150, 250];
+const CASH_DROP_VALUES = [10, 20, 40, 60, 100];
 
 /**
  * 在玩家附近撒一点现金（路边、地上）
@@ -180,18 +181,14 @@ export function checkPedImpacts() {
     npc.hitBy = car;
     const dir = Math.atan2(npc.z - car.z, npc.x - car.x);
     const fly = clamp(sp * 0.9, 4.5, 14);
-    npc.knockVx = Math.cos(dir) * fly;
-    npc.knockVz = Math.sin(dir) * fly;
-    npc.state = 'dead';
-    npc.dead = true;
-    npc.hp = 0;
-    npc.deathTimer = 0;
-    npc.deathFall = 0;
+    const dirX = Math.cos(dir), dirZ = Math.sin(dir);
+    // 死亡 / 击退 / 开枪杀人的热度都走 combat.js，绕开平民过滤与掉落的两套逻辑
+    damageNpc(npc, 999, dirX, dirZ);
+    npc.knockVx = dirX * fly;
+    npc.knockVz = dirZ * fly;
     G.audio?.sfx('hurt');
     if (rng() < 0.75) dropCash(npc.x, npc.z, pick(rng, CASH_DROP_VALUES));
     G.camShake = Math.max(G.camShake || 0, 0.20);
-    // 撞死人 = 热度上升
-    addHeat(CRIMES.pedHit);
     if (G.stats) G.stats.pedsHit = (G.stats.pedsHit || 0) + 1;
   }
 }

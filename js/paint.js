@@ -10,7 +10,7 @@
    ============================================================ */
 
 import * as THREE from '../vendor/three.module.js';
-import { G, heightAtWorld } from './state.js';
+import { G, terrainHeightAt } from './state.js';
 import { cellToWorld } from './mapdata.js';
 import { clearWanted } from './wanted.js';
 import { clearPursuit } from './police.js';
@@ -197,10 +197,10 @@ export function initPaint(scene) {
   const roofColor = 0x3a3f48;
 
   for (const shop of SPRAY_SHOPS) {
-    const base = heightAtWorld(shop.x, shop.z);
+    const base = terrainHeightAt(shop.x, shop.z);
 
     /* --- 外壳：两面侧墙 + 后墙 + 顶（一次合批，1 个 mesh） ---
-       没有地台：车辆的 y 由 heightAtWorld 决定，铺一块抬高的板子只会让
+       没有地台：车辆的 y 由 terrainHeightAt 决定，铺一块抬高的板子只会让
        车陷进去。墙面往下多埋 1.2 米，坡地上也不会露出墙脚。 */
     const parts = [];
     for (const s of [-1, 1]) {

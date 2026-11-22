@@ -195,22 +195,22 @@ export const GREEN_RECTS = [
 
 /** 地标（格坐标）—— 引擎为其保留地块并放置专属建筑 */
 export const LANDMARKS = [
-  { id: 'wugong', name: '雾场九号井', kind: 'wugong', cx: 86, cy: 84, district: 'nanan' },
-  { id: 'ropeway', name: '江北索道站', kind: 'ropeway', cx: 84, cy: 38, district: 'jiangbei' },
+  { id: 'wugong', name: '雾场九号井', kind: 'wugong', cx: 86, cy: 84, district: 'nanshan_top' },
+  { id: 'ropeway', name: '江北索道站', kind: 'ropeway', cx: 84, cy: 38, district: 'guanyinqiao' },
   { id: 'radio', name: '雾都电台', kind: 'radio', cx: 26, cy: 60, district: 'shapingba' },
-  { id: 'transmitter', name: '老君洞塔', kind: 'transmitter', cx: 96, cy: 78, district: 'nanan' },
-  { id: 'hq', name: '雾霭集团总部', kind: 'hq', cx: 64, cy: 52, district: 'yuzhong' },
-  { id: 'studio', name: '雾场调度中心', kind: 'studio', cx: 94, cy: 74, district: 'nanan' },
+  { id: 'transmitter', name: '老君洞塔', kind: 'transmitter', cx: 96, cy: 78, district: 'nanshan_top' },
+  { id: 'hq', name: '雾霭集团总部', kind: 'hq', cx: 64, cy: 52, district: 'jiefangbei' },
+  { id: 'studio', name: '雾场调度中心', kind: 'studio', cx: 94, cy: 74, district: 'nanshan_top' },
   { id: 'police', name: '雾都公安分局', kind: 'police', cx: 66, cy: 62, district: 'chaotianmen' },
-  { id: 'hospital', name: '江城医院', kind: 'hospital', cx: 60, cy: 58, district: 'yuzhong' },
-  { id: 'market', name: '十八梯夜市', kind: 'market', cx: 58, cy: 60, district: 'yuzhong' },
+  { id: 'hospital', name: '江城医院', kind: 'hospital', cx: 60, cy: 58, district: 'hongyadong' },
+  { id: 'market', name: '十八梯夜市', kind: 'market', cx: 58, cy: 60, district: 'hongyadong' },
   { id: 'safehouse', name: '码头吊脚楼', kind: 'safehouse', cx: 57, cy: 62, district: 'hongyadong' },
   { id: 'club', name: '雾港俱乐部', kind: 'club', cx: 62, cy: 48, district: 'yuzhong' },
   { id: 'hangar', name: '两江机库', kind: 'hangar', cx: 108, cy: 58, district: 'yubei' },
   { id: 'apartment', name: '临江高层', kind: 'apartment', cx: 60, cy: 48, district: 'yuzhong' },
-  { id: 'gates', name: '九号闸口', kind: 'gates', cx: 80, cy: 84, district: 'nanan' },
+  { id: 'gates', name: '九号闸口', kind: 'gates', cx: 80, cy: 84, district: 'nanshan_top' },
   { id: 'archive', name: '雾务局档案库', kind: 'archive', cx: 106, cy: 50, district: 'yubei' },
-  { id: 'depot', name: '江北机修厂', kind: 'depot', cx: 88, cy: 34, district: 'jiangbei' },
+  { id: 'depot', name: '江北机修厂', kind: 'depot', cx: 88, cy: 34, district: 'guanyinqiao' },
   { id: 'coastguard', name: '航务塔', kind: 'coastguard', cx: 68, cy: 64, district: 'chaotianmen' },
   { id: 'press', name: '梯坎印刷所', kind: 'press', cx: 56, cy: 60, district: 'hongyadong' },
 ];
@@ -530,7 +530,126 @@ function stampSpans(cells, height) {
       }
     }
   }
+
+  // ---- 2. 岸线锚点 ----
+  const bridgeCellsAll = [];
+  for (let i = 0; i < cells.length; i++) if (cells[i] === CELL_BRIDGE) bridgeCellsAll.push(i);
+
+  /** 桥面高度累加器：同一格被多个 span 覆盖时取加权平均 */
+  const sum = new Float64Array(cells.length);
+  const wsum = new Float64Array(cells.length);
+
+  for (const s of SPANS) {
+    const head = s.pts[0], tail = s.pts[s.pts.length - 1];
+    const prevHead = s.pts[1], prevTail = s.pts[s.pts.length - 2];
+    // 朝江心（内）方向
+    const in0x = Math.sign(prevHead[0] - head[0]), in0y = Math.sign(prevHead[1] - head[1]);
+    const in1x = Math.sign(prevTail[0] - tail[0]), in1y = Math.sign(prevTail[1] - tail[1]);
+
+    const pathA = findShorePath(cells, head[0], head[1], -in0x, -in0y) || [];
+    const pathB = findShorePath(cells, tail[0], tail[1], -in1x, -in1y) || [];
+
+    const hA = pathA.length ? height[pathA[pathA.length - 1].y * MAP_W + pathA[pathA.length - 1].x]
+                            : BRIDGE_FALLBACK_H;
+    const hB = pathB.length ? height[pathB[pathB.length - 1].y * MAP_W + pathB[pathB.length - 1].x]
+                            : BRIDGE_FALLBACK_H;
+
+    // 中心线点列（世界无关，格坐标 + 弧长）
+    const nodes = [];
+    for (const p of pathA) nodes.push({ x: p.x, y: p.y, end: true });
+    for (let i = 0; i < s.pts.length; i++) nodes.push({ x: s.pts[i][0], y: s.pts[i][1], end: false });
+    for (const p of pathB) nodes.push({ x: p.x, y: p.y, end: true });
+
+    // 弧长
+    const cum = [0];
+    for (let i = 1; i < nodes.length; i++) {
+      cum.push(cum[i - 1] + Math.hypot(nodes[i].x - nodes[i - 1].x, nodes[i].y - nodes[i - 1].y));
+    }
+    const L = cum[cum.length - 1] || 1;
+    // 拱高：0.04 * 长度，上限 6 m
+    const crown = Math.min(6, Math.max(0, 0.04 * (L * CELL)));
+
+    // 沿折线密集取样，把高度写到覆盖到的桥格
+    for (let i = 1; i < nodes.length; i++) {
+      const a = nodes[i - 1], b = nodes[i];
+      const segLen = cum[i] - cum[i - 1];
+      const steps = Math.max(1, Math.round(segLen * 4));
+      for (let st = 0; st <= steps; st++) {
+        const f = st / steps;
+        const t = (cum[i - 1] + segLen * f) / L;
+        const x = Math.round(a.x + (b.x - a.x) * f);
+        const y = Math.round(a.y + (b.y - a.y) * f);
+        if (x < 0 || y < 0 || x >= MAP_W || y >= MAP_H) continue;
+        const j = y * MAP_W + x;
+        if (cells[j] !== CELL_BRIDGE) continue;
+        const deck = hA + (hB - hA) * t + crown * Math.sin(Math.PI * t);
+        sum[j] += deck;
+        wsum[j] += 1;
+      }
+    }
+  }
+
+  for (const j of bridgeCellsAll) {
+    if (wsum[j] > 0) height[j] = Math.max(3, sum[j] / wsum[j]);
+    else height[j] = Math.max(3, height[j] || BRIDGE_FALLBACK_H);
+  }
+
+  // ---- 3. 用 12% 纵坡约束松弛 ----
+  // 陆地格是硬约束（不动），桥格之间互相拉平；
+  // 反复迭代直到桥面与相邻陆地、以及相邻桥格的落差都不超过 3.6 m。
+  const MAX_STEP = BRIDGE_MAX_GRADE * CELL;   // 3.6 m / 30 m
+  for (let pass = 0; pass < 200; pass++) {
+    let worst = 0;
+    for (const j of bridgeCellsAll) {
+      const x = j % MAP_W, y = (j / MAP_W) | 0;
+      let h = height[j];
+      // 硬约束：与相邻陆地格的高差
+      for (const [dx, dy] of DIR4) {
+        const nx = x + dx, ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= MAP_W || ny >= MAP_H) continue;
+        const k = ny * MAP_W + nx;
+        if (cells[k] !== CELL_LAND) continue;
+        const excess = Math.abs(h - height[k]) - (MAX_STEP - 1e-3);
+        if (excess > 0) h += Math.sign(height[k] - h) * excess;
+      }
+      height[j] = h;
+      // 软约束：与相邻桥格的高差（记录最坏值判断收敛）
+      for (const [dx, dy] of DIR4) {
+        const nx = x + dx, ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= MAP_W || ny >= MAP_H) continue;
+        const k = ny * MAP_W + nx;
+        if (cells[k] !== CELL_BRIDGE) continue;
+        const d = Math.abs(height[j] - height[k]);
+        if (d > worst) worst = d;
+      }
+    }
+    // 桥格之间：每轮把超限对的中点拉近一半
+    for (const j of bridgeCellsAll) {
+      const x = j % MAP_W, y = (j / MAP_W) | 0;
+      for (const [dx, dy] of [[1, 0], [0, 1]]) {
+        const nx = x + dx, ny = y + dy;
+        if (nx >= MAP_W || ny >= MAP_H) continue;
+        const k = ny * MAP_W + nx;
+        if (cells[k] !== CELL_BRIDGE) continue;
+        const d = height[j] - height[k];
+        if (Math.abs(d) > MAX_STEP - 1e-3) {
+          const target = (height[j] + height[k]) * 0.5;
+          height[j] += (target - height[j]) * 0.5;
+          height[k] += (target - height[k]) * 0.5;
+        }
+      }
+    }
+    if (worst <= MAX_STEP - 1e-3) break;
+  }
+  // 桥面绝不能沉进江里
+  for (const j of bridgeCellsAll) height[j] = Math.max(1, height[j]);
+
+  // ---- 4. 标记 + 可行驶 ----
+  for (let i = 0; i < cells.length; i++) {
+    if (cells[i] === CELL_BRIDGE) BRIDGE_CELLS[i] = 1;
+  }
 }
+
 
 /**
  * 区域索引表。

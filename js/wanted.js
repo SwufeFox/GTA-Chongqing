@@ -18,16 +18,8 @@
      · 人不在圈内、又没人看见 → 连续 STAR_DECAY[wanted] 秒后降一星（一次一颗，不连锁）
    ============================================================ */
 
-import { G, hasLineOfSight } from './state.js';
-import * as World from './state.js';
+import { G, lineOfSight, surfaceHeightAt } from './state.js';
 import { clamp } from './core.js';
-
-/** 3D 视线判定：state.js 的新实现优先，旧的两点（XZ）版兜底 */
-const lineOfSight = World.lineOfSight
-  ?? ((x0, y0, z0, x1, y1, z1) => hasLineOfSight(x0, z0, x1, z1));
-
-/** 世界地面海拔 */
-const heightAtWorld = World.surfaceHeightAt ?? World.heightAtWorld;
 
 /** 每级通缉需要的热度下限（唯一的热度刻度） */
 export const STAR_HEAT = [0, 25, 60, 110, 170, 240];
@@ -330,7 +322,7 @@ export function reportCrime(kind, x, z, opts = {}) {
   const p = G.player;
   if (!p) return;
   const px = x ?? p.x, pz = z ?? p.z;
-  const py = heightAtWorld?.(px, pz) ?? 0;
+  const py = surfaceHeightAt(px, pz);
   const eyeY = py + 1.4;
 
   let witnessed = false;

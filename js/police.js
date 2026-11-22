@@ -18,6 +18,7 @@ import {
   wantedPressure, getLastKnownPos, getSearchRadius, isSearched, isPlayerSeen,
 } from './wanted.js';
 import { clamp, randRange, makeRng, normAngle, angleDiff } from './core.js';
+import { updateHelis, clearHelis } from './police/heli.js';
 
 /* 自定义驾驶员标记：绕开 vehicles.js 的交通 AI，由本模块驾驶 */
 const PURSUIT_DRIVER = 'pursuit';
@@ -91,7 +92,7 @@ export function updatePolice(dt) {
   updateGunfire(dt, p, pressure);
 
   /* ---- 徒步警员 ---- */
-  updateFootCops(dt, p, searched);
+  updateFootCops(dt, p, searched, pressure);
 
   /* ---- 路障 ---- */
   updateRoadblocks(dt, pressure, p, searched);
@@ -108,6 +109,9 @@ export function updatePolice(dt) {
     }
     NB.Audio.setSiren(sirenOn, G.wanted);
   }
+
+  /* ---- 直升机（3★ 起，带探照灯；4★+ 会点射）---- */
+  updateHelis(dt);
 }
 
 /* ============================================================
@@ -387,7 +391,7 @@ function removeCopPed(n) {
   disposePed(n);
 }
 
-function updateFootCops(dt, p, searched) {
+function updateFootCops(dt, p, searched, pressure) {
   /* 已经甩掉 / 星级不够：所有徒步警员停止追捕 */
   if (!searched || G.wanted < 2) {
     for (const n of G.npcs) {
@@ -405,10 +409,11 @@ function updateFootCops(dt, p, searched) {
     return;
   }
 
-  /* 上限 6 人 */
+  /* 上限：星级决定（wantedPressure().foot），再夹在硬上限内 */
+  const cap = clamp(pressure?.foot ?? MAX_FOOT_COPS, 0, MAX_FOOT_COPS);
   let count = 0;
   for (const n of G.npcs) if (n.isCop && !n.dead) count++;
-  if (count >= MAX_FOOT_COPS) return;
+  if (count >= cap) return;
 
   copTimer -= dt;
   if (copTimer > 0) return;
@@ -433,7 +438,7 @@ function updateFootCops(dt, p, searched) {
   }
 
   best.lastCopDrop = G.time;
-  const want = Math.min(2, MAX_FOOT_COPS - count, 1 + (rng() < 0.45 ? 1 : 0));
+  const want = Math.min(2, cap - count, 1 + (rng() < 0.45 ? 1 : 0));
   // 岗位撒在 LKP 周围，形成一圈搜索队形
   const spread = Math.max(6, Math.min(30, getSearchRadius()));
   const spawned = deployFootCops(best, want, lkp.x, lkp.z, spread);
@@ -603,5 +608,6 @@ export function clearPursuit() {
   }
   copTimer = 0;
 
+  clearHelis();
   if (window.NB?.Audio) NB.Audio.setSiren(false);
 }

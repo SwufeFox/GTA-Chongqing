@@ -833,7 +833,7 @@ function buildVehicleMesh(v) {
 
     paint.push({
       geo: loftX(roofSec, 14, 4.2),
-      color: (kind === 'police' || kind === 'taxi' || kind === 'ambulance') ? v.roof
+      color: (v.isPolice || kind === 'taxi' || kind === 'ambulance') ? v.roof
         : (kind === 'sports' || kind === 'muscle') ? accent : v.color,
     });
 
@@ -1132,7 +1132,7 @@ export function createVehicle(type, x, z, angle = 0, opts = {}) {
     radius: spec.len * 0.42,          // 撞墙判定半径
     len: spec.len, wid: spec.wid,
     color: opts.color != null ? opts.color : jitterColor(spec.color),
-    roof: spec.roof,
+    roof: opts.roof != null ? opts.roof : spec.roof,
     /* 两色车身的饰条色：下裙/跑车车顶用它，警车统一深色 */
     trim: opts.trim != null ? opts.trim : (type === 'police' ? 0x1b1f28 : pick(rng, TRIM_ACCENTS)),
     hp: opts.hp != null ? opts.hp : maxHp, maxHp,
@@ -1140,7 +1140,8 @@ export function createVehicle(type, x, z, angle = 0, opts = {}) {
     driver: opts.driver || null,      // null | 'player' | 'ai'
     aiTimer: 0, targetNode: -1, nodeIndex: -1, prevNode: -1, path: [],
     mesh: null,
-    isPolice: type === 'police',
+    /* faction: 'police' → 借用民用车体（如 4★ 特警卡车）也走警用涂装 / 警笛 / 路障 */
+    isPolice: type === 'police' || opts.faction === 'police',
     isSurveillance: !!opts.isSurveillance,
     escortDest: opts.escortDest || null,
     sirenOn: !!opts.sirenOn || (type === 'ambulance' && opts.driver === 'ai'),

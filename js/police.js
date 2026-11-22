@@ -161,17 +161,18 @@ function spawnPoliceCar(pressure, p, lkp, seen) {
     if (!isDrivable(c.cx, c.cy)) continue;
     if (attempt < 40 && !isRoad(c.cx, c.cy)) continue;   // 优先刷在路面上
 
-    const v = createVehicle(heavy ? 'truck' : 'police', x, z, ang);
-    v.isPolice = true;
+    /* 涂装在建网格前就要定好：公安深色，4★ 特警卡车更厚重 */
+    const v = createVehicle(heavy ? 'truck' : 'police', x, z, ang, {
+      faction: 'police',
+      color: heavy ? 0x1b1f2a : 0x14161d,
+      roof: 0x0d0f14,
+    });
     v.driver = PURSUIT_DRIVER;
     v.ctrlMode = 'external';
     v.sirenOn = true;
     v.aggressive = pressure.ram;
     v.fireTimer = randRange(rng, 0.8, 1.6);
     v.y = heightAtWorld(x, z);
-    /* 涂装：公安深色，特警更厚重 */
-    v.color = heavy ? 0x1b1f2a : 0x14161d;
-    v.roof = 0x0d0f14;
     v.heavy = heavy;
     /* 3★ 起：警车调得更快（只改这一辆，不动共享的 VEHICLE_TYPES） */
     if (pressure.fast && !heavy) {
@@ -518,8 +519,7 @@ function spawnRoadblock(p) {
     if (roadAng == null) continue;
     const blockAng = normAngle(roadAng + Math.PI / 2);  // 横着挡路
 
-    const v = createVehicle('police', x, z, blockAng);
-    v.isPolice = true;
+    const v = createVehicle('police', x, z, blockAng, { faction: 'police', color: 0x14161d, roof: 0x0d0f14 });
     v.driver = null;                 // 没人开：车停着，人站在旁边
     v.ctrlMode = 'external';
     v.sirenOn = true;
@@ -528,8 +528,6 @@ function spawnRoadblock(p) {
     v.blockZ = z;
     v.blockAngle = blockAng;
     v.y = heightAtWorld(x, z);
-    v.color = 0x14161d;
-    v.roof = 0x0d0f14;
     G.vehicles.push(v);
     pinRoadblockCar(v);
 

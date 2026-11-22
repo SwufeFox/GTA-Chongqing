@@ -3,6 +3,35 @@
 > 这些改动**必须由 ART 所有者执行**。GAMEPLAY 侧不改 ART 文件，
 > 只在这里写需求。每完成一项就把编号划掉并注明提交号。
 
+## 🔴 URGENT — 绘制调用 843（high）/ 420（low），P2.3 优化**未生效**
+
+在真实硬件（Intel UHD 630 / ANGLE D3D11，1550×737 CSS）上实测
+`await NBGame.debug.perf()`（120 帧窗口，逐帧 `info.reset()`）：
+
+| 档位 | 每帧 draw calls | 每帧三角形 | fps | pixelRatio |
+|---|---|---|---|---|
+| high | **843** | 2 486 898 | **6** | 1.24 |
+| low（阴影关） | **420** | 1 155 845 | **12** | 1.00 |
+| 目标 | ≤ 400 | — | ≥ 55 | — |
+
+> 注：本轮审计早期报过「1770 calls」。那个数字是**测量假象**——当时把
+> `renderer.info.autoReset` 关掉后只 `reset()` 了一次，然后等了两个 rAF，
+> 于是两帧的提交量被累加在一起（≈ 2 × 843）。上面这张表才是单帧真值。
+> 真值仍然远超目标，结论不变。
+
+`js/city.js` 的 shadow / chunk 优化**完全没有落地**：
+- `CHUNK_CELLS = 60`（1800 m 一块，应为 30 / 900 m）→ 视锥剔除几乎不省东西。
+- 没有 `sun.shadow.autoUpdate = false` + `needsUpdate` 驱动 → 每帧重渲染
+  2048² 阴影贴图，这是这条管线最贵的一项（low 档关阴影后 calls 直接腰斩）。
+
+**必须完成 `B2` + `B4` 才能接近 draw-call 目标：**
+- `B2`：`sun.shadow.autoUpdate = false`，玩家移动 >8 m 才置
+  `sun.shadow.needsUpdate = true`；夜里 `sun.castShadow = false`。
+- `B4`：`CHUNK_CELLS = 30`（900 m 一块）。
+
+验收：同一台机器 `NBGame.debug.perf()` 的 `calls` ≤ 400、`fps` ≥ 55。
+改完请回来勾掉本节。
+
 ## A 组 — 可以直接做，风险低
 
 ### A1 删除死代码 + 导出地标种类表

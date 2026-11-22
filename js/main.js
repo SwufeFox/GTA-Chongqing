@@ -691,6 +691,9 @@ let dialogueIndex = 0;
 let onDialogueEnd = null;
 let cutsceneT = 0;
 let cutsceneSkip = false;
+/* 过场镜头：一整段对白只用两个机位（开场 + 收尾），中途不跟着每句跳 */
+let cutSceneHalf = 0;      // 0 = 开场机位，1 = 收尾机位
+let cutMidpoint = 0;       // 切到收尾机位的那一句
 
 const CUT_MIN = 1.5;        // 每句最少停留
 function lineDuration(line) {
@@ -704,6 +707,9 @@ function showDialogue(lines, done) {
   onDialogueEnd = done ?? null;
   cutsceneT = 0;
   cutsceneSkip = false;
+  // 开场机位放在前半段，收尾机位在后半段：两句以上才真的有一次切换
+  cutSceneHalf = 0;
+  cutMidpoint = Math.max(1, Math.ceil(dialogueQueue.length / 2));
   G.mode = 'cutscene';
   UI.cutscene?.classList.add('on');
   UI.hud?.classList.add('hidden');      // 过场里没有 HUD（GTA 的做法）
@@ -717,7 +723,12 @@ function renderDialogueLine() {
   if (!line || !UI.cutscene) return;
   const who = UI.cutscene.querySelector('.who');
   const body = UI.cutscene.querySelector('.line');
-  if (who) who.textContent = line.who || '';
+  // 旁白（无说话人）不该留下一个空的名牌占位
+  if (who) {
+    const name = line.who || '';
+    who.textContent = name;
+    who.classList.toggle('empty', !name);
+  }
   if (body) body.textContent = line.text || '';
   // 每句轻微淡入
   const sub = UI.cutscene.querySelector('.sub');
@@ -735,6 +746,8 @@ function advanceDialogue() {
   dialogueIndex++;
   cutsceneT = 0;
   if (dialogueIndex >= dialogueQueue.length) { endCutscene(); return; }
+  // 一整段只用两个机位：走到中点才换一次，之后不再变
+  if (cutSceneHalf === 0 && dialogueIndex >= cutMidpoint) cutSceneHalf = 1;
   renderDialogueLine();
 }
 
@@ -748,16 +761,17 @@ function endCutscene() {
   if (cb) cb();
 }
 
-/** 过场镜头：按对白句数切换多机位角度并做碰撞避让 */
+/** 过场镜头：一整段对白两个机位（开场 / 收尾），各自做碰撞避让 */
 let cutAngle = 0;
 function updateCutsceneCamera(dt) {
   cutAngle += dt * 0.12;
   const px = player.x, pz = player.z;
   const py = player.obj ? player.obj.position.y : terrainHeightAt(px, pz);
-  const shot = dialogueIndex % 3;
-  const rWant = shot === 1 ? 2.9 : shot === 2 ? 5.1 : 3.9;
-  const yawOff = shot === 1 ? -1.4 : shot === 2 ? 0.65 : 2.1;
-  const camYOff = shot === 1 ? 1.72 : shot === 2 ? 2.15 : 1.56;
+  // 只有两个机位：0 开场（中景越肩），1 收尾（更近的低角度）
+  const shot = cutSceneHalf;
+  const rWant = shot === 1 ? 2.9 : 3.9;
+  const yawOff = shot === 1 ? -1.4 : 2.1;
+  const camYOff = shot === 1 ? 1.72 : 1.56;
   const lookYOff = shot === 1 ? 1.24 : 1.05;
   const dirX = Math.sin(cutAngle + yawOff);
   const dirZ = Math.cos(cutAngle + yawOff);
@@ -1985,12 +1999,12 @@ window.NBGame = {
         else traffic++;
       }
       return {
+        vehicles: G.vehicles.length,
+        peds: G.npcs.length,
         police,
+        helis: (G.helis || []).length,
         traffic,
         parked,
-        npcs: G.npcs.length,
-        helis: (G.helis || []).length,
-        vehicles: G.vehicles.length,
       };
     },
 

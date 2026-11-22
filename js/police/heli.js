@@ -7,7 +7,7 @@
    · 通缉清零 6 秒后、或飞得太远 → 撤走（灯光 / 光锥 / 网格一并释放）
    ============================================================ */
 
-import * as THREE from '../vendor/three.module.js';
+import * as THREE from '../../vendor/three.module.js';
 import { G, terrainHeightAt, lineOfSight } from '../state.js';
 import { loftY } from '../shapes.js';
 import { clamp, damp } from '../core.js';

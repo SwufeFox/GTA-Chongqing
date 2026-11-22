@@ -15,7 +15,7 @@
    甩掉的方式（不是「等热度衰减」）：
      · 警察只掌握「最后已知位置」LKP，不会精确跟踪玩家
      · LKP 周围有一个搜索圈：没被看见时慢慢铺开，重新看见你时迅速收拢
-     · 人不在圈内、又没人看见 → 每 8~12 秒降一星
+     · 人不在圈内、又没人看见 → 连续 STAR_DECAY[wanted] 秒后降一星（一次一颗，不连锁）
    ============================================================ */
 
 import { G, hasLineOfSight } from './state.js';
@@ -35,13 +35,12 @@ export const STAR_HEAT = [0, 25, 60, 110, 170, 240];
 /** 每级通缉的搜索圈半径（米） */
 export const SEARCH_R = [0, 60, 90, 120, 150, 180];
 
-/** 降星间隔基础值（秒）；星级越高，甩掉越慢 */
-const DECAY_BASE = 8;
-const DECAY_PER_STAR = 0.8;
+/** 每级通缉「被完全甩掉」所需的连续秒数 */
+export const STAR_DECAY = [0, 20, 35, 50, 65, 80];
 
 /** 搜索圈膨胀 / 收拢速度（米/秒） */
-const R_GROW = 3;
-const R_SHRINK = 30;
+const R_GROW = 4;
+const R_SHRINK = 40;
 const R_MIN = 12;              // 搜索圈最小半径：贴脸时的范围
 
 /* ============================================================
@@ -68,8 +67,8 @@ const CRIME_STARS = {
 const VISION_CONE = 1.15;      // 追捕视线视锥半角（rad）≈ ±66°
 const PROXIMITY = 22;          // 贴脸察觉半径：不用视线也能发现玩家
 const FOOT_PROXIMITY = 16;     // 徒步警员的贴身察觉半径
-const SEARCH_SUPPORT = 80;     // 搜索圈外还有这么多米内有警力 → 搜索仍然「有效」
-const DISPATCH_GRACE = 10;     // 刚犯事时的「警方正在赶来」时间：这段时间搜索视为有效
+const SEARCH_SUPPORT = 40;     // 搜索圈外还有这么多米内有警力 → 搜索仍然「有效」
+const DISPATCH_GRACE = 4;      // 刚犯事时的「警方正在赶来」时间：这段时间搜索视为有效
 
 /* 目击者判定：警车 70m / 徒步警员 45m / 路人 30m，±55° 视锥 */
 const WITNESS_CAR_R = 70;
@@ -89,6 +88,7 @@ let searchRadius = 0;          // 当前搜索半径（米）
 let seenNow = false;           // 本帧是否有警察看见玩家
 let unseenTime = 0;            // 连续没被看见的时间
 let decayTimer = 0;            // 距离下一次降星的计时
+let decayScale = 1;            // 调试：降星所需时间除以它
 let dropFlash = 0;             // 降星闪烁（雷达 / HUD 用，1 → 0）
 let nearestCopAtLkp = Infinity;// 搜索圈附近最近的警力距离
 let dispatchGrace = 0;         // 警方正在赶来的剩余时间
@@ -115,6 +115,11 @@ export function setLkp(x, z, r) {
   lkpValid = true;
   searchRadius = Math.max(R_MIN, r ?? SEARCH_R[G.wanted] ?? R_MIN);
   decayTimer = 0;
+}
+
+/** 调试：把降星所需时间除以 k（k 越大掉得越快） */
+export function setDecayScale(k) {
+  decayScale = k > 0 ? k : 1;
 }
 
 /**
@@ -453,7 +458,7 @@ export function updateWanted(dt) {
   }
 
   decayTimer += dt;
-  const need = DECAY_BASE + DECAY_PER_STAR * (G.wanted - 1);
+  const need = STAR_DECAY[G.wanted] / decayScale;
   if (decayTimer >= need) dropOneStar();
 }
 

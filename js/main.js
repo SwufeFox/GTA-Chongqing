@@ -16,8 +16,8 @@ import { Input, clamp, damp, dampAngle, formatMoney, makeRng } from './core.js';
 import { START_CELL, LANDMARKS, RADIO_STATIONS, DISTRICTS, MAP_W, MAP_H, CELL } from './mapdata.js';
 import { buildCity } from './city.js';
 import { createPlayer, placePlayer, updatePlayer, updateDriveBy, damagePlayer, revivePlayer, setWeapon, WEAPONS } from './player.js';
-import { createVehicle, spawnTraffic, updateVehicle, despawnFarVehicles, resolveVehicleCollisions } from './vehicles.js';
-import { spawnPed, updatePeds, despawnFarPeds, maintainPedDensity } from './npc.js';
+import { createVehicle, spawnTraffic, updateVehicle, despawnFarVehicles, resolveVehicleCollisions, removeVehicle } from './vehicles.js';
+import { spawnPed, updatePeds, despawnFarPeds, maintainPedDensity, disposePed } from './npc.js';
 import { initCombat, spawnBullet, updateBullets, updateEffects, damageNpc } from './combat.js';
 import { addHeat, updateWanted, clearWanted, wantedPressure, CRIMES } from './wanted.js';
 import { updatePolice, clearPursuit } from './police.js';
@@ -962,6 +962,64 @@ G.showPlace = showPlace;
 /* ============================================================
    流程
    ============================================================ */
+/**
+ * 重开一局：把上一局的实体、通缉、经济与任务进度清空。
+ * 世界（city / 路网 / 碰撞索引）不重建——只在同一座山上重新开始。
+ */
+function resetRun() {
+  /* 实体：先从场景摘掉并释放，再清空数组，否则旧网格会永远留在场上 */
+  for (let i = G.npcs.length - 1; i >= 0; i--) disposePed(G.npcs[i]);
+  G.npcs.length = 0;
+  for (let i = G.vehicles.length - 1; i >= 0; i--) removeVehicle(G.vehicles[i]);
+  G.vehicles.length = 0;
+
+  /* 拾取物：上一轮的网格也一并释放，然后按新一局重新铺一遍 */
+  for (const pk of G.pickups) {
+    const mesh = pk.mesh;
+    if (!mesh) continue;
+    mesh.parent?.remove(mesh);
+    mesh.traverse?.((o) => {
+      if (!o.isMesh) return;
+      o.geometry?.dispose();
+      const mats = Array.isArray(o.material) ? o.material : [o.material];
+      for (const m of mats) m?.dispose();
+    });
+  }
+  G.pickups = [];
+  initPickups(scene, G.map);
+
+  /* 通缉与追捕 */
+  G.heat = 0;
+  G.wanted = 0;
+  clearWanted();
+  clearPursuit();
+
+  /* 玩家：彻底下车、满血、空手 */
+  player.inVehicle = null;
+  G.inVehicle = null;
+  player.entering = null;
+  player.ads = false;
+  player.recoil = 0;
+  player.punchTimer = 0;
+  player.aimHoldTimer = 0;
+  player.hurtCooldown = 0;
+  player.obj.visible = true;
+  player.health = 100;
+  player.armor = 0;
+  player.alive = true;
+  G.ammo.pistol = 24;
+  G.ammo.smg = 60;
+  G.ammo.shotgun = 12;
+  player.weapon = 'fists';
+  setWeapon(player, 'fists');
+
+  /* 经济 / 统计 / 剧情进度（章节由调用方设定） */
+  G.money = 300;
+  G.stats = { pedsHit: 0, carsStolen: 0, jobs: 0 };
+  G.assets = {};
+  G.tutorialDone = false;
+}
+
 function startGame(fresh) {
   UI.title.classList.add('hidden');
   UI.wastedBanner?.classList.add('hidden');
@@ -972,12 +1030,8 @@ function startGame(fresh) {
   G.wanted = 0;
 
   if (fresh) {
+    resetRun();
     G.chapterIndex = FIRST_CHAPTER;
-    G.money = 300;
-    G.ammo.pistol = 24;
-    G.ammo.smg = 60;
-    G.ammo.shotgun = 12;
-    G.stats = { pedsHit: 0, carsStolen: 0, jobs: 0 };
     G.choices = {};
     G.blackout = false;
     lastDispatchWanted = 0;

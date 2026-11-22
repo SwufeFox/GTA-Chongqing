@@ -11,6 +11,8 @@ let group = null;
 
 /** 在玩家出生点附近与城市各处生成拾取物（严格使用 120×90 地图与地形海拔） */
 export function initPickups(scene, map) {
+  // 重开一局：先摘掉旧的 Group（其中的网格由调用方 / 本函数回收），避免每局多挂一个空节点
+  if (group?.parent) group.parent.remove(group);
   group = new THREE.Group();
   scene.add(group);
   G.pickups = [];

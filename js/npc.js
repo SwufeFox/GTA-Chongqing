@@ -5,7 +5,7 @@
 import * as THREE from '../vendor/three.module.js';
 import { loftY, roundedBox } from './shapes.js';
 import { G, resolveCollisions, worldToCell, cellToWorld, isDrivable, isRoad, lineOfSight, terrainHeightAt, slopeAt } from './state.js';
-import { clamp, damp, dampAngle, randRange, randInt, pick, makeRng } from './core.js';
+import { clamp, damp, dampAngle, angleDiff, randRange, randInt, pick, makeRng } from './core.js';
 import { circleVsOBB } from './physics.js';
 
 const rng = makeRng(5150077);
@@ -872,8 +872,19 @@ function applyAnimation(ped, dt) {
 function syncMesh(ped, dt = 0.016) {
   // 贴地：跟随地形高度
   ped.y = damp(ped.y, terrainHeightAt(ped.x, ped.z), 10, dt);
-  ped.mesh.position.set(ped.x, ped.y, ped.z);
-  ped.mesh.rotation.y = ped.angle;
+  /* 渲染插值：网格位置按上一步→这一步的真实位移插值（物理仍用当前值） */
+  const alpha = G.renderAlpha ?? 1;
+  const px = ped.renderX ?? ped.x;
+  const pz = ped.renderZ ?? ped.z;
+  const pa = ped.renderAngle ?? ped.angle;
+  ped.renderX = ped.x;
+  ped.renderZ = ped.z;
+  ped.renderAngle = ped.angle;
+  const rx = px + (ped.x - px) * alpha;
+  const rz = pz + (ped.z - pz) * alpha;
+  const ry = pa + angleDiff(ped.angle, pa) * alpha;
+  ped.mesh.position.set(rx, ped.y, rz);
+  ped.mesh.rotation.y = ry;
 }
 
 /** 守卫向玩家开火 */

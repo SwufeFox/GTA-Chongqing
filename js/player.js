@@ -4,7 +4,7 @@
 
 import * as THREE from '../vendor/three.module.js';
 import { G, resolveCollisions, worldToCell, isDrivable, terrainHeightAt, slopeAt } from './state.js';
-import { clamp, damp, dampAngle, normAngle } from './core.js';
+import { clamp, damp, dampAngle, normAngle, angleDiff } from './core.js';
 import { loftY, roundedBox, mergeGeos } from './shapes.js';
 import { circleVsOBB } from './physics.js';
 import { panicPedsAround } from './npc.js';
@@ -945,10 +945,18 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
   p.gun.visible = p.weapon !== 'fists';
 
   const squashOffset = p.landSquash > 0 ? -Math.sin((p.landSquash / 0.18) * Math.PI) * 0.08 : 0;
+  /* 渲染插值：网格位置按上一步→这一步的真实位移插值（物理/查询仍用当前值） */
+  const alpha = G.renderAlpha ?? 1;
+  const prevX = p.renderX ?? p.x;
+  const prevZ = p.renderZ ?? p.z;
+  const prevAngle = p.renderAngle ?? p.angle;
+  p.renderX = p.x;
+  p.renderZ = p.z;
+  p.renderAngle = p.angle;
   p.obj.position.y = p.y + (p.grounded ? Math.abs(Math.sin(phase * 2)) * 0.04 * gait : 0) + squashOffset;
-  p.obj.position.x = p.x;
-  p.obj.position.z = p.z;
-  p.obj.rotation.y = p.angle;
+  p.obj.position.x = prevX + (p.x - prevX) * alpha;
+  p.obj.position.z = prevZ + (p.z - prevZ) * alpha;
+  p.obj.rotation.y = prevAngle + angleDiff(p.angle, prevAngle) * alpha;
   // 身体始终直立地面，仅冲刺时极微前倾（不再随山坡仰倒）
   p.obj.rotation.x = damp(p.obj.rotation.x, (sprint && moving && p.grounded && !aiming) ? 0.08 : 0, 10, dt);
   // 射击

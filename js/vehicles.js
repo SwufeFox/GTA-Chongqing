@@ -1515,6 +1515,19 @@ function kickVehicleImpact(v, speed) {
 }
 
 function updateVehiclePose(v, dt, lat, longitudinalAccel) {
+  /* 渲染插值：记下这一步开始前的位姿，网格位置用 prev→cur 按 G.renderAlpha 插值。
+     物理/查询始终读 v.x / v.z / v.angle 的当前值。 */
+  const prevX = v.renderX ?? v.x;
+  const prevZ = v.renderZ ?? v.z;
+  const prevAngle = v.renderAngle ?? v.angle;
+  v.renderX = v.x;
+  v.renderZ = v.z;
+  v.renderAngle = v.angle;
+  const alpha = G.renderAlpha ?? 1;
+  const rx = prevX + (v.x - prevX) * alpha;
+  const rz = prevZ + (v.z - prevZ) * alpha;
+  const rAngle = prevAngle + angleDiff(v.angle, prevAngle) * alpha;
+
   const load = clamp(longitudinalAccel / 12, -1, 1);
   v.loadPitch = damp(v.loadPitch, load * MAX_LOAD_PITCH, 8, dt);
   if (v.type === 'moto') {
@@ -1534,9 +1547,9 @@ function updateVehiclePose(v, dt, lat, longitudinalAccel) {
   const roadJitter = Math.abs(v.speed) > 1.5
     ? Math.sin((G.time || 0) * 24 + v.x * 0.7) * Math.min(0.014, Math.abs(v.speed) * 0.0005)
     : 0;
-  v.mesh.position.set(v.x, v.y + shake + roadJitter, v.z);
+  v.mesh.position.set(rx, v.y + shake + roadJitter, rz);
   v.mesh.rotation.order = 'YZX';
-  v.mesh.rotation.y = -v.angle;
+  v.mesh.rotation.y = -rAngle;
   v.mesh.rotation.z = v.pitch + v.loadPitch;
   v.mesh.rotation.x = (v.bodyRoll || 0) + (v.terrainRoll || 0);
 }

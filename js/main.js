@@ -1728,6 +1728,8 @@ function step(dt) {
 
 /** 渲染与每帧一次的呈现：只读世界状态，dtReal 只用于平滑/补偿。 */
 function render(dtReal, simSteps) {
+  // 本帧一步都没跑：位置就是上一次模拟的结果，不该再插值
+  if (simSteps === 0) G.renderAlpha = 1;
   // 引擎音是逐帧的参数斜坡（setTargetAtTime）：放渲染侧，
   // 一帧跑多个模拟步时不该把同一个值重复推给音频线程。
   if (G.mode === 'play') {
@@ -1778,6 +1780,11 @@ function loop() {
     steps++;
   }
   if (steps === MAX_STEPS) acc = 0;   // 追不上就丢掉积压，而不是越补越慢
+
+  /* 渲染插值权重：0 → 刚好落在上一步，<1 → 落在两步之间（绝不用 >= 1 的值） */
+  G.renderAlpha = acc / STEP;
+  if (!(G.renderAlpha >= 0)) G.renderAlpha = 0;
+  else if (G.renderAlpha > 0.999) G.renderAlpha = 0.999;
 
   render(frameDt, steps);
 }

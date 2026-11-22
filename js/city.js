@@ -3263,9 +3263,10 @@ export function buildCity(scene, map, opts = {}) {
             colliders.push({ x: bx, z: bz, hw: colHw, hd: colHd, h: baseY + h + tierH + 0.4 });
 
             // 霓虹招牌：0~2 块，高楼贴墙，中低层带悬挑钢架双面伸出人行道上方（港味/山城夜街视觉纵深）
-            // 两个 rng() 无条件消耗，保证 gating 不挪动随机流（城市布局逐格不变）。
-            const signRoll = rng() < 0.28 ? 0 : (rng() < 0.62 ? 1 : 2);
-            const signNum = neonBuilding ? signRoll : 0;
+            // 循环永远跑满 signNum 次、把该消耗的 rng() 全部消耗掉，
+            // 只是非霓虹楼不落地几何 —— 这样 gating 不会挪动随机流，城市布局逐格不变。
+            const signNum = rng() < 0.28 ? 0 : (rng() < 0.62 ? 1 : 2);
+            const emitSign = neonBuilding;
             for (let s = 0; s < signNum; s++) {
                 const vertical = h >= 10;
                 const sw = vertical ? rr(rng, 2.2, 3.4) : rr(rng, 3.0, 5.4);
@@ -3277,6 +3278,7 @@ export function buildCity(scene, map, opts = {}) {
                 const layout = vertical ? neonAtlasV : neonAtlasH;
                 const bucket = vertical ? signGeosV : signGeosH;
                 const overhang = !vertical && facing.length > 0 && sy >= baseY + 4.3 && sw <= 4.4 && rng() < 0.42;
+                if (!emitSign) continue;      // rng 已消耗，只是不落地
                 if (overhang) {
                     const f = facing[s % facing.length];
                     const reach = sw * 0.5 + 0.65;

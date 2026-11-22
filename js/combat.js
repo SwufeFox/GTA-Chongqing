@@ -117,7 +117,7 @@ export function updateBullets(dt) {
           const dx = p.x - b.x, dz = p.z - b.z;
           const py = p.y ?? terrainHeightAt(p.x, p.z);
           if (dx * dx + dz * dz < 0.72 && b.y >= py && b.y <= py + 1.85) {
-            G.onPlayerDamaged?.(b.dmg);
+            G.onPlayerDamaged?.(b.dmg, 'bullet', b.x, b.z);
             makeSpark(b.x, b.y, b.z);
             hit = true;
           }
@@ -240,7 +240,7 @@ export function explode(x, y, z, radius, dmg) {
   // 伤害与冲击波推力
   const p = G.player;
   if (p && !p.inVehicle && Math.hypot(p.x - x, p.z - z) < radius) {
-    G.onPlayerDamaged?.(dmg * 0.6);
+    G.onPlayerDamaged?.(dmg * 0.6, 'blast', x, z);
   }
   for (const npc of G.npcs) {
     if (npc.dead) continue;

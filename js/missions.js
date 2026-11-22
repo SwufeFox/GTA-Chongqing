@@ -1,11 +1,34 @@
 /* ============================================================
-   missions.js — 七单活儿
+   missions.js — 八单活儿
    每一单都发生在路上：送货、追车、尾行、护送、拆继、大停电、全城直播。
    ============================================================ */
 
-export const FIRST_CHAPTER = 0;
+/* 目标类型: goto|pickup|drop|destroy|destroyVeh|chase|tail|escort|survive|waves|interact|steal */
+
+export const FIRST_CHAPTER = 1;
+
+export const CHAPTER_LABELS = ['序', '一', '二', '三', '四', '五', '六', '七'];
 
 export const CHAPTERS = [
+  {
+    id: 'ch0',
+    index: 0,
+    title: '开机',
+    subtitle: 'FIRST START',
+    district: 'yuzhong',
+    start: { cx: 58, cy: 60 },
+    brief: '先弄一辆车。街上任何一辆都行——F 上车。',
+    reward: 150,
+    dialogueIn: [
+      { who: '老周', text: '车就停在楼下，别用走的。' },
+      { who: '阿岚', text: '钥匙在锁孔里，走。' },
+    ],
+    dialogueOut: [{ who: '老周', text: '路上小心，雾里没人给你让路。' }],
+    objectives: [
+      { type: 'steal', label: '抢一辆车', cx: 58, cy: 60 },
+      { type: 'goto', label: '开回十八梯', cx: 58, cy: 60, radius: 3.0 },
+    ],
+  },
   {
     id: 'ch1',
     index: 1,
@@ -25,18 +48,14 @@ export const CHAPTERS = [
       { who: '阿岚', text: '机器能响就行。' },
     ],
     objectives: [
-      { type: 'goto', label: '开到七号码头调度中心', cx: 94, cy: 74, radius: 3.0, seconds: 80,
-        comms: [{ at: 0.1, who: '老周', text: '过江上桥往南岸区走，仓库就在码头堆场后面。' }],
-        failReason: '太慢了，仓库换班，门已经上了锁' },
-      { type: 'pickup', label: '取回功放模块', cx: 94, cy: 74, radius: 2.6, item: '功放模块' },
-      // 第二幕：拿到东西才发现有人先动过手
+      { type: 'goto', label: '开到七号码头调度中心', cx: 94, cy: 74, radius: 3.0,
+        comms: [{ at: 0.1, who: '老周', text: '过江上桥往南岸区走，仓库就在码头堆场后面。' }] },
       { type: 'destroy', label: '清理仓库外围守卫', cx: 94, cy: 74, radius: 6, count: 2,
         twist: '功放是热的。卷帘门拉开了 —— 里面有人拔了枪。',
-        comms: [{ at: 0.15, who: '老周', text: '听见枪声了，货场只有两个看门的，速战速决！' }],
-        failReason: '守仓的人把你压在了货架之间' },
-      { type: 'drop', label: '把功放送回十八梯', cx: 58, cy: 60, radius: 3.0, seconds: 75,
-        comms: [{ at: 0.2, who: '阿岚', text: '东西拿到，正在过桥回十八梯。' }],
-        failReason: '路上耽搁太久，老周被人请去喝茶了' },
+        comms: [{ at: 0.15, who: '老周', text: '听见枪声了，货场只有两个看门的，速战速决！' }] },
+      { type: 'pickup', label: '取回功放模块', cx: 94, cy: 74, radius: 2.6, item: '功放模块' },
+      { type: 'drop', label: '把功放送回十八梯', cx: 58, cy: 60, radius: 3.0, crimeOnComplete: { kind: 'gunshot', force: true },
+        comms: [{ at: 0.2, who: '阿岚', text: '东西拿到，正在过桥回十八梯。' }] },
     ],
   },
   {
@@ -60,16 +79,12 @@ export const CHAPTERS = [
       { type: 'goto', label: '开到渝光老影棚外围', cx: 27, cy: 16, radius: 3.2,
         comms: [{ at: 0.25, who: '小雀', text: '北边江湾冷清，盯紧后门坡道。' }] },
       { type: 'chase', label: '逼停带母带的逃逸车', cx: 33, cy: 18, radius: 5,
-        chaseLimit: 320,
-        comms: [{ at: 0.1, who: '小雀', text: '人上了车往东拐了！直接撞停或者打爆它！' }],
-        failReason: '车跑没影了，母带跟着一起消失' },
+        comms: [{ at: 0.1, who: '小雀', text: '人上了车往东拐了！直接撞停或者打爆它！' }] },
       // 第二幕：撞停之后才知道带子是假的，真的在另一辆接应车上
       { type: 'destroyVeh', label: '截停第二辆接应车', cx: 33, cy: 18, radius: 6, count: 1,
-        twist: '箱子里是空白拷贝！真母带在巷口那辆接应车里 —— 它刚起步。',
-        failReason: '接应车开出了城区' },
-      { type: 'drop', label: '把母带送到雾都电台', cx: 26, cy: 60, radius: 3.0, seconds: 90,
-        comms: [{ at: 0.2, who: '铁梅', text: '直播窗还有一分半，甩掉条子直接进巷子！' }],
-        failReason: '电台的时段过了，带子送不进直播' },
+        twist: '箱子里是空白拷贝！真母带在巷口那辆接应车里 —— 它刚起步。' },
+      { type: 'drop', label: '把母带送到雾都电台', cx: 26, cy: 60, radius: 3.0,
+        comms: [{ at: 0.2, who: '铁梅', text: '直播窗还有一分半，甩掉条子直接进巷子！' }] },
     ],
   },
   {
@@ -92,16 +107,13 @@ export const CHAPTERS = [
     objectives: [
       { type: 'goto', label: '开到闸门桥头蹲守', cx: 70, cy: 47, radius: 3.2 },
       { type: 'tail', label: '保持距离尾行目标车辆', cx: 70, cy: 48, radius: 5, seconds: 24,
-        comms: [{ at: 0.1, who: '麦雅', text: '他上路了。保持 15 到 80 米，贴进 10 米会触发警报！' }],
-        failReason: '被反跟踪系统锁定，他加速逃进了岔路' },
+        comms: [{ at: 0.1, who: '麦雅', text: '他上路了。保持 15 到 80 米，贴进 10 米会触发警报！' }] },
       { type: 'pickup', label: '趁他进厂，取走工程图纸', cx: 73, cy: 49, radius: 4.0, item: '工程图纸' },
       // 第二幕：图纸到手才发现还有一份副本留在车上
       { type: 'destroyVeh', label: '摧毁他的备份复印车', cx: 73, cy: 49, radius: 6, count: 1,
-        twist: '图纸只有东岸半套！另一半在车尾箱复印机里 —— 别让那台车开走！',
-        failReason: '备份车带着副本走了' },
-      { type: 'drop', label: '送到江北机修厂', cx: 88, cy: 34, radius: 3.0, seconds: 80,
-        comms: [{ at: 0.15, who: '麦雅', text: '厂门给你留半扇，开进来！' }],
-        failReason: '机修厂关门了，麦雅等不到图纸' },
+        twist: '图纸只有东岸半套！另一半在车尾箱复印机里 —— 别让那台车开走！' },
+      { type: 'drop', label: '送到江北机修厂', cx: 88, cy: 34, radius: 3.0,
+        comms: [{ at: 0.15, who: '麦雅', text: '厂门给你留半扇，开进来！' }] },
     ],
   },
   {
@@ -123,17 +135,12 @@ export const CHAPTERS = [
     ],
     objectives: [
       { type: 'destroyVeh', label: '拆掉十八梯监控车', cx: 58, cy: 60, radius: 5, count: 1, surveillance: true,
-        seconds: 70,
-        comms: [{ at: 0.1, who: '阿德', text: '第一台在十八梯路口兜圈，撞翻或者拿枪轰炸它！' }],
-        failReason: '监控车开走了，天线还在发' },
-      { type: 'destroyVeh', label: '拆掉滨江路监控车', cx: 52, cy: 60, radius: 5, count: 1, surveillance: true,
-        seconds: 70, failReason: '第二辆车出城了' },
-      { type: 'destroyVeh', label: '拆掉朝天门监控车', cx: 66, cy: 69, radius: 5, count: 1, surveillance: true,
-        seconds: 70, failReason: '第三辆车开进派出所院里了' },
+        comms: [{ at: 0.1, who: '阿德', text: '第一台在十八梯路口兜圈，撞翻或者拿枪轰炸它！' }] },
+      { type: 'destroyVeh', label: '拆掉滨江路监控车', cx: 52, cy: 60, radius: 5, count: 1, surveillance: true },
+      { type: 'destroyVeh', label: '拆掉朝天门监控车', cx: 66, cy: 69, radius: 5, count: 1, surveillance: true },
       // 第二幕：三辆拆完，第四辆移动中继紧急出动
-      { type: 'destroyVeh', label: '追毁第四辆移动中继车', cx: 66, cy: 69, radius: 8, count: 1, surveillance: true,
-        twist: '阿德切进频道：「见鬼，不止三台！第四台应急中继刚开出地库！」',
-        failReason: '移动中继跑出了覆盖范围' },
+      { type: 'chase', label: '追毁第四辆移动中继车', cx: 66, cy: 69, radius: 8,
+        twist: '阿德切进频道：「见鬼，不止三台！第四台应急中继刚开出地库！」' },
     ],
   },
   {
@@ -173,17 +180,12 @@ export const CHAPTERS = [
     objectives: [
       { type: 'goto', label: '开到市警总部外墙', cx: 66, cy: 62, radius: 3.2 },
       { type: 'destroy', label: '清掉总部前院守卫', cx: 66, cy: 62, radius: 5, count: 3,
-        seconds: 90,
-        comms: [{ at: 0.1, who: '赫德森', text: '院里三名保安挡住侧梯了，压制他们！' }],
-        failReason: '里面的人叫了增援，楼封了' },
+        comms: [{ at: 0.1, who: '赫德森', text: '院里三名保安挡住侧梯了，压制他们！' }] },
       // 修复：从警局 (66,62) 掩护白色厢车开向洪崖洞码头 (57,62)
       { type: 'escort', label: '护送白色厢车去洪崖洞码头', fromCx: 66, fromCy: 62, cx: 57, cy: 62, radius: 6,
-        comms: [{ at: 0.15, who: '赫德森', text: '我在车里！帮我撞开拦路警车，别让厢车被打爆！' }],
-        failReason: '厢车被打成了筛子，赫德森没撑住' },
+        comms: [{ at: 0.15, who: '赫德森', text: '我在车里！帮我撞开拦路警车，别让厢车被打爆！' }] },
       { type: 'chase', label: '拦截码头外劫人的黑车', cx: 59, cy: 62, radius: 8,
-        chaseLimit: 300,
-        twist: '码头厢车是调虎离山！赫德森刚上岸就被一辆黑车强行接走 —— 追上去！',
-        failReason: '接应的车冲上高架，跟丢了' },
+        twist: '码头厢车是调虎离山！赫德森刚上岸就被一辆黑车强行接走 —— 追上去！' },
     ],
   },
   {
@@ -204,19 +206,16 @@ export const CHAPTERS = [
       { who: '阿岚', text: '刚卡进磁头。' },
     ],
     objectives: [
-      { type: 'goto', label: '冲上南山变电站', cx: 96, cy: 78, radius: 3.2, seconds: 85,
-        comms: [{ at: 0.15, who: '老周', text: '盘山路弯急，慢点入弯稳着上南山！' }],
-        failReason: '变电站提前合闸自检，入口焊死了' },
-      { type: 'destroy', label: '解决变电站守卫', cx: 96, cy: 78, radius: 5, count: 3,
-        seconds: 90, failReason: '守卫把闸推回去了，赫德森被按在配电盘上' },
+      { type: 'goto', label: '冲上南山变电站', cx: 96, cy: 78, radius: 3.2,
+        comms: [{ at: 0.15, who: '老周', text: '盘山路弯急，慢点入弯稳着上南山！' }] },
+      { type: 'destroy', label: '解决变电站守卫', cx: 96, cy: 78, radius: 5, count: 3 },
+      { type: 'interact', label: '拉下总闸', cx: 96, cy: 78, radius: 6, hold: 1.5, blackout: true },
       // 第二幕：全城真黑灯 45 秒！
-      { type: 'survive', label: '全城停电！在黑夜中撑住 45 秒', cx: 96, cy: 78, radius: 8, seconds: 45, failWhenDead: true, blackout: true,
+      { type: 'survive', label: '全城停电！在黑夜中撑住 45 秒', cx: 96, cy: 78, radius: 8, seconds: 45, failWhenDead: true,
         twist: '总闸砸下，整座山城万家灯火同时熄灭。你的车灯与红蓝警灯成了山夜里仅有的光。',
-        comms: [{ at: 0.25, who: '赫德森', text: '主电网全部掉线！坚持 45 秒等应急电源过载！' }],
-        failReason: '黑暗里条子还是循着车灯围上来了' },
-      { type: 'goto', label: '趁黑夜冲回十八梯装母带', cx: 58, cy: 60, radius: 3.0, seconds: 80,
-        comms: [{ at: 0.1, who: '铁梅', text: '电路通了！趁街头警察还没重新定位，快回阁楼！' }],
-        failReason: '供电恢复，主机自动锁死' },
+        comms: [{ at: 0.25, who: '赫德森', text: '主电网全部掉线！坚持 45 秒等应急电源过载！' }] },
+      { type: 'goto', label: '趁黑夜冲回十八梯装母带', cx: 58, cy: 60, radius: 3.0,
+        comms: [{ at: 0.1, who: '铁梅', text: '电路通了！趁街头警察还没重新定位，快回阁楼！' }] },
     ],
   },
   {
@@ -255,19 +254,20 @@ export const CHAPTERS = [
       ],
     },
     objectives: [
-      { type: 'goto', label: '开到朝天门航务塔下方', cx: 68, cy: 64, radius: 3.2, seconds: 75,
-        failReason: '塔门落锁，开麦的窗口错过了' },
-      { type: 'survive', label: '守住航务塔广播 75 秒', cx: 68, cy: 64, radius: 5, seconds: 75, failWhenDead: true,
+      { type: 'goto', label: '开到朝天门航务塔下方', cx: 68, cy: 64, radius: 3.2 },
+      { type: 'interact', label: '推流广播', cx: 68, cy: 64, radius: 5, hold: 3,
         comms: [
           { at: 0.08, who: '麦雅', text: '推流开始了！所有频段已被强切到 88.6 和 89.3！' },
+        ] },
+      { type: 'survive', label: '守住航务塔广播 75 秒', cx: 68, cy: 64, radius: 5, seconds: 75, failWhenDead: true,
+        starsOnStart: 3, starsMidway: 5,
+        comms: [
           { at: 0.50, who: '陈铎', text: '过半了！街面条子开始往航务塔猛冲，找掩体周旋！' },
           { at: 0.85, who: '老周', text: '最后十秒！全城出租车司机都在按喇叭声援咱们！' },
-        ],
-        failReason: '广播还没放完，信号就被掐断了' },
+        ] },
       // 第二幕：讲完了，去下游码头登船撤离
-      { type: 'goto', label: '突围撤到洪崖洞码头吊脚楼', cx: 57, cy: 62, radius: 3.0, seconds: 65,
-        twist: '播音结束！麦雅吼道：「快撤！沿滨江路冲回码头吊脚楼，老周开船接咱们！」',
-        failReason: '江雾封航，接应船不得不先开走了' },
+      { type: 'goto', label: '突围撤到洪崖洞码头吊脚楼', cx: 57, cy: 62, radius: 3.0,
+        twist: '播音结束！麦雅吼道：「快撤！沿滨江路冲回码头吊脚楼，老周开船接咱们！」' },
     ],
   },
 ];

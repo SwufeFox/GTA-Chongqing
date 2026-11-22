@@ -533,3 +533,45 @@ export function drawBigMap(canvas) {
   ctx.stroke();
   ctx.restore();
 }
+
+/**
+ * 全图右下角的四行图例：主线 / 副业 / 喷漆 / 警察。
+ * 每行一个小色块 + 说明，画在地图右下角的半透明底板上。
+ */
+function drawMapLegend(ctx, W, H) {
+  const rows = [
+    { color: '#ffd23d', text: '主线' },
+    { color: '#c45bff', text: '副业' },
+    { color: '#3df0ff', text: '喷漆' },
+    { color: '#4f9dff', text: '警察' },
+  ];
+  const padX = 12, rowH = 18, boxW = 118;
+  const boxH = rows.length * rowH + padX * 2 - 4;
+  const x0 = W - boxW - 14, y0 = H - boxH - 14;
+
+  ctx.save();
+  ctx.fillStyle = 'rgba(6,10,22,0.78)';
+  ctx.strokeStyle = 'rgba(61,240,255,0.28)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  if (ctx.roundRect) ctx.roundRect(x0, y0, boxW, boxH, 8);
+  else ctx.rect(x0, y0, boxW, boxH);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.font = 'bold 11px sans-serif';
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    const cy = y0 + padX + i * rowH + 5;
+    ctx.fillStyle = r.color;
+    ctx.fillRect(x0 + padX, cy - 4, 8, 8);
+    ctx.strokeStyle = 'rgba(0,0,0,0.6)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(x0 + padX, cy - 4, 8, 8);
+    ctx.fillStyle = 'rgba(226,232,246,0.92)';
+    ctx.fillText(r.text, x0 + padX + 16, cy);
+  }
+  ctx.restore();
+}

@@ -7,11 +7,11 @@
    ============================================================ */
 
 import * as THREE from '../vendor/three.module.js';
-import { G, cellToWorld, worldToCell, heightAtWorld, isDrivable } from './state.js';
+import { G, cellToWorld, worldToCell, terrainHeightAt, isDrivable } from './state.js';
 import { Input, clamp, damp, randRange, randInt, pick, makeRng } from './core.js';
 import { createVehicle, removeVehicle } from './vehicles.js';
 import { spawnPed } from './npc.js';
-import { raiseStars } from './wanted.js';
+import * as Wanted from './wanted.js';
 
 
 const rng = makeRng(90210);
@@ -64,8 +64,8 @@ function makeMarker(color, radius = 3.2, height = 9) {
 
 /** 放一个标记到世界坐标（网格未建时安全跳过） */
 function placeMarker(mesh, x, z) {
-  const y = heightAtWorld(x, z);
   if (!mesh) return;
+  const y = terrainHeightAt(x, z);
   mesh.position.set(x, y, z);
   mesh.visible = true;
 }
@@ -144,20 +144,20 @@ function syncTargetIndicators(t) {
   const obj = G.currentObjective?.obj;
   if (obj) {
     if (missionEscort && !missionEscort.destroyed && missionEscort.hp > 0) {
-      entries.push({ x: missionEscort.x, y: (missionEscort.y ?? heightAtWorld(missionEscort.x, missionEscort.z)) + 3.1, z: missionEscort.z, cyan: true });
+      entries.push({ x: missionEscort.x, y: (missionEscort.y ?? terrainHeightAt(missionEscort.x, missionEscort.z)) + 3.1, z: missionEscort.z, cyan: true });
     }
     if (missionVeh && !missionVeh.destroyed && missionVeh.hp > 0) {
-      entries.push({ x: missionVeh.x, y: (missionVeh.y ?? heightAtWorld(missionVeh.x, missionVeh.z)) + 2.8, z: missionVeh.z, cyan: false });
+      entries.push({ x: missionVeh.x, y: (missionVeh.y ?? terrainHeightAt(missionVeh.x, missionVeh.z)) + 2.8, z: missionVeh.z, cyan: false });
     }
     for (const v of missionTargets) {
       if (v && !v.destroyed && v.hp > 0) {
-        entries.push({ x: v.x, y: (v.y ?? heightAtWorld(v.x, v.z)) + (v.spec?.h ?? 1.9) + 1.05, z: v.z, cyan: false });
+        entries.push({ x: v.x, y: (v.y ?? terrainHeightAt(v.x, v.z)) + (v.spec?.h ?? 1.9) + 1.05, z: v.z, cyan: false });
       }
     }
     if (obj.type === 'destroy' || obj.type === 'waves') {
       for (const n of G.npcs) {
         if (n.isGuard && !n.isCop && !n.dead) {
-          entries.push({ x: n.x, y: (n.mesh?.position.y ?? heightAtWorld(n.x, n.z)) + 2.45, z: n.z, cyan: false });
+          entries.push({ x: n.x, y: (n.mesh?.position.y ?? terrainHeightAt(n.x, n.z)) + 2.45, z: n.z, cyan: false });
         }
       }
     }
@@ -475,7 +475,7 @@ function startRampage() {
   }
   // 街头屠杀：直接抬到 1★（满街开枪本身就是报案，不依赖某个目击者）
   const rp = G.player;
-  if (rp) raiseStars(1, rp.x, rp.z);
+  if (rp) Wanted.raiseStars(1, rp.x, rp.z);
   showToast('横冲直撞', `${limit} 秒内放倒 ${need} 个`);
   return true;
 }
@@ -1082,6 +1082,48 @@ export function updateObjective(st, dt) {
     }
   }
   return null;
+}
+
+/** destroy / waves 共用：目标圈里活着的守卫数（HUD 与判定必须同源） */
+function countAliveGuards(st) {
+  if (!G.npcs) return 0;
+  const cx = st?.world?.x ?? 0, cz = st?.world?.z ?? 0;
+  let n = 0;
+  for (const npc of G.npcs) {
+    if (!npc.isGuard || npc.isCop || npc.dead) continue;
+    if (Math.hypot(npc.x - cx, npc.z - cz) < 42) n++;
+  }
+  return n;
+}
+
+/** 任务给的通缉压力：第 N 单要求直接抬到 N 星 */
+function applyMissionHeat(stars) {
+  const p = G.player;
+  Wanted.raiseStars(stars, p?.x ?? 0, p?.z ?? 0);
+}
+
+/** 任务完成时附带的一次性罪行（例如 ch1 送货触发的举报） */
+function applyMissionCrime(spec) {
+  if (!spec) return;
+  const p = G.player;
+  Wanted.reportCrime(spec.kind || 'missionForce', p?.x ?? 0, p?.z ?? 0, { force: !!spec.force });
+}
+
+/** 护送车卡住：挪回最近路面并重排路点 */
+function nudgeEscort(t) {
+  const sp = snapToRoad(t.x, t.z);
+  t.x = sp.x;
+  t.z = sp.z;
+  t.y = terrainHeightAt(t.x, t.z);
+  t.speed = 0;
+  t.vx = 0;
+  t.vz = 0;
+  t.stuckTimer = 0;
+  t.path = [];
+  t.targetNode = -1;
+  t.prevNode = -1;
+  t.nodeIndex = -1;
+  t.aiTimer = 0;
 }
 
 /** 目标进度文案 */

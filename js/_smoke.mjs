@@ -125,6 +125,17 @@ for (const lm of LANDMARKS) {
   check(`${lm.id} (${lm.cx},${lm.cy}) 落点正确`, (v === 1 || v === 2) && dn === lm.district,
     `cell=${v} district=${dn} 期望=${lm.district}`);
 }
+// 渲染侧必须实现数据侧声明的每一种 kind，否则地标会静默缺楼
+{
+  const { LANDMARK_KINDS } = await import('./city.js');
+  const built = new Set(LANDMARK_KINDS);
+  const wanted = new Set(LANDMARKS.map((l) => l.kind));
+  const missing = [...wanted].filter((k) => !built.has(k));
+  const extra = [...built].filter((k) => !wanted.has(k));
+  check('LANDMARK_KINDS 与 LANDMARKS 的 kind 集合一致',
+    missing.length === 0 && extra.length === 0,
+    `缺 ${missing.join(',') || '无'} / 多 ${extra.join(',') || '无'} (${built.size} 种)`);
+}
 
 console.log('\n== 任务 ==');
 check('8 单活儿', CHAPTERS.length === 8, `${CHAPTERS.length}`);

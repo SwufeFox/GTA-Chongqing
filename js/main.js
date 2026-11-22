@@ -38,6 +38,7 @@ import { setWeather } from './world/weather.js';
 import { QUALITY_PRESETS, loadTier, saveTier, stepTier } from './quality.js';
 import { buildMinimapBase, drawMinimap, drawBigMap } from './minimap.js';
 import { saveGame, loadGame, hasSave } from './save.js';
+import { loadManifest, assetStatus, model, tex, withFallback } from './assets.js';
 import { CHAPTERS, FIRST_CHAPTER, CHAPTER_LABELS } from './missions.js';
 import { captureCheckpoint, restoreCheckpoint, clearCheckpoint } from './mission/checkpoint.js';
 import {
@@ -329,11 +330,16 @@ function syncSettingsUI() {
 
 function buildWorld() {
   const map = initMap();
+  /* 资产清单：异步读取，绝不阻塞建城；缺失时只有一条警告，全部走程序生成几何 */
+  const assetsReady = loadManifest('assets/manifest.json');
   player = createPlayer();
   G.player = player;
 
   city = buildCity(scene, map, { quality: 'high', playerPos: player });
   G.city = city;
+
+  // 建城后报一次资产状态（清单为空时 loaded=0，不影响任何构建步骤）
+  assetsReady.then(() => console.log('[assets] 资产状态', assetStatus()));
 
   /* 路网图（节点 / 路段 / 寻路）：追捕驾驶与交通 AI 共用同一张图 */
   G.roadnet = buildRoadNetwork(map);
@@ -1932,6 +1938,8 @@ window.NBGame = {
   roadnet: () => G.roadnet,
   player: () => player,
   THREE,
+  /** 资产系统（调试）：清单状态 / 模型 / 贴图 / 程序生成回落 */
+  assets: { status: () => assetStatus(), model, tex, withFallback },
   // 调试用：直接跳到某一单
   goChapter: (i) => { G.markerLock = false; startChapter(i); },
   // 调试用：镜头 / 传送 / 时间

@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "_comment": "Schema: models[key] = { url: string (GLB, relative to site root), scale?: number, lod1?: string }. textures[key] = { url: string (WebP/PNG) }. Keys follow docs/ASSET-CONTRACT.md: car_<type>, ped_<role>_<a|b|c>, bld_<kind>, prop_<name>; every model needs an _lod1 sibling key. Empty objects mean the runtime falls back to procedural geometry.",
+  "models": {},
+  "textures": {}
+}

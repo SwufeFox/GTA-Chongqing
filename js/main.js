@@ -1,0 +1,1564 @@
+/* ============================================================
+   main.js — 雾层九重 NINE FOG TIERS
+   一辆车，一座城，一晚。开车、抢车、搞事、被追、发财。
+   ============================================================ */
+
+import * as THREE from '../vendor/three.module.js';
+import { EffectComposer } from '../vendor/postprocessing/EffectComposer.js';
+import { RenderPass } from '../vendor/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from '../vendor/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from '../vendor/postprocessing/OutputPass.js';
+import {
+  G, initMap, buildColliderIndex, worldToCell, cellToWorld,
+  isDrivable, heightAtWorld,
+} from './state.js';
+import { Input, clamp, damp, dampAngle, formatMoney, makeRng } from './core.js';
+import { START_CELL, LANDMARKS, RADIO_STATIONS, DISTRICTS, MAP_W, MAP_H, CELL } from './mapdata.js';
+import { buildCity } from './city.js';
+import { createPlayer, placePlayer, updatePlayer, updateDriveBy, damagePlayer, revivePlayer, setWeapon, WEAPONS } from './player.js';
+import { createVehicle, spawnTraffic, updateVehicle, despawnFarVehicles, resolveVehicleCollisions } from './vehicles.js';
+import { spawnPed, updatePeds, despawnFarPeds, maintainPedDensity } from './npc.js';
+import { initCombat, spawnBullet, updateBullets, updateEffects, damageNpc } from './combat.js';
+import { addHeat, updateWanted, clearWanted, wantedPressure, CRIMES } from './wanted.js';
+import { updatePolice, clearPursuit } from './police.js';
+import { initPickups, updatePickups } from './pickups.js';
+import { initAtmosphere, updateAtmosphere } from './atmosphere.js';
+import {
+  initStreet, updateStreetMarkers, updateStreetCash, updateStreetHints,
+  wantedFlash, checkPedImpacts, seedStreetCash, dropCash, showHint,
+  tryStealVehicle, findStealableVehicle, boardVehicle, reactToHorn, panicTrafficNear,
+} from './street.js';
+import { buildStreetProps } from './props.js';
+import { initPaint, updatePaint } from './paint.js';
+import { buildMinimapBase, drawMinimap, drawBigMap } from './minimap.js';
+import { saveGame, loadGame, hasSave } from './save.js';
+import { CHAPTERS, FIRST_CHAPTER } from './missions.js';
+import {
+  initJobs, updateJobs, setMissionMarker, clearMissionMarker as jobsClearMarker,
+  beginObjective as jobsBeginObjective, updateObjective as jobsUpdateObjective,
+  objectiveText as jobsObjectiveText, clearObjective, startActivity, stopActivity,
+  updateJobToasts, showToast as jobsToast, nearbyActivity as jobsNearbyActivity,
+} from './jobs.js';
+
+/* ============================================================
+   渲染器 + 全屏响应式 + UnrealBloom 后处理 + 动态光源
+   ============================================================ */
+const canvas = document.getElementById('game');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.25));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.16;
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(62, (window.innerWidth || 1280) / (window.innerHeight || 720), 0.4, 6000);
+let camDistCur;
+
+const composer = new EffectComposer(renderer);
+const renderPass = new RenderPass(scene, camera);
+const bloomPass = new UnrealBloomPass(
+  new THREE.Vector2(window.innerWidth || 1280, window.innerHeight || 720),
+  0.30, 0.45, 0.90
+);
+const outputPass = new OutputPass();
+composer.addPass(renderPass);
+composer.addPass(bloomPass);
+composer.addPass(outputPass);
+
+function resize() {
+  const w = Math.max(320, window.innerWidth || 1280);
+  const h = Math.max(240, window.innerHeight || 720);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  renderer.setSize(w, h, false);
+  composer.setSize(w, h);
+  bloomPass.resolution.set(w, h);
+}
+resize();
+addEventListener('resize', resize);
+
+/* 程序化 512×256 赛博山城天际线 PMREM：给湿滑路面、车漆和玻璃提供霓虹城市反射 */
+(function buildEnvironment() {
+  const W = 512, H = 256;
+  const c = document.createElement('canvas');
+  c.width = W; c.height = H;
+  const ctx = c.getContext('2d');
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0.00, '#0b1126');
+  grad.addColorStop(0.32, '#202348');
+  grad.addColorStop(0.48, '#48325a');
+  grad.addColorStop(0.54, '#7e5d84');
+  grad.addColorStop(0.60, '#1f2238');
+  grad.addColorStop(1.00, '#0a0b16');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+  // 剪影天际线与灯带
+  const rngEnv = makeRng(909);
+  for (let i = 0; i < 42; i++) {
+    const bx = rngEnv() * W;
+    const bw = 6 + rngEnv() * 14;
+    const bh = 10 + rngEnv() * 34;
+    ctx.fillStyle = '#120e24';
+    ctx.fillRect(bx, H * 0.54 - bh, bw, bh);
+  }
+  const bokeh = ['rgba(61,240,255,0.85)', 'rgba(255,46,136,0.85)', 'rgba(255,210,110,0.85)', 'rgba(170,150,255,0.75)'];
+  for (let i = 0; i < 150; i++) {
+    const x = rngEnv() * W;
+    const y = H * 0.42 + rngEnv() * (H * 0.24);
+    ctx.fillStyle = bokeh[i % bokeh.length];
+    ctx.fillRect(x, y, 2 + rngEnv() * 5, 1.5 + rngEnv() * 2.5);
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.mapping = THREE.EquirectangularReflectionMapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  pmrem.compileEquirectangularShader();
+  G.envMap = pmrem.fromEquirectangular(tex).texture;
+  scene.environment = G.envMap;
+  scene.environmentIntensity = 0.75;
+  tex.dispose();
+  pmrem.dispose();
+})();
+
+/* 4 盏实时动态光源：车前聚光大灯、警灯红蓝闪光、枪口火光、爆炸闪光 */
+const carHeadSpot = new THREE.SpotLight(0xfff1d8, 0, 52, Math.PI / 5.5, 0.48, 1.35);
+const policeFlashLight = new THREE.PointLight(0xff2a55, 0, 26, 1.5);
+const muzzleLight = new THREE.PointLight(0xffcf6e, 0, 14, 2);
+const explosionLight = new THREE.PointLight(0xff7722, 0, 48, 1.4);
+scene.add(carHeadSpot, carHeadSpot.target, policeFlashLight, muzzleLight, explosionLight);
+
+let muzzleFlashTimer = 0;
+let expFlashTimer = 0;
+G.flashMuzzle = (x, y, z) => {
+  muzzleLight.position.set(x, y, z);
+  muzzleFlashTimer = 0.065;
+};
+G.flashExplosion = (x, y, z) => {
+  explosionLight.position.set(x, y, z);
+  expFlashTimer = 0.42;
+};
+
+function updateDynamicLights(dtReal) {
+  const v = player?.inVehicle;
+  const h = ((G.timeOfDay % 24) + 24) % 24;
+  const night = (h >= 18 || h <= 6.5) ? 1.0 : 0.25;
+  if (v && v.headlights && !v.destroyed) {
+    const c = Math.cos(v.angle), s = Math.sin(v.angle);
+    const hy = (v.y ?? heightAtWorld(v.x, v.z)) + (v.type === 'moto' ? 0.95 : 0.85);
+    const fx = (v.len || 4.2) * 0.42;
+    carHeadSpot.position.set(v.x + c * fx, hy, v.z + s * fx);
+    const ax = v.x + c * 22, az = v.z + s * 22;
+    carHeadSpot.target.position.set(ax, heightAtWorld(ax, az) + 0.1, az);
+    carHeadSpot.intensity = G.blackout ? 18 : 11 * night;
+  } else {
+    carHeadSpot.intensity = 0;
+  }
+
+  let bestCop = null, bestD = 48;
+  for (const cop of G.vehicles) {
+    if (!cop.isPolice || !cop.sirenOn || cop.destroyed) continue;
+    const d = player ? Math.hypot(cop.x - player.x, cop.z - player.z) : 999;
+    if (d < bestD) { bestD = d; bestCop = cop; }
+  }
+  if (bestCop) {
+    const phase = Math.floor(G.time * 4.5) % 2;
+    policeFlashLight.color.setHex(phase === 0 ? 0xff2850 : 0x2e88ff);
+    policeFlashLight.position.set(bestCop.x, (bestCop.y ?? heightAtWorld(bestCop.x, bestCop.z)) + 1.9, bestCop.z);
+    policeFlashLight.intensity = 5.5 * clamp(1 - bestD / 52, 0.2, 1);
+  } else {
+    policeFlashLight.intensity = 0;
+  }
+
+  if (muzzleFlashTimer > 0) {
+    muzzleFlashTimer = Math.max(0, muzzleFlashTimer - dtReal);
+    muzzleLight.intensity = 7.2 * (muzzleFlashTimer / 0.065);
+  } else {
+    muzzleLight.intensity = 0;
+  }
+
+  if (expFlashTimer > 0) {
+    expFlashTimer = Math.max(0, expFlashTimer - dtReal);
+    explosionLight.intensity = 16.0 * (expFlashTimer / 0.42);
+  } else {
+    explosionLight.intensity = 0;
+  }
+}
+
+G.scene = scene;
+G.camera = camera;
+G.renderer = renderer;
+
+/* ============================================================
+   UI
+   ============================================================ */
+const UI = {
+  hud: document.getElementById('hud'),
+  radarWrap: document.getElementById('radar-wrap'),
+  radar: document.getElementById('radar'),
+  radarCtx: document.getElementById('radar').getContext('2d'),
+  wanted: document.getElementById('wanted'),
+  money: document.getElementById('money'),
+  moneyPop: document.getElementById('money-pop'),
+  health: document.querySelector('#stats .health i'),
+  armor: document.querySelector('#stats .armor i'),
+  objTitle: document.querySelector('#objective .obj-title'),
+  objText: document.querySelector('#objective .obj-text'),
+  wpName: document.querySelector('#weapon .wp-name'),
+  wpAmmo: document.querySelector('#weapon .wp-ammo'),
+  driveHud: document.getElementById('drive-hud'),
+  spdNum: document.getElementById('spd-num'),
+  vhpBar: document.querySelector('#drive-hud .vhp'),
+  vhpFill: document.querySelector('#drive-hud .vhp i'),
+  radioName: document.querySelector('#radio .rd-name'),
+  hint: document.getElementById('hint'),
+  ambient: document.getElementById('ambient'),
+  toast: document.getElementById('toast'),
+  crosshair: document.getElementById('crosshair'),
+  placeBanner: document.getElementById('place-banner'),
+  flash: document.getElementById('wantedflash'),
+  wastedBanner: document.getElementById('wasted-banner'),
+  wastedMain: document.querySelector('#wasted-banner .wb-main'),
+  wastedSub: document.querySelector('#wasted-banner .wb-sub'),
+  cutscene: document.getElementById('cutscene'),
+  title: document.getElementById('title'),
+  controls: document.getElementById('controls'),
+  pause: document.getElementById('pause'),
+  mapview: document.getElementById('mapview'),
+  bigmap: document.getElementById('bigmap'),
+  brief: document.getElementById('brief'),
+  briefChapter: document.querySelector('#brief .brief-chapter'),
+  briefTitle: document.querySelector('#brief .brief-title'),
+  briefText: document.querySelector('#brief .brief-text'),
+  briefObj: document.querySelector('#brief .brief-obj'),
+  briefReward: document.querySelector('#brief .brief-reward'),
+  interlude: document.getElementById('interlude'),
+  chapterNum: document.querySelector('#interlude .chapter-num'),
+  chapterTitle: document.querySelector('#interlude .chapter-title'),
+  chapterSub: document.querySelector('#interlude .chapter-sub'),
+  result: document.getElementById('result'),
+  resTitle: document.querySelector('#result .res-title'),
+  resBody: document.querySelector('#result .res-body'),
+  ending: document.getElementById('ending'),
+  endBody: document.querySelector('#ending .end-body'),
+  choice: document.getElementById('choice'),
+  fade: document.getElementById('fade'),
+};
+
+const Audio = window.NB?.Audio ?? null;
+G.audio = Audio;
+
+/* ============================================================
+   世界
+   ============================================================ */
+let city = null;
+let player = null;
+const cameraTarget = new THREE.Vector3();
+let camYaw = Math.PI * 0.75;
+let camAutoHold = 0;     // 鼠标输入后暂停自动回正的剩余时间（秒）
+let camPitch = 0.22;
+let camDistance = 4.6;
+let camHeight = 1.72;
+let camShoulder = 0;
+let camFov = 62;
+let mouseLook = false;
+
+function buildWorld() {
+  const map = initMap();
+  player = createPlayer();
+  G.player = player;
+
+  city = buildCity(scene, map, { quality: 'high', playerPos: player });
+  G.city = city;
+
+  // 喷漆店 + 街道道具：墙与道具的碰撞盒一并进城市碰撞索引（必须在建索引时汇总）
+  const paintColliders = initPaint(scene);
+  const baseColliders = city.colliders.concat(paintColliders);
+  const propColliders = buildStreetProps(scene, map, baseColliders) || [];
+  G.colliders = buildColliderIndex(baseColliders.concat(propColliders));
+
+  initCombat(scene);
+  initAtmosphere(scene);
+  initStreet(scene);
+  initJobs(scene);
+  initPickups(scene, map);
+  scene.add(player.obj);
+
+  // 出生点：渝中母城平坦街道 (57,58) 人行道旁（面朝北向主干道，身旁停着可抢跑车）
+  const startRoad = cellToWorld(START_CELL.cx - 1, START_CELL.cy);
+  const clear = (px, pz, r = 1.6) => {
+    const list = G.colliders.query(px, pz, r);
+    for (const b of list) {
+      if (px > b.x - b.hw - r && px < b.x + b.hw + r &&
+          pz > b.z - b.hd - r && pz < b.z + b.hd + r) return false;
+    }
+    return true;
+  };
+  let px = startRoad.x + 8.5, pz = startRoad.z + 3.0;
+  if (!clear(px, pz, 1.4)) {
+    outer:
+    for (let r = 2; r <= 24; r += 2) {
+      for (let a = 0; a < 16; a++) {
+        const ang = (a / 16) * Math.PI * 2;
+        const nx = startRoad.x + Math.cos(ang) * r;
+        const nz = startRoad.z + Math.sin(ang) * r;
+        if (clear(nx, nz, 1.4)) { px = nx; pz = nz; break outer; }
+      }
+    }
+  }
+  placePlayer(player, px, pz);
+  player.angle = Math.PI;
+  player.aimAngle = Math.PI;
+
+  // 停在平坦路缘的跑车与特色载具，开局即可抢车或骑摩托穿街
+  const parkSpot = (type, x, z, ang, opts = {}) => {
+    if (!clear(x, z, 1.8) || !isDrivable(x, z)) return;
+    const pv = createVehicle(type, x, z, ang, { driver: null, speed: 0, ...opts });
+    pv.parked = true;
+    pv.y = heightAtWorld(x, z);
+    G.vehicles.push(pv);
+  };
+  const carX = startRoad.x + 4.8, carZ = startRoad.z - 1.5;
+  parkSpot('sports', carX, carZ, -Math.PI * 0.5, { headlights: true });
+  parkSpot('moto', startRoad.x + 12.2, startRoad.z - 2.2, -Math.PI * 0.5, { headlights: true });
+  const musW = cellToWorld(59, 55);
+  parkSpot('muscle', musW.x + 4.5, musW.z, 0);
+  const suvW = cellToWorld(84, 71);
+  parkSpot('suv', suvW.x - 4.0, suvW.z, Math.PI * 0.5);
+  const hosp = LANDMARKS.find((l) => l.id === 'hospital');
+  if (hosp) {
+    const hw = cellToWorld(hosp.cx, hosp.cy);
+    for (const [ox, oz, ang] of [[15, 0, Math.PI * 0.5], [-15, 0, -Math.PI * 0.5], [0, 15, 0], [0, -15, Math.PI]]) {
+      if (clear(hw.x + ox, hw.z + oz, 2.0) && isDrivable(hw.x + ox, hw.z + oz)) {
+        parkSpot('ambulance', hw.x + ox, hw.z + oz, ang);
+        break;
+      }
+    }
+  }
+
+  buildMinimapBase(map);
+  seedStreetCash(24);
+
+  G.ammo.pistol = 24;
+  G.ammo.smg = 60;
+  G.ammo.shotgun = 12;
+  G.money = 300;
+  G.stats = { pedsHit: 0, carsStolen: 0, jobs: 0 };
+}
+
+/* ============================================================
+   相机
+   ============================================================ */
+function updateCamera(dt) {
+  if (!player) return;
+
+  const t = player.inVehicle ? player.inVehicle : player;
+  const tx = t.x, tz = t.z;
+  const ty = player.inVehicle ? heightAtWorld(tx, tz) : player.y;
+
+  // 指针锁定（默认）或未锁定时按住右键拖动，鼠标直接转视角
+  const locked = document.pointerLockElement === canvas;
+  if (locked || (!locked && mouseLook)) {
+    const sens = locked ? (player.ads ? 0.0017 : 0.0026) : 0.0042;
+    camYaw -= Input.mouse.dx * sens;
+    camPitch = clamp(camPitch + Input.mouse.dy * sens * 0.62, -0.14, 0.72);
+    if (Math.abs(Input.mouse.dx) > 0 || Math.abs(Input.mouse.dy) > 0) camAutoHold = 1.3;
+  }
+  // 防御：任何异常输入都不该让相机变成 NaN —— NaN 会让整屏一直黑到重开
+  if (!Number.isFinite(camYaw)) camYaw = 0;
+  if (!Number.isFinite(camPitch)) camPitch = 0.2;
+
+  camAutoHold = Math.max(0, camAutoHold - dt);
+  if (G.mode === 'wasted') {
+    camYaw += dt * 0.42;
+    camPitch = damp(camPitch, 0.54, 1.8, dt);
+  } else if (player.inVehicle) {
+    if (camAutoHold <= 0) {
+      // 混合车头与实际行驶方向，高速漂移时相机自然带出侧滑角度
+      const v = player.inVehicle;
+      const spd = Math.hypot(v.vx, v.vz);
+      const sr = clamp(spd / (v.spec?.maxSpeed || 32), 0, 1);
+      const travelAng = spd > 4 ? Math.atan2(v.vz, v.vx) : v.angle;
+      const blendAng = v.angle + Math.atan2(Math.sin(travelAng - v.angle), Math.cos(travelAng - v.angle)) * 0.35;
+      const desired = -Math.PI / 2 - blendAng;
+      camYaw = dampAngle(camYaw, desired, 4.8 + sr * 3.0, dt);
+      camPitch = damp(camPitch, 0.17, 2.2, dt);
+    }
+  }
+
+  // 按住 C 查看车后追兵（经典 GTA 后视镜头）
+  const rearView = G.mode === 'play' && !!player.inVehicle && Input.down('KeyC');
+  const activeYaw = rearView ? (-Math.PI / 2 - player.inVehicle.angle + Math.PI) : camYaw;
+
+  // 开车动态 FOV 速度感 / 步行右键越肩 ADS 推近
+  const inVeh = !!player.inVehicle;
+  const ads = G.mode === 'play' && !inVeh && !!player.ads;
+  const speedRatio = inVeh ? clamp(Math.abs(player.inVehicle.speed) / (player.inVehicle.spec?.maxSpeed || 34), 0, 1) : 0;
+  const wantDist = G.mode === 'wasted' ? 7.2 : (inVeh ? (6.8 + speedRatio * 1.5) : (ads ? 2.7 : 4.6));
+  const wantHigh = G.mode === 'wasted' ? 2.2 : (inVeh ? 2.45 : (ads ? 1.62 : 1.72));
+  const wantShoulder = ads ? 0.62 : 0;
+  const wantFov = inVeh ? (62 + speedRatio * 14) : (ads ? 48 : 62);
+
+  camDistance = damp(camDistance, wantDist, G.mode === 'wasted' ? 2.5 : (ads ? 9 : 5), dt);
+  if (camDistCur === undefined) camDistCur = camDistance;
+  camHeight = damp(camHeight, wantHigh, ads ? 9 : 5, dt);
+  camShoulder = damp(camShoulder, wantShoulder, 10, dt);
+  camFov = damp(camFov, wantFov, 7, dt);
+  if (Math.abs(camera.fov - camFov) > 0.08) {
+    camera.fov = camFov;
+    camera.updateProjectionMatrix();
+  }
+
+  // 右肩偏移向量（水平向右）
+  const shX = Math.cos(activeYaw) * camShoulder;
+  const shZ = -Math.sin(activeYaw) * camShoulder;
+
+  // 球坐标：绕玩家一圈，pitch 越小越平视
+  const back = camDistance * Math.cos(camPitch);
+  const up = camDistance * Math.sin(camPitch);
+
+  let cx = tx + shX + Math.sin(activeYaw) * back;
+  let cz = tz + shZ + Math.cos(activeYaw) * back;
+  let cy = ty + camHeight + up;
+
+  // 相机不能穿墙：沿视线采样，被挡就把距离截断
+  let allowed = camDistance;
+  if (G.colliders) {
+    const dx = cx - (tx + shX), dz = cz - (tz + shZ);
+    const steps = 14;
+    for (let s = 1; s <= steps; s++) {
+      const f = s / steps;
+      const px = tx + shX + dx * f, pz = tz + shZ + dz * f;
+      const py = ty + camHeight + up * f;
+      let blocked = false;
+      const list = G.colliders.query(px, pz, 0.75);
+      for (const b of list) {
+        if (px > b.x - b.hw && px < b.x + b.hw &&
+            pz > b.z - b.hd && pz < b.z + b.hd &&
+            py < b.h) { blocked = true; break; }
+      }
+      if (blocked) { allowed = camDistance * Math.max(0, (s - 1) / steps); break; }
+    }
+  }
+
+  // 拉近是立即的（否则缓动途中会穿墙），回弹才缓动
+  if (allowed < camDistCur) camDistCur = allowed;
+  else camDistCur = damp(camDistCur, allowed, 3.5, dt);
+  camDistCur = Math.max(0.9, camDistCur);
+
+  const back2 = camDistCur * Math.cos(camPitch);
+  const up2 = camDistCur * Math.sin(camPitch);
+  const fx = tx + shX + Math.sin(activeYaw) * back2;
+  const fz = tz + shZ + Math.cos(activeYaw) * back2;
+  // 贴墙时适度抬高相机视角，避免遮挡主角同时不显得生硬
+  const tight = 1 - Math.min(1, camDistCur / wantDist);
+  let fy = ty + camHeight + up2 + tight * tight * 1.35;
+
+  const terrainAtCam = heightAtWorld(fx, fz);
+  if (fy < terrainAtCam + 0.9) fy = terrainAtCam + 0.9;
+
+  camera.position.set(fx, fy, fz);
+
+  // 镜头震动（开枪后坐 / 撞车 / 爆炸）
+  if (G.camShake > 0) {
+    const s = G.camShake * 0.35;
+    camera.position.x += (Math.random() - 0.5) * s;
+    camera.position.y += (Math.random() - 0.5) * s * 0.7;
+    camera.position.z += (Math.random() - 0.5) * s;
+    G.camShake = Math.max(0, G.camShake - dt * 2.8);
+  }
+
+  // 看向玩家胸口/车顶稍上方（ADS 时也带右肩偏移，准星与镜头平行）
+  const lookY = ty + (inVeh ? 1.8 : (ads ? 1.56 : 1.45));
+  cameraTarget.set(tx + shX, lookY, tz + shZ);
+  camera.lookAt(cameraTarget);
+}
+
+/* ============================================================
+   战斗回调
+   ============================================================ */
+const combatCtx = {
+  audio: Audio,
+  onShoot: (muzzle, dir, dmg, range) => {
+    spawnBullet(muzzle.x, muzzle.y, muzzle.z, dir.x, dir.y, dir.z, dmg, range, true);
+    for (const npc of G.npcs) {
+      if (npc.dead) continue;
+      if (Math.hypot(npc.x - player.x, npc.z - player.z) < 26) {
+        npc.state = 'flee';
+        npc.panicTimer = 7;
+      }
+    }
+    panicTrafficNear(muzzle.x, muzzle.z, 30);
+    // 开枪本身就会被听见（GTA：2★ 起）
+    addHeat(8);
+  },
+  onMelee: (p, w, heavy) => {
+    const fx = Math.sin(p.angle), fz = Math.cos(p.angle);
+    let best = null, bestScore = 99;
+    for (const npc of G.npcs) {
+      if (npc.dead) continue;
+      const dx = npc.x - p.x, dz = npc.z - p.z;
+      const d = Math.hypot(dx, dz);
+      if (d > 3.0) continue;
+      const dot = d > 0.05 ? (dx * fx + dz * fz) / d : 1;
+      if (dot < 0.2) continue;
+      const score = d - dot * 0.8;
+      if (score < bestScore) { bestScore = score; best = npc; }
+    }
+    if (best) {
+      damageNpc(best, heavy ? Math.round(w.dmg * 1.45) : w.dmg, fx, fz);
+      G.camShake = Math.max(G.camShake || 0, heavy ? 0.16 : 0.08);
+      addHeat(CRIMES.pedHit);
+    }
+  },
+  onEnterVehicle: (v) => {
+    if (boardVehicle(player, v)) G.stats.carsStolen++;
+  },
+  onReloadRequest: () => {
+    for (const pk of G.pickups) {
+      if (pk.kind === 'ammo' && Math.hypot(pk.x - player.x, pk.z - player.z) < 2.6) {
+        G.ammo.pistol = Math.min(120, G.ammo.pistol + 30);
+        G.ammo.smg = Math.min(240, G.ammo.smg + 60);
+        G.ammo.shotgun = Math.min(40, G.ammo.shotgun + 8);
+        pk.taken = true;
+        Audio?.sfx('pickup');
+        showToast('弹药补给', '+ 手枪30 / 冲锋枪60 / 霰弹8');
+        return;
+      }
+    }
+    showHint('附近没有弹药');
+  },
+  onDeath: () => startWasted('wasted', '你被放倒了', '雾霭的巡逻车从你身边开过去，没有人下车。'),
+};
+
+G.onPlayerDamaged = (dmg) => damagePlayer(player, dmg, combatCtx);
+G.onReachMarker = (ch) => onReachMarker(ch);
+G.onNpcKilled = (npc) => {
+  if (Math.random() < 0.7) dropCash(npc.x, npc.z, 20 + Math.floor(Math.random() * 65));
+};
+
+/* ============================================================
+   慢镜头倒地 / 被捕序列 -> 医院 / 警局结算
+   ============================================================ */
+function startWasted(kind, title, line) {
+  if (G.mode === 'wasted' || G.mode === 'result') return;
+  G.mode = 'wasted';
+  G.wasted = { kind, title, line, t: 0, dur: 2.35 };
+  player.entering = null;
+  Audio?.setEngine(false);
+  Audio?.setSiren(false);
+  Audio?.stopRadio();
+  if (UI.wastedBanner) {
+    UI.wastedBanner.classList.toggle('busted', kind === 'busted');
+    if (UI.wastedMain) UI.wastedMain.textContent = kind === 'busted' ? 'BUSTED' : 'WASTED';
+    if (UI.wastedSub) UI.wastedSub.textContent = title;
+    UI.wastedBanner.classList.remove('hidden');
+  }
+}
+
+function busted(title, line) {
+  if (G.mode === 'result') return;
+  G.mode = 'result';
+  G.wasted = null;
+  UI.wastedBanner?.classList.add('hidden');
+  Audio?.setEngine(false);
+  Audio?.setSiren(false);
+
+  const fee = Math.min(G.money, 300 + G.wanted * 250);
+  showResult(title, `<p>${line}</p>
+    <p style="margin-top:12px">${G.wanted > 0 ? '他们把你带到派出所，登记，按手印，收走了你身上的现金。' : '有人在雾里把你捡了回来。'}</p>
+    <p class="reward" style="margin-top:18px">− ${formatMoney(fee)}</p>`, () => {
+    UI.result.classList.add('hidden');
+    G.money = Math.max(0, G.money - fee);
+    clearWanted();
+    clearPursuit();
+    const hosp = cellToWorld(60, 58);
+    revivePlayer(player, hosp.x + 4, hosp.z + 4);
+    G.mode = 'play';
+    // 丢掉的进度：任务中断，回简报重接
+    if (G.mission && !G.mission.done) {
+      G.mission = null;
+      startChapter(G.chapterIndex);
+    }
+  });
+}
+
+/* ============================================================
+   对话
+   ============================================================ */
+let dialogueQueue = [];
+let dialogueIndex = 0;
+let onDialogueEnd = null;
+let cutsceneT = 0;
+let cutsceneSkip = false;
+
+const CUT_MIN = 1.5;        // 每句最少停留
+function lineDuration(line) {
+  return Math.max(CUT_MIN, 0.9 + (line.text?.length || 0) * 0.085);
+}
+
+function showDialogue(lines, done) {
+  if (!lines || !lines.length) { done?.(); return; }
+  dialogueQueue = lines.slice();
+  dialogueIndex = 0;
+  onDialogueEnd = done ?? null;
+  cutsceneT = 0;
+  cutsceneSkip = false;
+  G.mode = 'cutscene';
+  UI.cutscene?.classList.add('on');
+  UI.hud?.classList.add('hidden');      // 过场里没有 HUD（GTA 的做法）
+  Audio?.sfx('wave');
+  renderDialogueLine();
+  updateCutsceneCamera(0.016);
+}
+
+function renderDialogueLine() {
+  const line = dialogueQueue[dialogueIndex];
+  if (!line || !UI.cutscene) return;
+  const who = UI.cutscene.querySelector('.who');
+  const body = UI.cutscene.querySelector('.line');
+  if (who) who.textContent = line.who || '';
+  if (body) body.textContent = line.text || '';
+  // 每句轻微淡入
+  const sub = UI.cutscene.querySelector('.sub');
+  if (sub) {
+    sub.style.transition = 'none';
+    sub.style.opacity = '0';
+    requestAnimationFrame(() => {
+      sub.style.transition = 'opacity .28s ease';
+      sub.style.opacity = '1';
+    });
+  }
+}
+
+function advanceDialogue() {
+  dialogueIndex++;
+  cutsceneT = 0;
+  if (dialogueIndex >= dialogueQueue.length) { endCutscene(); return; }
+  renderDialogueLine();
+}
+
+function endCutscene() {
+  UI.cutscene?.classList.remove('on');
+  UI.hud?.classList.remove('hidden');
+  const cb = onDialogueEnd;
+  onDialogueEnd = null;
+  dialogueQueue = [];
+  G.mode = 'play';
+  if (cb) cb();
+}
+
+/** 过场镜头：按对白句数切换多机位角度并做碰撞避让 */
+let cutAngle = 0;
+function updateCutsceneCamera(dt) {
+  cutAngle += dt * 0.12;
+  const px = player.x, pz = player.z;
+  const py = player.obj ? player.obj.position.y : heightAtWorld(px, pz);
+  const shot = dialogueIndex % 3;
+  const rWant = shot === 1 ? 2.9 : shot === 2 ? 5.1 : 3.9;
+  const yawOff = shot === 1 ? -1.4 : shot === 2 ? 0.65 : 2.1;
+  const camYOff = shot === 1 ? 1.72 : shot === 2 ? 2.15 : 1.56;
+  const lookYOff = shot === 1 ? 1.24 : 1.05;
+  const dirX = Math.sin(cutAngle + yawOff);
+  const dirZ = Math.cos(cutAngle + yawOff);
+  let allowed = rWant;
+  if (G.colliders) {
+    for (let s = 1; s <= 10; s++) {
+      const f = s / 10;
+      const sx = px + dirX * rWant * f;
+      const sz = pz + dirZ * rWant * f;
+      const sy = py + camYOff;
+      for (const b of G.colliders.query(sx, sz, 0.65)) {
+        if (sx > b.x - b.hw - 0.35 && sx < b.x + b.hw + 0.35 &&
+            sz > b.z - b.hd - 0.35 && sz < b.z + b.hd + 0.35 && sy < b.h) {
+          allowed = Math.max(1.3, rWant * ((s - 1) / 10));
+          s = 99;
+          break;
+        }
+      }
+    }
+  }
+  const cx = px + dirX * allowed;
+  const cz = pz + dirZ * allowed;
+  const cy = Math.max(py + camYOff, heightAtWorld(cx, cz) + 0.85);
+  camera.position.set(cx, cy, cz);
+  camera.lookAt(px, py + lookYOff, pz);
+}
+
+/** 每帧推进过场（在 loop 里调用） */
+function tickCutscene(dt) {
+  if (G.mode !== 'cutscene') return;
+  updateCutsceneCamera(dt);
+  cutsceneT += dt;
+  const line = dialogueQueue[dialogueIndex];
+  if (!line) { endCutscene(); return; }
+  if (cutsceneSkip || cutsceneT >= lineDuration(line)) {
+    cutsceneSkip = false;
+    advanceDialogue();
+  }
+}
+
+
+/* ============================================================
+   任务（工作）
+   ============================================================ */
+function startChapter(index) {
+  const ch = CHAPTERS[index];
+  if (!ch) { finishGame(); return; }
+  G.chapterIndex = index;
+  G.mission = null;
+  G.currentObjective = null;
+  G.pendingChapter = null;
+  G.markerLock = false;
+  clearObjective();
+  jobsClearMarker();
+
+  // 关掉可能还开着的面板
+  UI.brief.classList.add('hidden');
+  UI.result.classList.add('hidden');
+  UI.interlude.classList.add('hidden');
+  UI.cutscene?.classList.remove('on');
+
+  // 不自动开始：在街上放一个黄圈，开车进去才接活
+  setMissionMarker(ch);
+  G.mode = 'play';
+  showToast(`第 ${'一二三四五六七'[index] ?? index + 1} 单 · ${ch.title}`, '开车进黄圈接活');
+}
+
+/** 玩家开进黄圈 → 过场 → 简报 */
+let briefTimer = null;
+function onReachMarker(ch) {
+  G.pendingChapter = ch;
+  G.mode = 'interlude';
+  UI.interlude.classList.remove('hidden');
+  UI.chapterNum.textContent = `第 ${'一二三四五六七'[ch.index - 1] ?? ch.index} 单`;
+  UI.chapterTitle.textContent = ch.title;
+  UI.chapterSub.textContent = ch.subtitle;
+  Audio?.sfx('ui');
+
+  if (briefTimer) clearTimeout(briefTimer);
+  briefTimer = setTimeout(() => {
+    briefTimer = null;
+    // 期间已经接活/死了/进过场了 → 别再抢模式
+    if (G.mode !== 'interlude') return;
+    UI.interlude.classList.add('hidden');
+    G.mode = 'brief';
+    UI.brief.classList.remove('hidden');
+    UI.briefChapter.textContent = `第 ${'一二三四五六七'[ch.index - 1] ?? ch.index} 单`;
+    UI.briefTitle.textContent = ch.title;
+    UI.briefText.textContent = ch.brief;
+    UI.briefObj.innerHTML = ch.objectives.map((o) => `<li>${o.label}</li>`).join('');
+    if (UI.briefReward) UI.briefReward.textContent = formatMoney(ch.reward);
+  }, 1500);
+}
+
+function acceptBrief() {
+  if (briefTimer) { clearTimeout(briefTimer); briefTimer = null; }
+  const ch = G.pendingChapter || CHAPTERS[G.chapterIndex];
+  G.markerLock = false;
+  UI.brief.classList.add('hidden');
+  G.mission = { chapter: ch, index: ch.index - 1, step: 0, timer: 0, done: false };
+  G.currentObjective = null;
+  showDialogue(ch.dialogueIn, () => {
+    G.mode = 'play';
+    beginObjective();
+  });
+}
+
+function beginObjective() {
+  const m = G.mission;
+  if (!m) return;
+  const obj = m.chapter.objectives[m.step];
+  if (!obj) { completeChapter(); return; }
+
+  G.currentObjective = jobsBeginObjective(obj);
+  G.currentObjective.label = obj.label;
+  UI.objTitle.textContent = m.chapter.title;
+  UI.objText.textContent = obj.label;
+  Audio?.sfx('mission_pass');
+}
+
+function updateMission(dt) {
+  const m = G.mission;
+  if (!m || m.done || G.mode !== 'play' || !G.currentObjective) return;
+  const res = jobsUpdateObjective(G.currentObjective, dt);
+  UI.objText.textContent = jobsObjectiveText(G.currentObjective);
+  if (res === 'done') nextObjective();
+  else if (res === 'fail') missionFailed();
+}
+
+function nextObjective() {
+  const m = G.mission;
+  m.step++;
+  G.currentObjective = null;
+  if (m.step >= m.chapter.objectives.length) completeChapter();
+  else beginObjective();
+}
+
+function presentChoice(spec, done) {
+  if (!spec || !UI.choice) { done?.(); return; }
+  G.mode = 'choice';
+  if (document.pointerLockElement) document.exitPointerLock?.();
+  const promptEl = UI.choice.querySelector('.choice-prompt');
+  const optsEl = UI.choice.querySelector('.choice-options');
+  if (promptEl) promptEl.textContent = spec.prompt || '';
+  if (optsEl) {
+    optsEl.innerHTML = '';
+    for (const opt of spec.options || []) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'choice-opt';
+      btn.innerHTML = `<span class="co-label">${opt.label}</span><span class="co-sub">${opt.sub || ''}</span>`;
+      btn.onclick = () => {
+        G.choices = G.choices || {};
+        G.choices[spec.key] = opt.id;
+        const eff = opt.effect || {};
+        if (eff.expose) G.choices.expose = (G.choices.expose || 0) + eff.expose;
+        if (eff.heat) addHeat(eff.heat);
+        if (eff.toast) showToast(eff.toast[0], eff.toast[1], 3.2);
+        Audio?.sfx('ui');
+        UI.choice.classList.add('hidden');
+        G.mode = 'play';
+        done?.();
+      };
+      optsEl.appendChild(btn);
+    }
+  }
+  UI.choice.classList.remove('hidden');
+}
+
+function completeChapter() {
+  const m = G.mission;
+  m.done = true;
+  const ch = m.chapter;
+  G.money += ch.reward;
+  G.stats.jobs++;
+  clearObjective();
+  G.currentObjective = null;
+  G.mode = 'result';
+
+  showResult('活儿干完了', `<p><b>${ch.title}</b></p>
+    <p style="margin-top:12px">${ch.brief.split('。')[0]}。</p>
+    <p class="reward" style="margin-top:20px">+ ${formatMoney(ch.reward)}</p>`, () => {
+    UI.result.classList.add('hidden');
+    showDialogue(ch.dialogueOut, () => {
+      const proceed = () => {
+        G.mode = 'play';
+        G.mission = null;
+        if (G.chapterIndex + 1 >= CHAPTERS.length) finishGame();
+        else startChapter(G.chapterIndex + 1);
+      };
+      if (ch.choiceAfter) presentChoice(ch.choiceAfter, proceed);
+      else proceed();
+    });
+  });
+}
+
+/** 任务失败（护送目标被毁等） */
+function missionFailed() {
+  const m = G.mission;
+  if (!m) return;
+  m.done = true;
+  clearObjective();
+  G.currentObjective = null;
+  G.mode = 'result';
+  Audio?.sfx('mission_fail');
+  const reason = G.lastFailReason || '目标没了。这单白干。';
+  G.lastFailReason = '';
+  showResult('搞砸了', `<p>${reason}</p>
+    <p style="margin-top:12px">钱没拿到，活儿还得重来。</p>`, () => {
+    UI.result.classList.add('hidden');
+    G.mission = null;
+    G.mode = 'play';
+    startChapter(G.chapterIndex);
+  });
+}
+
+function finishGame() {
+  G.mode = 'ending';
+  if (document.pointerLockElement) document.exitPointerLock?.();
+  const c = G.choices || {};
+  const expose = c.expose || 0;
+  let routeName = '深雾余波';
+  let bodyHtml = '';
+  if (expose >= 3 || (c.ch5Seal === 'public' && c.ch7Broadcast === 'open')) {
+    routeName = '真相破雾 · 曝光结局';
+    bodyHtml = `
+      <p>凌晨三点，暴雨刚停，山城的汽笛与广播仍未歇。</p>
+      <p style="margin-top:12px">赫德森群发的红章账本与主塔全频段录音撞在一起。清晨六点前，半座城的茶馆与出租车里都在复述九号井的四个编号。</p>
+      <p style="margin-top:12px">潮汐局的三名副局长当天停职。陈雾的档案从尘封柜里搬上桌面，十七年来第一次有了公开听证会的日期。</p>`;
+  } else if (c.ch7Broadcast === 'mesh') {
+    routeName = '百花齐放 · 暗网镜像结局';
+    bodyHtml = `
+      <p>航务塔被特警封锁前八分钟，一百二十份加密磁带镜像已经落地江北码头的工棚与货轮。</p>
+      <p style="margin-top:12px">官方公告依然写着“电路检修、信号误触”，但每个夜晚的短波 89.3 总有新的声音接力读出那张名单——关掉一个发射台，熄不灭整座山城。</p>`;
+  } else {
+    routeName = '雾夜独行 · 沉潜结局';
+    bodyHtml = `
+      <p>天亮的时候，雾还没散。</p>
+      <p style="margin-top:12px">你手里有一台能响的发射机、一份写着编号的台账、一张签过字的纸。潮汐局下了三页低调的整改清单，九号井封了口。</p>
+      <p style="margin-top:12px">陈雾没有转岗。她申请下井做检修，而你的车还停在朝天门湿漉漉的石阶下。</p>`;
+  }
+  const st = G.stats || {};
+  UI.ending.classList.remove('hidden');
+  UI.endBody.innerHTML = `${bodyHtml}
+    <div class="journey">
+      <div class="jr"><span>结局路线</span><b>${routeName}</b></div>
+      <div class="jr"><span>完成章节</span><b>${st.jobs ?? CHAPTERS.length} / ${CHAPTERS.length}</b></div>
+      <div class="jr"><span>征用载具</span><b>${st.carsStolen ?? 0} 辆</b></div>
+      <div class="jr"><span>街头冲突</span><b>${st.pedsHit ?? 0} 次</b></div>
+      <div class="jr"><span>账户余款</span><b>${formatMoney(G.money)}</b></div>
+    </div>
+    <p style="margin-top:16px;color:var(--cyan)">雾都还在。你可以继续开车、改装、收集，或随时重开新档选择另一条路。</p>`;
+  Audio?.stopRadio();
+}
+
+/* ============================================================
+   结果面板
+   ============================================================ */
+function showResult(title, html, onOk) {
+  UI.resTitle.textContent = title;
+  UI.resBody.innerHTML = html;
+  UI.result.classList.remove('hidden');
+  UI.result.querySelector('[data-act="resok"]').onclick = () => onOk();
+}
+
+/* ============================================================
+   Toast / 提示
+   ============================================================ */
+function showToast(text, sub = '', dur = 2.0) {
+  jobsToast(text, sub, dur);
+}
+G.showToast = showToast;
+
+let commTimer = 0;
+function showComm(who, text, dur = 4.6) {
+  const el = UI.ambient;
+  if (!el) return;
+  el.innerHTML = who ? `<b class="comm-who">[${who}]</b> ${text}` : text;
+  el.classList.add('show');
+  commTimer = dur;
+}
+G.showComm = showComm;
+
+const DISTRICT_LINES = {
+  yuzhong: '高架桥下霓虹渗进石板缝，十八梯的短波信号从这里起跳。',
+  nanshan_top: '盘山雾气裹着铁塔风声，南山顶能俯瞰整座半岛灯海。',
+  chaotianmen: '两江汇流的码头号子还没散，朝天门货栈彻夜亮着探照灯。',
+  jiangbei: '江北大道车流密集，夜风里混着喷漆店松节油与江水味。',
+};
+
+let placeTimer = 0;
+let lastDistrictId = null;
+function showPlace(text, kind = '') {
+  const el = UI.placeBanner;
+  if (!el) return;
+  el.textContent = text;
+  el.className = kind ? `${kind} show` : 'show';
+  placeTimer = 2.6;
+}
+G.showPlace = showPlace;
+
+/* ============================================================
+   流程
+   ============================================================ */
+function startGame(fresh) {
+  UI.title.classList.add('hidden');
+  UI.wastedBanner?.classList.add('hidden');
+  UI.hud.classList.remove('hidden');
+  UI.hud.setAttribute('aria-hidden', 'false');
+  G.mode = 'play';
+  G.heat = 0;
+  G.wanted = 0;
+
+  if (fresh) {
+    G.chapterIndex = FIRST_CHAPTER;
+    G.money = 300;
+    G.ammo.pistol = 24;
+    G.ammo.smg = 60;
+    G.ammo.shotgun = 12;
+    G.stats = { pedsHit: 0, carsStolen: 0, jobs: 0 };
+    G.choices = {};
+    G.blackout = false;
+    lastDispatchWanted = 0;
+    startChapter(FIRST_CHAPTER);
+  } else {
+    const sp = G.savedPlayer;
+    if (sp) {
+      placePlayer(player, sp.x, sp.z);
+      player.health = sp.health ?? 100;
+      player.armor = sp.armor ?? 0;
+      if (sp.weapon) setWeapon(player, sp.weapon);
+    }
+    if (G.chapterIndex >= CHAPTERS.length) {
+      G.mode = 'play';
+      UI.hud.classList.remove('hidden');
+    } else {
+      startChapter(G.chapterIndex);
+    }
+  }
+  Audio?.init();
+  // GTA 习惯：车载电台只在车内播放，步行时关闭
+  if (player.inVehicle) Audio?.startRadio(G.radioIndex);
+  else Audio?.stopRadio();
+}
+
+function togglePause() {
+  if (G.mode === 'play') {
+    G.mode = 'paused';
+    UI.pause.classList.remove('hidden');
+    Audio?.setEngine(false);
+  } else if (G.mode === 'paused') {
+    G.mode = 'play';
+    UI.pause.classList.add('hidden');
+  }
+}
+
+/* ============================================================
+   HUD
+   ============================================================ */
+let lastHudMoney = null;
+let moneyPopTimer = 0;
+
+function updateHUD(dt) {
+  if (lastHudMoney === null) lastHudMoney = G.money;
+  if (G.money !== lastHudMoney) {
+    const delta = G.money - lastHudMoney;
+    lastHudMoney = G.money;
+    if (delta > 0 && UI.moneyPop) {
+      UI.moneyPop.textContent = `+${formatMoney(delta)}`;
+      UI.moneyPop.classList.add('show');
+      moneyPopTimer = 1.6;
+    }
+  }
+  if (moneyPopTimer > 0) {
+    moneyPopTimer -= dt;
+    if (moneyPopTimer <= 0) UI.moneyPop?.classList.remove('show');
+  }
+
+  UI.money.textContent = formatMoney(G.money);
+  UI.health.style.width = `${clamp(player.health, 0, 100)}%`;
+  UI.armor.style.width = `${clamp(player.armor, 0, 100)}%`;
+
+  const w = WEAPONS[player.weapon];
+  UI.wpName.textContent = w.name;
+  UI.wpAmmo.textContent = w.ammo
+    ? `${G.ammo[w.ammo]} / ${w.ammo === 'pistol' ? 24 : w.ammo === 'smg' ? 120 : 20}`
+    : '—';
+
+  // 通缉星与雷达脉冲边框
+  if (UI.wanted.childElementCount !== 5) UI.wanted.innerHTML = '<i></i>'.repeat(5);
+  for (let i = 0; i < 5; i++) UI.wanted.children[i].classList.toggle('on', i < G.wanted);
+  UI.radarWrap?.classList.toggle('wanted-pulse', G.wanted > 0);
+
+  const st = RADIO_STATIONS[G.radioIndex];
+  UI.radioName.textContent = player.inVehicle ? `${st.id} ${st.name}` : '车载电台（上车收听）';
+
+  // 驾驶仪表盘：实时时速 KM/H + 车体耐久条
+  if (UI.driveHud) {
+    const v = player.inVehicle;
+    UI.driveHud.classList.toggle('hidden', !v);
+    if (v) {
+      if (UI.spdNum) UI.spdNum.textContent = String(Math.round(Math.abs(v.speed) * 3.6));
+      const hpPct = clamp((v.hp / Math.max(1, v.maxHp || 100)) * 100, 0, 100);
+      if (UI.vhpFill) UI.vhpFill.style.width = `${hpPct}%`;
+      UI.vhpBar?.classList.toggle('crit', hpPct < 35);
+    }
+  }
+
+  // 准星：步行持枪或车内可射击时显示，ADS 收缩、命中闪红
+  if (UI.crosshair) {
+    const showAim = G.mode === 'play' && (
+      (!player.inVehicle && player.weapon !== 'fists') ||
+      (player.inVehicle && (G.ammo.smg > 0 || G.ammo.pistol > 0))
+    );
+    UI.crosshair.classList.toggle('hidden', !showAim);
+    UI.crosshair.classList.toggle('ads', !player.inVehicle && !!player.ads);
+    UI.crosshair.classList.toggle('kick', player.recoil > 0.35);
+    if (G.hitMarker > 0) {
+      G.hitMarker = Math.max(0, G.hitMarker - dt);
+      UI.crosshair.classList.add('hit');
+    } else {
+      UI.crosshair.classList.remove('hit');
+    }
+  }
+
+  if (commTimer > 0) {
+    commTimer -= dt;
+    if (commTimer <= 0) UI.ambient?.classList.remove('show');
+  }
+  // 区域 / 载具名称浮标
+  if (placeTimer > 0) {
+    placeTimer -= dt;
+    if (placeTimer <= 0) UI.placeBanner?.classList.remove('show');
+  }
+  if (G.mode === 'play' && G.map) {
+    const c = worldToCell(player.x, player.z);
+    const di = (c.cx >= 0 && c.cy >= 0 && c.cx < MAP_W && c.cy < MAP_H) ? G.map.dist[c.cy * MAP_W + c.cx] : -1;
+    const distObj = di >= 0 ? DISTRICTS[di] : null;
+    if (distObj && distObj.id !== lastDistrictId) {
+      if (lastDistrictId !== null && !player.inVehicle) showPlace(distObj.name);
+      else if (lastDistrictId !== null && placeTimer <= 0) showPlace(distObj.name);
+      if (lastDistrictId !== null && commTimer <= 0 && DISTRICT_LINES[distObj.id]) {
+        showComm('', DISTRICT_LINES[distObj.id], 3.4);
+      }
+      lastDistrictId = distObj.id;
+    }
+  }
+
+  // 底部任务条与实时距离
+  const gpsTarget = (G.markers && G.markers[0]) || G.jobMarker || G.sideMarker || null;
+  const distTag = gpsTarget ? ` · ${Math.round(Math.hypot(gpsTarget.x - player.x, gpsTarget.z - player.z))}m` : '';
+  if (G.activity) {
+    UI.objTitle.textContent = G.activity.kind === 'taxi' ? '出租'
+      : G.activity.kind === 'vigilante' ? '赏金' : '横冲直撞';
+    UI.objText.textContent = (G.activityText || '') + distTag;
+  } else if (G.mission && G.currentObjective) {
+    UI.objTitle.textContent = G.mission.chapter.title;
+    UI.objText.textContent = jobsObjectiveText(G.currentObjective) + distTag;
+  } else if (G.jobMarker) {
+    UI.objTitle.textContent = G.jobMarker.chapter.title;
+    UI.objText.textContent = '去黄圈接活' + distTag;
+  } else {
+    UI.objTitle.textContent = G.mode === 'play' ? '雾都' : '';
+    UI.objText.textContent = G.mode === 'play'
+      ? `抢车 · 搞事 · 甩掉警察　（${G.stats?.jobs ?? 0} 单已结）` + distTag
+      : '';
+  }
+
+  // 通缉闪屏
+  wantedFlash(dt);
+
+  drawMinimap(UI.radarCtx, UI.radar.width);
+}
+
+/* ============================================================
+   输入
+   ============================================================ */
+function bindUI() {
+  document.addEventListener('click', (e) => {
+    const act = e.target.closest('[data-act]')?.dataset.act;
+    if (!act) return;
+    switch (act) {
+      case 'start': startGame(true); break;
+      case 'continue':
+        if (!hasSave()) { showToast('没有存档', '先开一局'); break; }
+        loadGame();
+        startGame(false);
+        break;
+      case 'controls': UI.controls.classList.remove('hidden'); break;
+      case 'back': UI.controls.classList.add('hidden'); break;
+      case 'resume': togglePause(); break;
+      case 'save':
+        if (saveGame()) showToast('已保存', `第 ${G.chapterIndex + 1} 单`);
+        else showToast('保存失败', '浏览器禁用了本地存储');
+        break;
+      case 'quit':
+        G.mode = 'title';
+        UI.pause.classList.add('hidden');
+        UI.hud.classList.add('hidden');
+        UI.title.classList.remove('hidden');
+        Audio?.stopRadio();
+        break;
+      case 'accept': acceptBrief(); break;
+      case 'resok': UI.result.querySelector('[data-act="resok"]').click(); break;
+      case 'closemap': UI.mapview.classList.add('hidden'); break;
+      case 'toTitle':
+        G.mode = 'title';
+        UI.ending.classList.add('hidden');
+        UI.hud.classList.add('hidden');
+        UI.title.classList.remove('hidden');
+        break;
+      case 'freeRoam':
+        UI.ending.classList.add('hidden');
+        UI.hud.classList.remove('hidden');
+        G.mode = 'play';
+        G.mission = null;
+        G.markers = [];
+        Audio?.startRadio(G.radioIndex);
+        break;
+    }
+  });
+
+  canvas.addEventListener('mousedown', (e) => {
+    if (e.button === 0 && G.mode === 'play' && document.pointerLockElement !== canvas) {
+      // 首次点击锁鼠标：吃掉这一次点击边沿，防止误出拳/误开枪
+      Input.mouse.down = false;
+      Input.mouse.clicked = false;
+      try {
+        const res = canvas.requestPointerLock?.();
+        if (res && typeof res.catch === 'function') res.catch(() => {});
+      } catch { /* 后台或受限上下文忽略 */ }
+    }
+    if (e.button === 2) mouseLook = true;
+  });
+  addEventListener('mouseup', (e) => { if (e.button === 2) mouseLook = false; });
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+  addEventListener('keydown', (e) => {
+    if (G.mode === 'wasted' && G.wasted && G.wasted.t > 0.7 && (e.code === 'Space' || e.code === 'Enter')) {
+      G.wasted.t = G.wasted.dur;
+      e.preventDefault();
+      return;
+    }
+    if (G.mode === 'cutscene' && (e.code === 'Space' || e.code === 'Enter' || e.code === 'Escape')) {
+      cutsceneSkip = true; e.preventDefault(); return;
+    }
+
+    if (e.code === 'Escape') {
+      if (!UI.controls.classList.contains('hidden')) { UI.controls.classList.add('hidden'); return; }
+      if (!UI.mapview.classList.contains('hidden')) { UI.mapview.classList.add('hidden'); return; }
+      if (G.mode === 'play' || G.mode === 'paused') togglePause();
+    }
+
+    if (e.code === 'KeyM' && (G.mode === 'play' || G.mode === 'paused')) {
+      const open = UI.mapview.classList.contains('hidden');
+      UI.mapview.classList.toggle('hidden', !open);
+      if (open) drawBigMap(UI.bigmap);
+    }
+
+    if (e.code === 'KeyF' && G.mode === 'play') {
+      if (player.inVehicle) {
+        // 下车：清掉 v.driver，找不被墙挡的车门外点；高速跳车带惯性与摔伤
+        const v = player.inVehicle;
+        const side = (v.wid || 2) * 0.5 + 1.05;
+        const a = v.angle;
+        const clearDoor = (px, pz) => {
+          if (!G.colliders) return true;
+          for (const b of G.colliders.query(px, pz, 0.6)) {
+            if (px > b.x - b.hw - 0.5 && px < b.x + b.hw + 0.5 &&
+                pz > b.z - b.hd - 0.5 && pz < b.z + b.hd + 0.5) return false;
+          }
+          return true;
+        };
+        let ex = v.x + Math.sin(a) * side, ez = v.z - Math.cos(a) * side;
+        if (!clearDoor(ex, ez)) {
+          ex = v.x - Math.sin(a) * side; ez = v.z + Math.cos(a) * side;
+          if (!clearDoor(ex, ez)) {
+            const back = (v.len || 4.4) * 0.5 + 1.1;
+            ex = v.x - Math.cos(a) * back; ez = v.z - Math.sin(a) * back;
+          }
+        }
+        v.driver = null;
+        v.throttle = 0;
+        v.steer = 0;
+        v.handbrake = false;
+        v.brake = 0.25;
+        player.inVehicle = null;
+        G.inVehicle = null;
+        player.x = ex;
+        player.z = ez;
+        if (Math.abs(v.speed) > 9) {
+          player.vx = Math.cos(a) * v.speed * 0.55;
+          player.vz = Math.sin(a) * v.speed * 0.55;
+          G.camShake = Math.max(G.camShake || 0, 0.35);
+          damagePlayer(player, 8, combatCtx);
+        } else {
+          player.vx = player.vz = 0;
+        }
+        player.obj.visible = true;
+        player.y = heightAtWorld(player.x, player.z);
+        player.grounded = true;
+        Audio?.stopRadio();
+        Audio?.sfx('ui');
+      } else if (!player.entering) {
+        const targetCar = findStealableVehicle(player, G.vehicles);
+        if (targetCar) {
+          const doorDot = (player.x - targetCar.x) * Math.sin(targetCar.angle)
+            - (player.z - targetCar.z) * Math.cos(targetCar.angle);
+          player.entering = {
+            vehicle: targetCar,
+            startX: player.x,
+            startZ: player.z,
+            sideSign: doorDot >= 0 ? 1 : -1,
+            t: 0,
+            dur: 0.28,
+          };
+        } else {
+          showHint('附近没有车');
+        }
+      }
+    }
+
+    if (e.code === 'KeyL' && G.mode === 'play' && player.inVehicle) {
+      player.inVehicle.headlights = !player.inVehicle.headlights;
+      Audio?.sfx('ui');
+      showHint(player.inVehicle.headlights ? '车灯已开启' : '车灯已关闭');
+    }
+
+    if (e.code === 'KeyE' && G.mode === 'play') {
+      // 副业：按 E 接活 / 收工
+      if (G.activity) {
+        stopActivity({ title: '收工', sub: '' });
+      } else {
+        const kind = jobsNearbyActivity();
+        if (kind) {
+          if (kind === 'taxi' && !player.inVehicle) { showHint('要开出租车来'); }
+          else if (kind === 'vigilante' && !player.inVehicle) { showHint('要开警车来'); }
+          else startActivity(kind);
+        } else {
+          showHint('这里没有活儿');
+        }
+      }
+    }
+
+    if (e.code === 'KeyQ' && G.mode === 'play') {
+      G.radioIndex = (G.radioIndex + 1) % RADIO_STATIONS.length;
+      const st = RADIO_STATIONS[G.radioIndex];
+      if (player.inVehicle) Audio?.startRadio(G.radioIndex);
+      showToast(st.name, player.inVehicle ? st.sub : '上车后收听');
+    }
+    if (e.code === 'KeyH' && G.mode === 'play') {
+      if (player.inVehicle?.isPolice) {
+        player.inVehicle.sirenOn = !player.inVehicle.sirenOn;
+        Audio?.sfx('siren');
+      } else if (player.inVehicle) {
+        Audio?.sfx('horn');
+        reactToHorn(player.x, player.z);
+      } else {
+        Audio?.sfx('ui');
+      }
+    }
+  });
+}
+
+/* ============================================================
+   主循环：固定步长模拟 + 独立渲染
+   ------------------------------------------------------------
+   旧 loop() 用可变 dt 同时推进模拟与渲染，于是每个物理项都隐式
+   依赖帧率（坡道阻力曾写作 0.865/帧，只在特定帧率下把上坡极速
+   压到 1.25 m/s）。现在世界只按固定 60 Hz 整步推进，渲染按浏览器
+   实际帧率插在步与步之间；渲染侧的时间绝不回流进模拟。
+   ============================================================ */
+const clock = new THREE.Clock();
+
+const STEP = 1 / 60;        // 固定模拟步长：所有物理项都按这个 dt 积分
+const MAX_FRAME_DT = 0.25;  // 单帧最多累计 0.25 s（15 步的量）：切标签页回来不会补几千步
+const MAX_STEPS = 5;        // 单帧最多补 5 步（≈12 fps 以下才开始丢模拟时间），防止死亡螺旋
+
+let acc = 0;
+
+/** 清掉“按下那一下”的边沿输入（pressed / mouse.clicked）。 */
+function consumeFrameEdges() {
+  Input.pressed.clear();
+  Input.mouse.clicked = false;
+}
+
+let lastDispatchWanted = 0;
+
+/** 模拟：只有这里能改世界状态，dt 恒等于 STEP。 */
+function step(dt) {
+  if (G.mode === 'wasted' && G.wasted) {
+    const sdt = dt * 0.22;
+    G.time += sdt;
+    G.timeOfDay = (G.timeOfDay + sdt / 180) % 24;
+    city?.setBlackout?.(!!G.blackout);
+    city?.update(sdt, G.timeOfDay);
+    updateAtmosphere(sdt, G.timeOfDay);
+    updateBullets(sdt);
+    updateEffects(sdt);
+    updatePeds(sdt);
+    for (const v of G.vehicles) {
+      if (v.destroyed) continue;
+      updateVehicle(v, sdt, null);
+    }
+    G.wasted.t += dt;
+    if (G.wasted.t >= G.wasted.dur) {
+      UI.wastedBanner?.classList.add('hidden');
+      busted(G.wasted.title, G.wasted.line);
+    }
+    return;
+  }
+
+  G.time += dt;
+
+  // 过场推进改的是 G.mode / 对白游标，属于世界状态，留在模拟里
+  tickCutscene(dt);
+
+  if (G.mode === 'play' || G.mode === 'cutscene' || G.mode === 'brief') {
+    G.timeOfDay = (G.timeOfDay + dt / 180) % 24;
+    city?.setBlackout?.(!!G.blackout);
+    city?.update(dt, G.timeOfDay);
+    updateAtmosphere(dt, G.timeOfDay);
+  }
+
+  if (G.mode === 'play') {
+    updatePlayer(player, dt, Input, camera, canvas, combatCtx);
+
+    if (player.inVehicle) {
+      const v = player.inVehicle;
+      const throttle = (Input.down('KeyW', 'ArrowUp') ? 1 : 0) - (Input.down('KeyS', 'ArrowDown') ? 1 : 0);
+      const steer = (Input.down('KeyD', 'ArrowRight') ? 1 : 0) - (Input.down('KeyA', 'ArrowLeft') ? 1 : 0);
+      updateVehicle(v, dt, { controls: { throttle, steer, brake: 0, handbrake: Input.down('Space') } });
+      player.x = v.x; player.z = v.z; player.angle = v.angle; player.y = v.y;
+      updateDriveBy(player, Input, camera, canvas, combatCtx);
+    }
+
+    updateBullets(dt);
+    updateEffects(dt);
+    updatePeds(dt);
+    despawnFarPeds();
+    maintainPedDensity(20 + G.wanted);
+    updatePickups(dt);
+
+    // 交通：星级越高，民用车辆越少（GTA 的 5★ 封锁感）
+    const trafficWant = G.wanted >= 5 ? 6 : G.wanted >= 3 ? 10 : 16;
+    spawnTraffic(trafficWant);
+    for (const v of G.vehicles) {
+      if (v === player.inVehicle) continue;
+      if (v.destroyed) continue;
+      updateVehicle(v, dt, null);
+    }
+    resolveVehicleCollisions();
+    despawnFarVehicles();
+    updatePolice(dt);
+
+    updateStreetMarkers();
+    updateStreetCash(dt);
+    updatePaint(dt);            // 喷漆店：3 个固定点距离测试，固定步长
+    checkPedImpacts();
+    updateWanted(dt);
+    if (G.wanted > lastDispatchWanted) {
+      const dispatch = {
+        1: '巡逻组注意，渝中区域报告治安纠纷，核查嫌疑人。',
+        2: '各单位注意，嫌疑人持械逃逸，就近巡逻车前往拦截！',
+        3: '重案频段接入，正在调派多车封锁桥面与滨江路出口！',
+        4: '升级四级警戒！防暴组立即支援并包抄目标车辆！',
+        5: '全城最高警戒！特警与路障单位全面合围，准许强行逼停！',
+      };
+      if (dispatch[G.wanted]) showComm('警务频道', dispatch[G.wanted], 4.2);
+    }
+    lastDispatchWanted = G.wanted;
+    updateJobs(dt);
+    updateJobToasts(dt);
+    updateMission(dt);
+    updateStreetHints(dt);
+
+    // 1★ 时靠得太近且停着（步行或停车） → 被捕（GTA 的逮捕机制）
+    const playerSpeed = player.inVehicle ? Math.abs(player.inVehicle.speed) : Math.hypot(player.vx, player.vz);
+    if (G.wanted === 1 && playerSpeed < 1.2) {
+      for (const v of G.vehicles) {
+        if (!v.isPolice || v.destroyed) continue;
+        if (Math.hypot(v.x - player.x, v.z - player.z) < 5.2 && Math.abs(v.speed) < 2.5) {
+          startWasted('busted', '被捕 · BUSTED', '他们拉开车门把你按在车盖上。');
+          return;
+        }
+      }
+    }
+  }
+}
+
+/** 渲染与每帧一次的呈现：只读世界状态，dtReal 只用于平滑/补偿。 */
+function render(dtReal, simSteps) {
+  // 引擎音是逐帧的参数斜坡（setTargetAtTime）：放渲染侧，
+  // 一帧跑多个模拟步时不该把同一个值重复推给音频线程。
+  if (G.mode === 'play') {
+    const v = player?.inVehicle;
+    if (v) {
+      const throttle = (Input.down('KeyW', 'ArrowUp') ? 1 : 0) - (Input.down('KeyS', 'ArrowDown') ? 1 : 0);
+      Audio?.setEngine(true, Math.abs(v.speed) / Math.max(1, v.spec.maxSpeed), Math.max(0, throttle));
+    } else {
+      Audio?.setEngine(false);
+    }
+  }
+  // 警笛的空间化（距离/方位）与环境床的压低都是逐帧参数斜坡，同理只在渲染侧推。
+  Audio?.updateSiren();
+  Audio?.updateAmbience(dtReal);
+
+  updateDynamicLights(dtReal);
+
+  // 过场自己控制镜头，别被游戏相机覆盖
+  if (G.mode !== 'cutscene') updateCamera(dtReal);
+  if (G.mode !== 'title' && G.mode !== 'ending') updateHUD(dtReal);
+
+  composer.render();
+
+  // 边沿输入已在第一步之后清掉；endFrame 顺手清视角增量。
+  // 本帧一步都没跑（>60 fps 的屏幕）时不能 endFrame，否则会把留给下一个
+  // 模拟步的按下/点击吃掉 —— 只清逐帧的视角增量与滚轮。
+  if (simSteps > 0) {
+    Input.endFrame();
+  } else {
+    Input.mouse.dx = 0;
+    Input.mouse.dy = 0;
+    Input.wheel = 0;
+  }
+}
+
+function loop() {
+  requestAnimationFrame(loop);
+  const frameDt = Math.min(clock.getDelta(), MAX_FRAME_DT);
+
+  acc += frameDt;
+  let steps = 0;
+  while (acc >= STEP && steps < MAX_STEPS) {
+    step(STEP);
+    // 一个渲染帧只允许第一步看到边沿输入：同一帧的第 2、3 步若再看到
+    // Input.pressed / mouse.clicked，会重复起跳、开火、切枪（点一下打两枪）。
+    if (steps === 0) consumeFrameEdges();
+    acc -= STEP;
+    steps++;
+  }
+  if (steps === MAX_STEPS) acc = 0;   // 追不上就丢掉积压，而不是越补越慢
+
+  render(frameDt, steps);
+}
+
+/* ============================================================
+   启动
+   ============================================================ */
+function boot() {
+  buildWorld();
+  Input.attach(canvas);
+  bindUI();
+
+  const s = cellToWorld(START_CELL.cx - 1, START_CELL.cy);
+  camYaw = 0.25;
+  camPitch = 0.20;
+  camDistance = 4.6;
+  camHeight = 1.72;
+  camera.position.set(s.x + 9.5, heightAtWorld(s.x, s.z) + 2.5, s.z + 7.5);
+
+  UI.wanted.innerHTML = '<i></i>'.repeat(5);
+  loop();
+
+  console.log('[雾层九重] 城市已生成:', {
+    建筑碰撞体: city.colliders.length,
+    地标: Object.keys(city.landmarks).length,
+    路网节点: city.roadNetwork.nodes.length,
+  });
+}
+
+addEventListener('pointerdown', () => Audio?.init(), { once: true });
+addEventListener('keydown', () => Audio?.init(), { once: true });
+
+boot();
+
+window.NBGame = {
+  G,
+  city: () => city,
+  player: () => player,
+  THREE,
+  // 调试用：直接跳到某一单
+  goChapter: (i) => { G.markerLock = false; startChapter(i); },
+  // 调试用：镜头 / 传送 / 时间
+  cam: (yaw, pitch) => {
+    if (yaw !== undefined) camYaw = yaw;
+    if (pitch !== undefined) camPitch = pitch;
+    camAutoHold = 30;
+    return { yaw: camYaw, pitch: camPitch };
+  },
+  teleport: (x, z) => {
+    if (player.inVehicle) { player.inVehicle.x = x; player.inVehicle.z = z; }
+    placePlayer(player, x, z);
+    player.y = heightAtWorld(x, z);
+  },
+  cellToWorld,
+  setTime: (h) => {
+    G.timeOfDay = ((h % 24) + 24) % 24;
+    city?.update(0, G.timeOfDay);
+    return G.timeOfDay;
+  },
+  startActivity,
+  stopActivity,
+};

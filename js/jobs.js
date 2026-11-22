@@ -1,0 +1,1079 @@
+/* ============================================================
+   jobs.js — 活儿
+   GTA 的三件事在这里：
+     1. 任务标记：开车进黄圈才接活，不自动开始
+     2. 任务类型：追逐、拆车、伏击、护送、限时送达
+     3. 副业：出租、赏金、横冲直撞 —— 随时能接，随时能停
+   ============================================================ */
+
+import * as THREE from '../vendor/three.module.js';
+import { G, cellToWorld, worldToCell, heightAtWorld, isDrivable } from './state.js';
+import { clamp, damp, randRange, randInt, pick, makeRng } from './core.js';
+import { createVehicle, removeVehicle } from './vehicles.js';
+import { spawnPed } from './npc.js';
+import { addHeat, CRIMES } from './wanted.js';
+
+const rng = makeRng(90210);
+
+/* ============================================================
+   标记
+   ============================================================ */
+
+let markerGroup = null;
+
+/** 造一个 GTA 式的光柱标记 */
+function makeMarker(color, radius = 3.2, height = 9) {
+  const g = new THREE.Group();
+
+  // 上窄下宽的光柱：没有顶沿，从任何角度都不会看成"托盘"
+  const geo = new THREE.CylinderGeometry(radius * 0.22, radius * 0.9, height, 20, 1, true);
+  const mat = new THREE.MeshBasicMaterial({
+    color, transparent: true, opacity: 0.10,
+    side: THREE.DoubleSide, depthWrite: false, toneMapped: false,
+    blending: THREE.AdditiveBlending,
+  });
+  const pillar = new THREE.Mesh(geo, mat);
+  pillar.position.y = height / 2;
+  g.add(pillar);
+
+  // 地面圆环
+  const ringGeo = new THREE.RingGeometry(radius * 0.82, radius, 28);
+  const ringMat = new THREE.MeshBasicMaterial({
+    color, transparent: true, opacity: 0.5,
+    side: THREE.DoubleSide, depthWrite: false, toneMapped: false,
+  });
+  const ring = new THREE.Mesh(ringGeo, ringMat);
+  ring.rotation.x = -Math.PI / 2;
+  ring.position.y = 0.08;
+  g.add(ring);
+
+  // 悬浮箭头
+  const arrowGeo = new THREE.ConeGeometry(1.1, 2.4, 4);
+  arrowGeo.rotateX(Math.PI);
+  const arrowMat = new THREE.MeshBasicMaterial({
+    color, transparent: true, opacity: 0.9, toneMapped: false, depthWrite: false,
+  });
+  const arrow = new THREE.Mesh(arrowGeo, arrowMat);
+  arrow.position.y = height + 1.2;
+  g.add(arrow);
+
+  g.userData = { pillar, ring, arrow, height };
+  return g;
+}
+
+/** 放一个标记到世界坐标 */
+function placeMarker(mesh, x, z) {
+  const y = heightAtWorld(x, z);
+  mesh.position.set(x, y, z);
+  mesh.visible = true;
+}
+
+/* ============================================================
+   状态
+   ============================================================ */
+
+/** 任务标记（接下一单的地方） */
+let missionMarker = null;
+/** 任务进行中的 3D 光柱与拾取箱（首次接活按需创建，避免改动初始场景网格数） */
+let objectiveBeacon = null;
+let pickupCrate = null;
+const targetIndicators = [];
+let diamondGeo = null;
+let diamondMatRed = null;
+let diamondMatCyan = null;
+/** 副业标记 */
+const activityMarkers = [];
+
+function ensureObjectiveVisuals() {
+  if (!markerGroup) return;
+  if (!objectiveBeacon) {
+    objectiveBeacon = makeMarker(0xffd23d, 2.8, 12);
+    objectiveBeacon.visible = false;
+    markerGroup.add(objectiveBeacon);
+  }
+  if (!pickupCrate) {
+    const g = new THREE.Group();
+    const boxMat = new THREE.MeshBasicMaterial({
+      color: 0x3df0ff, transparent: true, opacity: 0.9, toneMapped: false,
+    });
+    const box = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.72, 0.95), boxMat);
+    box.position.y = 0.95;
+    g.add(box);
+    const ringMat = new THREE.MeshBasicMaterial({
+      color: 0xffd23d, transparent: true, opacity: 0.65,
+      side: THREE.DoubleSide, depthWrite: false, toneMapped: false,
+    });
+    const ring = new THREE.Mesh(new THREE.RingGeometry(1.4, 1.9, 24), ringMat);
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.y = 0.08;
+    g.add(ring);
+    g.userData = { box, ring };
+    g.visible = false;
+    markerGroup.add(g);
+    pickupCrate = g;
+  }
+  if (!diamondGeo) {
+    diamondGeo = new THREE.OctahedronGeometry(0.42, 0);
+    diamondMatRed = new THREE.MeshBasicMaterial({ color: 0xff4766, toneMapped: false, transparent: true, opacity: 0.92 });
+    diamondMatCyan = new THREE.MeshBasicMaterial({ color: 0x3df0ff, toneMapped: false, transparent: true, opacity: 0.92 });
+  }
+}
+
+function setBeaconColor(hex) {
+  if (!objectiveBeacon) return;
+  const ud = objectiveBeacon.userData;
+  ud.pillar.material.color.setHex(hex);
+  ud.ring.material.color.setHex(hex);
+  ud.arrow.material.color.setHex(hex);
+}
+
+function clearObjectiveVisuals() {
+  if (objectiveBeacon) objectiveBeacon.visible = false;
+  if (pickupCrate) pickupCrate.visible = false;
+  while (targetIndicators.length) {
+    const m = targetIndicators.pop();
+    m.parent?.remove(m);
+  }
+}
+
+function syncTargetIndicators(t) {
+  if (!markerGroup) return;
+  const entries = [];
+  const obj = G.currentObjective?.obj;
+  if (obj) {
+    if (missionEscort && !missionEscort.destroyed && missionEscort.hp > 0) {
+      entries.push({ x: missionEscort.x, y: (missionEscort.y ?? heightAtWorld(missionEscort.x, missionEscort.z)) + 3.1, z: missionEscort.z, cyan: true });
+    }
+    if (missionVeh && !missionVeh.destroyed && missionVeh.hp > 0) {
+      entries.push({ x: missionVeh.x, y: (missionVeh.y ?? heightAtWorld(missionVeh.x, missionVeh.z)) + 2.8, z: missionVeh.z, cyan: false });
+    }
+    for (const v of missionTargets) {
+      if (v && !v.destroyed && v.hp > 0) {
+        entries.push({ x: v.x, y: (v.y ?? heightAtWorld(v.x, v.z)) + (v.spec?.h ?? 1.9) + 1.05, z: v.z, cyan: false });
+      }
+    }
+    if (obj.type === 'destroy' || obj.type === 'waves') {
+      for (const n of G.npcs) {
+        if (n.isGuard && !n.isCop && !n.dead) {
+          entries.push({ x: n.x, y: (n.mesh?.position.y ?? heightAtWorld(n.x, n.z)) + 2.45, z: n.z, cyan: false });
+        }
+      }
+    }
+  }
+  if (!entries.length && !targetIndicators.length) return;
+  ensureObjectiveVisuals();
+  while (targetIndicators.length < entries.length) {
+    const m = new THREE.Mesh(diamondGeo, diamondMatRed);
+    markerGroup.add(m);
+    targetIndicators.push(m);
+  }
+  while (targetIndicators.length > entries.length) {
+    const m = targetIndicators.pop();
+    m.parent?.remove(m);
+  }
+  const bob = Math.sin(t * 4.2) * 0.18;
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i], m = targetIndicators[i];
+    m.material = e.cyan ? diamondMatCyan : diamondMatRed;
+    m.position.set(e.x, e.y + bob, e.z);
+    m.rotation.y = t * 2.2;
+  }
+}
+
+/* ============================================================
+   初始化
+   ============================================================ */
+
+export function initJobs(scene) {
+  markerGroup = new THREE.Group();
+  scene.add(markerGroup);
+
+  missionMarker = makeMarker(0xffd23d, 2.4, 6);
+  missionMarker.visible = false;
+  markerGroup.add(missionMarker);
+
+  // 三个副业点：夜总会门口（出租调度）、警局门口（赏金）、工地面（横冲直撞）
+  const spots = [
+    { id: 'taxi', x: 61, y: 49, color: 0xf2b21c },       // 渝中，夜总会附近
+    { id: 'vigilante', x: 66, y: 62, color: 0x3d8bff },  // 警局门口
+    { id: 'rampage', x: 90, y: 74, color: 0xc45bff },    // 南山，调度中心附近
+  ];
+  for (const s of spots) {
+    const w = cellToWorld(s.x, s.y);
+    const m = makeMarker(s.color, 1.6, 4.5);
+    placeMarker(m, w.x, w.z);
+    m.userData.kind = s.id;
+    markerGroup.add(m);
+    activityMarkers.push(m);
+  }
+
+  // 街上的武器点（GTA 的浮枪）
+  for (const wsp of WEAPON_SPAWNS) {
+    const w = cellToWorld(wsp.cx, wsp.cy);
+    const g = new THREE.Group();
+    const boxGeo = new THREE.BoxGeometry(0.5, 0.5, 0.5);
+    const boxMat = new THREE.MeshBasicMaterial({
+      color: 0x9dff6b, transparent: true, opacity: 0.85, toneMapped: false,
+    });
+    const box = new THREE.Mesh(boxGeo, boxMat);
+    box.position.y = 0.9;
+    g.add(box);
+
+    const ringGeo = new THREE.RingGeometry(1.4, 1.8, 20);
+    const ringMat = new THREE.MeshBasicMaterial({
+      color: 0x9dff6b, transparent: true, opacity: 0.45,
+      side: THREE.DoubleSide, depthWrite: false, toneMapped: false,
+    });
+    const ring = new THREE.Mesh(ringGeo, ringMat);
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.y = 0.08;
+    g.add(ring);
+
+    placeMarker(g, w.x, w.z);
+    g.userData = { box, ring };
+    markerGroup.add(g);
+    wsp.mesh = g;
+    wsp.cooldown = 0;
+    wsp.x = w.x;
+    wsp.z = w.z;
+  }
+}
+
+/** 街上的武器点 */
+const WEAPON_SPAWNS = [
+  { id: 'pistol', cx: 58, cy: 57, weapon: 'pistol', ammo: 36 },
+  { id: 'smg', cx: 52, cy: 60, weapon: 'smg', ammo: 120 },
+  { id: 'shotgun', cx: 70, cy: 51, weapon: 'shotgun', ammo: 24 },
+  { id: 'smg2', cx: 85, cy: 42, weapon: 'smg', ammo: 120 },
+  { id: 'pistol2', cx: 26, cy: 56, weapon: 'pistol', ammo: 36 },
+  { id: 'shotgun2', cx: 66, cy: 69, weapon: 'shotgun', ammo: 24 },
+];
+
+/**
+ * 把世界坐标吸附到最近的道路格中心。
+ * 任务车生成在楼里会被撞毁 / 卡住。
+ */
+function snapToRoad(x, z) {
+  const map = G.map;
+  if (!map) return { x, z };
+  const W = 120;
+  const cx = Math.floor(x / 30 + 60);
+  const cy = Math.floor(z / 30 + 45);
+  let best = null, bd = 1e9;
+  for (let r = 0; r <= 6; r++) {
+    for (let dy = -r; dy <= r; dy++) {
+      for (let dx = -r; dx <= r; dx++) {
+        const nx = cx + dx, ny = cy + dy;
+        if (nx < 0 || ny < 0 || nx >= W || ny >= 90) continue;
+        const i = ny * W + nx;
+        if (map.cells[i] === 1 && map.road[i]) {
+          const d = dx * dx + dy * dy;
+          if (d < bd) { bd = d; best = { x: nx, z: ny }; }
+        }
+      }
+    }
+    if (best) break;
+  }
+  if (!best) return { x, z };
+  return {
+    x: (best.x + 0.5) * 30 - 1800,
+    z: (best.z + 0.5) * 30 - 1350,
+  };
+}
+
+/* ============================================================
+   任务标记（主线）
+   ============================================================ */
+
+/**
+ * 显示下一单的接活点
+ * @param chapter 章节数据（需要 chapter.start = {cx, cy}）
+ */
+export function setMissionMarker(chapter) {
+  if (!missionMarker || !chapter?.start) { if (missionMarker) missionMarker.visible = false; return; }
+  const w = cellToWorld(chapter.start.cx, chapter.start.cy);
+  placeMarker(missionMarker, w.x, w.z);
+  G.jobMarker = { x: w.x, z: w.z, chapter };
+}
+
+export function clearMissionMarker() {
+  if (missionMarker) missionMarker.visible = false;
+  G.jobMarker = null;
+}
+
+/* ============================================================
+   副业：出租 / 赏金 / 横冲直撞
+   ============================================================ */
+
+/**
+ * 开始副业
+ * @param kind 'taxi' | 'vigilante' | 'rampage'
+ */
+export function startActivity(kind) {
+  if (G.activity && !G.activity.done) return false;
+
+  if (kind === 'taxi') return startTaxi();
+  if (kind === 'vigilante') return startVigilante();
+  if (kind === 'rampage') return startRampage();
+  return false;
+}
+
+export function stopActivity(reason = '') {
+  const a = G.activity;
+  if (!a) return;
+  if (a.marker) {
+    a.marker.visible = false;
+    a.marker.parent?.remove(a.marker);
+  }
+  if (a.targetVeh) {
+    removeVehicle(a.targetVeh);
+  }
+  G.activity = null;
+  G.activityText = '';
+  G.blackout = false;
+  G.markers = [];
+  if (reason) showToast(reason.title, reason.sub);
+}
+
+/* ---------------- 出租 ---------------- */
+
+function startTaxi() {
+  const p = G.player;
+  const car = p.inVehicle;
+  if (!car || car.type !== 'taxi') {
+    showToast('要开出租车', '找一辆黄色的车');
+    return false;
+  }
+  G.activity = {
+    kind: 'taxi',
+    fare: 0,
+    maxFares: 6,
+    total: 0,
+    timer: 0,
+    limit: 0,
+    dest: null,
+    marker: makeMarker(0xf2b21c, 2.4, 7),
+  };
+  markerGroup.add(G.activity.marker);
+  nextFare();
+  showToast('开始拉客', '把乘客送到黄圈');
+  return true;
+}
+
+function nextFare() {
+  const a = G.activity;
+  if (!a) return;
+  a.fare++;
+  if (a.fare > a.maxFares) {
+    const total = a.total;
+    stopActivity({ title: '收工', sub: `这一趟赚了 $${total}` });
+    return;
+  }
+  // 目的地：玩家 200~500 米外的路口
+  const p = G.player;
+  let best = null, guard = 0;
+  while (guard++ < 60) {
+    const rp = G.city.randomRoadPoint();
+    if (!rp) break;
+    const d = Math.hypot(rp.x - p.x, rp.z - p.z);
+    if (d > 200 && d < 520) { best = rp; break; }
+  }
+  if (!best) { stopActivity({ title: '没找到客人', sub: '' }); return; }
+
+  a.dest = best;
+  // 时限按距离给：约 1 米 0.09 秒，最少 32 秒
+  const dist = Math.hypot(best.x - p.x, best.z - p.z);
+  a.limit = Math.max(32, dist * 0.09);
+  a.timer = a.limit;
+  placeMarker(a.marker, best.x, best.z);
+  a.marker.visible = true;
+  G.markers = [{ x: best.x, z: best.z, color: '#ffd23d' }];
+  G.activityText = `的士 ${a.fare}/${a.maxFares} · 送乘客`;
+}
+
+/* ---------------- 赏金（治安） ---------------- */
+
+function startVigilante() {
+  const p = G.player;
+  const car = p.inVehicle;
+  if (!car || !car.isPolice) {
+    showToast('要开警车', '警局门口有一辆');
+    return false;
+  }
+  G.activity = {
+    kind: 'vigilante',
+    wave: 0,
+    maxWaves: 5,
+    total: 0,
+    targetVeh: null,
+    marker: makeMarker(0x3d8bff, 2.6, 7),
+    limit: 0,
+    timer: 0,
+  };
+  markerGroup.add(G.activity.marker);
+  nextVigilanteWave();
+  showToast('开始赏金', '撞毁或打爆目标车辆');
+  return true;
+}
+
+function nextVigilanteWave() {
+  const a = G.activity;
+  if (!a) return;
+  a.wave++;
+  if (a.wave > a.maxWaves) {
+    stopActivity({ title: '赏金结清', sub: `一共 $${a.total}` });
+    return;
+  }
+  const p = G.player;
+  // 生成目标车：100~200 米外的路上
+  let spot = null, guard = 0;
+  while (guard++ < 60) {
+    const rp = G.city.randomRoadPoint();
+    if (!rp) break;
+    const d = Math.hypot(rp.x - p.x, rp.z - p.z);
+    if (d > 100 && d < 240) { spot = rp; break; }
+  }
+  if (!spot) { stopActivity({ title: '目标跑了', sub: '' }); return; }
+
+  const v = createVehicle(pick(rng, ['sports', 'sedan', 'van']), spot.x, spot.z, rng() * Math.PI * 2);
+  v.driver = 'ai';
+  v.isCriminal = true;
+  v.hp = 90;
+  G.vehicles.push(v);
+  a.targetVeh = v;
+  a.limit = 70;
+  a.timer = a.limit;
+  G.markers = [{ x: spot.x, z: spot.z, color: '#ff3355' }];
+  G.activityText = `赏金 ${a.wave}/${a.maxWaves} · 目标在雷达上`;
+}
+
+/* ---------------- 横冲直撞 ---------------- */
+
+function startRampage() {
+  const p = G.player;
+  const need = 12;
+  const limit = 45;
+  G.activity = {
+    kind: 'rampage',
+    kills: 0,
+    need,
+    total: 0,
+    timer: limit,
+    limit,
+    marker: null,
+  };
+  G.rampageKills = 0;
+  // 给一把枪和子弹，不然没法打
+  if (G.ammo.smg < 80) G.ammo.smg = 180;
+  if (G.player.weapon === 'fists' || G.player.weapon === 'pistol') {
+    import('./player.js').then((m) => {
+      m.setWeapon(G.player, 'smg');
+      showToast('拿到冲锋枪', '横冲直撞开始');
+    });
+  }
+  addHeat(20);
+  showToast('横冲直撞', `${limit} 秒内放倒 ${need} 个`);
+  return true;
+}
+
+/* ============================================================
+   每帧更新
+   ============================================================ */
+
+export function updateJobs(dt) {
+  const p = G.player;
+  if (!p || G.mode !== 'play') return;
+
+  // 标记动画
+  if (markerGroup) {
+    const t = G.time;
+    for (const child of markerGroup.children) {
+      if (!child.visible) continue;
+      const ud = child.userData;
+      if (ud.arrow) {
+        ud.arrow.rotation.y = t * 1.6;
+        ud.arrow.position.y = ud.height + 1.2 + Math.sin(t * 2.4) * 0.4;
+      }
+      if (ud.ring) {
+        ud.ring.material.opacity = 0.4 + Math.sin(t * 2.2) * 0.14;
+      }
+      if (ud.box) {
+        ud.box.rotation.y = t * 1.9;
+        ud.box.position.y = 0.95 + Math.sin(t * 3.0) * 0.16;
+      }
+    }
+    syncTargetIndicators(t);
+  }
+
+  // 主任务标记：开车进圈就接活
+  if (G.jobMarker && !G.markerLock) {
+    const d = Math.hypot(p.x - G.jobMarker.x, p.z - G.jobMarker.z);
+    if (d < 4.5) {
+      const ch = G.jobMarker.chapter;
+      G.markerLock = true;
+      clearMissionMarker();
+      G.onReachMarker?.(ch);
+      return;
+    }
+  }
+
+  // 副业标记
+  if (!G.activity) {
+    const px = p.inVehicle ? p.inVehicle.x : p.x;
+    const pz = p.inVehicle ? p.inVehicle.z : p.z;
+    for (const m of activityMarkers) {
+      const d = Math.hypot(px - m.position.x, pz - m.position.z);
+      const kind = m.userData.kind;
+
+      // 横冲直撞：走进去就开始
+      if (kind === 'rampage' && d < 4.0) {
+        startActivity('rampage');
+        return;
+      }
+
+      if (d < 11 && (G.time - (G.activityHintAt || 0)) > 6) {
+        G.activityHintAt = G.time;
+        const label = kind === 'taxi' ? '出租车调度点' : kind === 'vigilante' ? '赏金任务' : '横冲直撞';
+        const how = kind === 'taxi' ? '开一辆出租车来，按 E 接活'
+          : kind === 'vigilante' ? '开一辆警车来，按 E 接活' : '走进去就开始';
+        showToast(label, how);
+      }
+    }
+  }
+
+  // 横冲直撞的击杀计数：统计新增的死亡行人
+  if (G.activity?.kind === 'rampage') {
+    const dead = G.npcs.filter((n) => n.dead).length;
+    const prev = G.lastDeadCount ?? dead;
+    if (dead > prev) G.rampageKills = (G.rampageKills || 0) + (dead - prev);
+    G.lastDeadCount = dead;
+  } else {
+    G.lastDeadCount = G.npcs.filter((n) => n.dead).length;
+    G.rampageKills = 0;
+  }
+
+  // 武器点
+  for (const wsp of WEAPON_SPAWNS) {
+    if (!wsp.mesh) continue;
+    if (wsp.cooldown > 0) {
+      wsp.cooldown -= dt;
+      if (wsp.cooldown <= 0) wsp.mesh.visible = true;
+      continue;
+    }
+    wsp.mesh.userData.box.rotation.y += dt * 1.8;
+    wsp.mesh.userData.box.position.y = 0.9 + Math.sin(G.time * 2.6 + wsp.cx) * 0.12;
+    const d = Math.hypot(p.x - wsp.x, p.z - wsp.z);
+    if (d < 2.2) {
+      wsp.mesh.visible = false;
+      wsp.cooldown = 35;
+      G.ammo[wsp.weapon] = Math.min(300, (G.ammo[wsp.weapon] || 0) + wsp.ammo);
+      import('./player.js').then((m) => m.setWeapon(G.player, wsp.weapon));
+      G.audio?.sfx('pickup');
+      showToast('捡到枪', `${wsp.weapon.toUpperCase()} +${wsp.ammo}`);
+    }
+  }
+
+  // 副业运行
+  if (G.activity) updateActivity(dt);
+}
+
+function updateActivity(dt) {
+  const a = G.activity;
+  const p = G.player;
+  if (!a || !p) return;
+
+  if (a.kind === 'taxi') {
+    a.timer -= dt;
+    if (a.timer <= 0) { stopActivity({ title: '客人走了', sub: '超时' }); return; }
+    const car = p.inVehicle;
+    if (!car || car.type !== 'taxi') { stopActivity({ title: '车没了', sub: '副业结束' }); return; }
+    const d = Math.hypot(car.x - a.dest.x, car.z - a.dest.z);
+    if (d < 6) {
+      // 车费：基础 + 距离 + 剩余时间奖励
+      const pay = Math.round(60 + a.fare * 25 + a.timer * 1.5);
+      a.total += pay;
+      G.money += pay;
+      G.audio?.sfx('pickup');
+      showToast(`+$${pay}`, `车费 · 第 ${a.fare} 趟`);
+      nextFare();
+      return;
+    }
+    G.activityText = `的士 ${a.fare}/${a.maxFares} · ${Math.ceil(d)}m · ${Math.ceil(a.timer)}s`;
+    if (G.markers[0]) { G.markers[0].x = a.dest.x; G.markers[0].z = a.dest.z; }
+    // 标记跟随目的地
+    placeMarker(a.marker, a.dest.x, a.dest.z);
+    return;
+  }
+
+  if (a.kind === 'vigilante') {
+    a.timer -= dt;
+    const t = a.targetVeh;
+    if (!t || t.destroyed || t.hp <= 0) {
+      if (t) {
+        const pay = Math.round(180 + a.wave * 120);
+        a.total += pay;
+        G.money += pay;
+        showToast(`+$${pay}`, `目标清除 · 第 ${a.wave} 波`);
+      }
+      a.targetVeh = null;
+      a.marker.visible = false;
+      nextVigilanteWave();
+      return;
+    }
+    if (a.timer <= 0) { stopActivity({ title: '目标跑了', sub: '副业结束' }); return; }
+    G.activityText = `赏金 ${a.wave}/${a.maxWaves} · ${Math.ceil(a.timer)}s`;
+    if (G.markers[0]) { G.markers[0].x = t.x; G.markers[0].z = t.z; }
+    a.marker.visible = false;
+    return;
+  }
+
+  if (a.kind === 'rampage') {
+    a.timer -= dt;
+    a.kills = G.rampageKills || 0;
+    if (a.kills >= a.need) {
+      const pay = 800 + a.kills * 40;
+      G.money += pay;
+      stopActivity({ title: '横冲直撞完成', sub: `+$${pay}` });
+      return;
+    }
+    if (a.timer <= 0) {
+      stopActivity({ title: '时间到了', sub: `放倒 ${a.kills}/${a.need}` });
+      return;
+    }
+    G.activityText = `横冲直撞 ${a.kills}/${a.need} · ${Math.ceil(a.timer)}s`;
+    return;
+  }
+}
+
+/* ============================================================
+   任务运行时（多种目标类型）
+   ============================================================ */
+
+let missionVeh = null;      // 追逐/拆车目标
+let missionEscort = null;   // 护送目标
+let missionTargets = [];    // destroyVeh 的多辆目标车
+let waveState = null;
+
+/**
+ * 开始一个目标
+ * @returns 目标状态
+ */
+export function beginObjective(obj) {
+  clearObjectiveVisuals();
+  ensureObjectiveVisuals();
+  missionVeh = null;
+  missionEscort = null;
+  missionTargets = [];
+  waveState = null;
+  const w = cellToWorld(obj.cx, obj.cy);
+  G.blackout = !!obj.blackout;
+  G.markers = [{ x: w.x, z: w.z, color: obj.color || '#ffd23d' }];
+
+  const st = {
+    obj,
+    world: w,
+    radiusWorld: obj.type === 'pickup'
+      ? Math.max(4, (obj.radius ?? 2.6) * 1.8)
+      : Math.max(8, (obj.radius ?? 3) * 3.8),
+    timer: 0,
+    elapsed: 0,
+    commsSent: new Set(),
+    done: false,
+  };
+
+  if (obj.twist) showToast('局势突变', obj.twist, 4.0);
+
+  switch (obj.type) {
+    case 'goto':
+    case 'drop': {
+      setBeaconColor(obj.type === 'drop' ? 0x3df0ff : 0xffd23d);
+      placeMarker(objectiveBeacon, w.x, w.z);
+      G.markers = [{ x: w.x, z: w.z, color: obj.type === 'drop' ? '#3df0ff' : '#ffd23d' }];
+      break;
+    }
+    case 'pickup': {
+      if (pickupCrate) placeMarker(pickupCrate, w.x, w.z);
+      G.markers = [{ x: w.x, z: w.z, color: '#3df0ff' }];
+      break;
+    }
+    case 'destroyVeh': {
+      // 目标车辆：监控车用带雷达的深蓝厢车，普通任务用厢车/卡车/轿车
+      const list = [];
+      for (let i = 0; i < (obj.count ?? 2); i++) {
+        const a = (i / Math.max(1, obj.count ?? 2)) * Math.PI * 2 + 0.4;
+        const r = 2.5 + i * 3.2;
+        const x = w.x + Math.cos(a) * r;
+        const z = w.z + Math.sin(a) * r;
+        const sp = snapToRoad(x, z);
+        const type = obj.surveillance ? 'van' : pick(rng, ['van', 'truck', 'sedan']);
+        const v = createVehicle(type, sp.x, sp.z, rng() * Math.PI * 2, obj.surveillance
+          ? { color: 0x263548, isSurveillance: true }
+          : undefined);
+        v.driver = 'ai';
+        v.isTarget = true;
+        v.hp = obj.surveillance ? 85 : 75;
+        G.vehicles.push(v);
+        list.push(v);
+      }
+      st.targets = list;
+      missionTargets = list;
+      G.markers = list.map((v) => ({ x: v.x, z: v.z, color: '#ff4d6d' }));
+      break;
+    }
+    case 'chase': {
+      // 目标车逃跑
+      const sp = snapToRoad(w.x, w.z);
+      const v = createVehicle(pick(rng, ['sports', 'muscle', 'sedan']), sp.x, sp.z, rng() * Math.PI * 2);
+      v.driver = 'ai';
+      v.isTarget = true;
+      v.isFleeing = true;
+      v.hp = 115;
+      G.vehicles.push(v);
+      missionVeh = v;
+      st.target = v;
+      G.markers = [{ x: v.x, z: v.z, color: '#ff4d6d' }];
+      break;
+    }
+    case 'escort': {
+      // 护送目标车从起点开往目的地
+      const startW = (obj.fromCx != null && obj.fromCy != null) ? cellToWorld(obj.fromCx, obj.fromCy) : w;
+      const sp = snapToRoad(startW.x, startW.z);
+      const initAng = Math.atan2(w.z - sp.z, w.x - sp.x);
+      const v = createVehicle('van', sp.x, sp.z, initAng, {
+        color: obj.surveillance ? 0x263548 : 0xeef3f8,
+        isSurveillance: !!obj.surveillance,
+        escortDest: w,
+      });
+      v.driver = 'ai';
+      v.escort = true;
+      v.hp = 260;
+      v.maxHp = 260;
+      G.vehicles.push(v);
+      missionEscort = v;
+      st.target = v;
+      st.progress = 0;
+      st.escortStartDist = Math.max(1, Math.hypot(w.x - sp.x, w.z - sp.z));
+      setBeaconColor(0x3df0ff);
+      placeMarker(objectiveBeacon, w.x, w.z);
+      G.markers = [{ x: v.x, z: v.z, color: '#3df0ff' }, { x: w.x, z: w.z, color: '#ffd23d' }];
+      break;
+    }
+    case 'tail': {
+      // 尾行：目标车沿路开，你要跟住又不被发现
+      const sp = snapToRoad(w.x, w.z);
+      const v = createVehicle(pick(rng, ['sedan', 'van']), sp.x, sp.z, rng() * Math.PI * 2);
+      v.driver = 'ai';
+      v.isTailing = true;
+      v.hp = 260;
+      v.speed = 8;
+      G.vehicles.push(v);
+      missionVeh = v;
+      st.target = v;
+      st.followTimer = 0;
+      st.alerted = 0;
+      G.markers = [{ x: v.x, z: v.z, color: '#ffd23d' }];
+      break;
+    }
+    case 'waves': {
+      waveState = { wave: 0, max: obj.count ?? 3, alive: 0, spawnTimer: 0, center: w, radius: 26 };
+      spawnWave();
+      break;
+    }
+    case 'destroy': {
+      setBeaconColor(0xff4d6d);
+      placeMarker(objectiveBeacon, w.x, w.z);
+      const rng2 = makeRng(1000 + obj.cx * 31 + obj.cy);
+      const marks = [];
+      for (let i = 0; i < (obj.count ?? 3); i++) {
+        const a = rng2() * Math.PI * 2;
+        const r = 3 + rng2() * 7;
+        const npc = spawnPed(w.x + Math.cos(a) * r, w.z + Math.sin(a) * r, { role: 'guard' });
+        if (!npc) continue;
+        npc.isGuard = true;
+        npc.hp = 55;
+        npc.shootTimer = 1.2 + rng2() * 2;
+        npc.guardPost = { x: w.x, z: w.z, radius: 9 };
+        marks.push({ x: npc.x, z: npc.z, color: '#ff4d6d' });
+      }
+      if (marks.length) G.markers = marks;
+      break;
+    }
+    case 'survive': {
+      setBeaconColor(0xff4d6d);
+      placeMarker(objectiveBeacon, w.x, w.z);
+      break;
+    }
+  }
+  return st;
+}
+
+function spawnWave() {
+  if (!waveState) return;
+  const p = G.player;
+  waveState.wave++;
+  const n = 2 + waveState.wave;
+  for (let i = 0; i < n; i++) {
+    const a = rng() * Math.PI * 2;
+    const r = randRange(rng, 16, 30);
+    const npc = spawnPed(waveState.center.x + Math.cos(a) * r, waveState.center.z + Math.sin(a) * r, { role: 'guard' });
+    if (!npc) continue;
+    npc.isGuard = true;
+    npc.hp = 50;
+    npc.shootTimer = 0.8 + rng() * 1.6;
+    npc.guardPost = { x: p.x, z: p.z, radius: 60 };
+    waveState.alive++;
+  }
+}
+
+/**
+ * 更新当前任务目标
+ * @returns 'done' | 'fail' | null
+ *   'fail' 时把原因写进 G.lastFailReason（main.js 读它显示给玩家）
+ *
+ * 目标上的可选字段：
+ *   seconds     —— 限时（秒）。超时即失败，适用于任何类型。
+ *   chaseLimit  —— chase 专用：目标离玩家超过这个距离即失败（跟丢）。
+ *   failReason  —— 失败时显示给玩家的一句话。
+ */
+export function updateObjective(st, dt) {
+  if (!st || st.done) return null;
+  const p = G.player;
+  const obj = st.obj;
+  st.elapsed = (st.elapsed || 0) + dt;
+
+  if (obj.comms && obj.comms.length) {
+    let prog = st.elapsed / 24;
+    if (obj.type === 'survive') prog = clamp(st.timer / (obj.seconds ?? 30), 0, 1);
+    else if (obj.type === 'tail') prog = clamp((st.followTimer || 0) / (obj.seconds ?? 25), 0, 1);
+    else if (obj.type === 'escort' && st.target) {
+      const rem = Math.hypot(st.target.x - st.world.x, st.target.z - st.world.z);
+      prog = Math.max(prog, clamp(1 - rem / Math.max(1, st.escortStartDist || 120), 0, 1));
+    } else if (obj.seconds != null) {
+      prog = clamp((st.deadline ?? 0) / Math.max(1, obj.seconds), 0, 1);
+    }
+    for (let i = 0; i < obj.comms.length; i++) {
+      const c = obj.comms[i];
+      if (!st.commsSent.has(i) && prog >= c.at) {
+        st.commsSent.add(i);
+        G.showComm?.(c.who, c.text, 4.8);
+      }
+    }
+  }
+
+  /* ---- 通用限时：任何带 seconds 的目标都会超时失败 ----
+     survive / tail 把 seconds 当作「要撑满的时长」，不是倒计时，跳过。 */
+  if (obj.seconds != null && obj.type !== 'survive' && obj.type !== 'tail') {
+    st.deadline = (st.deadline ?? 0) + dt;
+    if (st.deadline >= obj.seconds) {
+      G.lastFailReason = obj.failReason || '时间到了';
+      return 'fail';
+    }
+  }
+
+  switch (obj.type) {
+    case 'goto':
+    case 'pickup':
+    case 'drop': {
+      const d = Math.hypot(p.x - st.world.x, p.z - st.world.z);
+      if (d < st.radiusWorld) return 'done';
+      return null;
+    }
+
+    case 'destroy': {
+      const alive = G.npcs.filter((n) => n.isGuard && !n.isCop && !n.dead &&
+        Math.hypot(n.x - st.world.x, n.z - st.world.z) < 42);
+      if (!alive.length) return 'done';
+      G.markers = alive.map((n) => ({ x: n.x, z: n.z, color: '#ff4d6d' }));
+      return null;
+    }
+
+    case 'destroyVeh': {
+      const alive = (st.targets || []).filter((v) => !v.destroyed && v.hp > 0);
+      if (!alive.length) return 'done';
+      G.markers = alive.map((v) => ({ x: v.x, z: v.z, color: '#ff4d6d' }));
+      return null;
+    }
+
+    case 'chase': {
+      const t = st.target;
+      if (!t || t.destroyed || t.hp <= 0) return 'done';
+      G.markers = [{ x: t.x, z: t.z, color: '#ff4d6d' }];
+      // 目标逃跑：远离玩家
+      const d = Math.hypot(t.x - p.x, t.z - p.z);
+      st.timer = d;
+      // 跟丢：目标跑出 chaseLimit（默认 320 米）就算失败
+      const limit = obj.chaseLimit ?? 320;
+      if (d > limit) {
+        G.lastFailReason = obj.failReason || '目标跑掉了';
+        return 'fail';
+      }
+      return null;
+    }
+
+    case 'escort': {
+      const t = st.target;
+      if (!t || t.destroyed || t.hp <= 0) {
+        G.lastFailReason = obj.failReason || '护送目标被摧毁';
+        return 'fail';
+      }
+      G.markers = [
+        { x: t.x, z: t.z, color: '#3df0ff' },
+        { x: st.world.x, z: st.world.z, color: '#ffd23d' },
+      ];
+      // 终点：护送目标到达（玩家在车旁或车队内即可交车）
+      const d = Math.hypot(t.x - st.world.x, t.z - st.world.z);
+      if (d < 20 && Math.hypot(t.x - p.x, t.z - p.z) < 110) return 'done';
+      return null;
+    }
+
+    case 'tail': {
+      const t = st.target;
+      if (!t || t.destroyed) {
+        G.lastFailReason = obj.failReason || '跟踪目标没了';
+        return 'fail';
+      }
+      G.markers = [{ x: t.x, z: t.z, color: '#ffd23d' }];
+      const d = Math.hypot(t.x - p.x, t.z - p.z);
+      st.timer = d;
+      // 跟住：10~90 米算跟住；太远计时清零；贴太近会被发现
+      if (d < 10) {
+        st.alerted += dt;
+        if (st.alerted > 2.5) {                     // 被发现，任务失败
+          G.lastFailReason = obj.failReason || '被发现了';
+          return 'fail';
+        }
+      } else {
+        st.alerted = Math.max(0, st.alerted - dt * 0.6);
+      }
+      if (d > 10 && d < 90) st.followTimer += dt;
+      else if (d > 130) st.followTimer = Math.max(0, st.followTimer - dt * 2);
+      if (st.followTimer >= (obj.seconds ?? 25)) return 'done';
+      return null;
+    }
+
+    case 'survive': {
+      // 撑时间的中途死了 / 目标丢了，同样算失败
+      if (obj.failWhenDead && (p.dead || p.health <= 0)) {
+        G.lastFailReason = obj.failReason || '没能撑住';
+        return 'fail';
+      }
+      st.timer += dt;
+      if (st.timer >= (obj.seconds ?? 30)) return 'done';
+      return null;
+    }
+
+    case 'waves': {
+      if (!waveState) return 'done';
+      waveState.spawnTimer -= dt;
+      const alive = G.npcs.filter((n) => n.isGuard && !n.isCop && !n.dead);
+      if (alive.length === 0) {
+        if (waveState.wave >= waveState.max) return 'done';
+        if (waveState.spawnTimer <= 0) {
+          waveState.spawnTimer = 2.2;
+          spawnWave();
+        }
+      } else {
+        G.markers = alive.map((n) => ({ x: n.x, z: n.z, color: '#ff4d6d' }));
+      }
+      return null;
+    }
+  }
+  return null;
+}
+
+/** 目标进度文案 */
+export function objectiveText(st) {
+  const obj = st?.obj;
+  if (!obj) return '';
+  /* 限时目标：把剩余秒数挂在标签后面（survive / tail 自己会显示时长） */
+  const clock = (obj.seconds != null && obj.type !== 'survive' && obj.type !== 'tail')
+    ? `（剩 ${Math.max(0, Math.ceil(obj.seconds - (st.deadline || 0)))}s）`
+    : '';
+  switch (obj.type) {
+    case 'survive':
+      return `${obj.label}（${Math.max(0, Math.ceil((obj.seconds ?? 30) - st.timer))}s）`;
+    case 'destroyVeh': {
+      const left = (st.targets || []).filter((v) => !v.destroyed && v.hp > 0).length;
+      return `${obj.label}（剩 ${left}）${clock}`;
+    }
+    case 'destroy': {
+      const left = G.npcs.filter((n) => n.isGuard && !n.isCop && !n.dead).length;
+      return `${obj.label}（剩 ${left}）${clock}`;
+    }
+    case 'chase':
+      return `${obj.label}（目标 ${Math.round(st.timer || 0)}m）${clock}`;
+    case 'waves':
+      return `${obj.label}（第 ${waveState?.wave ?? 1}/${waveState?.max ?? 3} 波）${clock}`;
+    case 'tail': {
+      const need = obj.seconds ?? 25;
+      const got = Math.floor(st.followTimer || 0);
+      return `${obj.label}（跟住 ${got}/${need}s · 距离 ${Math.round(st.timer || 0)}m）`;
+    }
+    case 'escort':
+      return `${obj.label}（${Math.round(Math.hypot(
+        (st.target?.x ?? 0) - st.world.x,
+        (st.target?.z ?? 0) - st.world.z))}m）${clock}`;
+  }
+  return obj.label + clock;
+}
+
+/** 玩家附近的副业点类型（没有则 null） */
+export function nearbyActivity() {
+  const p = G.player;
+  if (!p) return null;
+  // 开车时用车的位置判定（车身比人多占地方）
+  const px = p.inVehicle ? p.inVehicle.x : p.x;
+  const pz = p.inVehicle ? p.inVehicle.z : p.z;
+  const reach = p.inVehicle ? 11 : 7;
+  for (const m of activityMarkers) {
+    if (Math.hypot(px - m.position.x, pz - m.position.z) < reach) {
+      return m.userData.kind;
+    }
+  }
+  return null;
+}
+
+/** 清理任务目标（切章/失败时） */
+export function clearObjective() {
+  if (missionVeh) removeVehicle(missionVeh);
+  if (missionEscort) removeVehicle(missionEscort);
+  for (const v of missionTargets) {
+    if (v && v.driver !== 'player') removeVehicle(v);
+  }
+  if (G.npcs) {
+    for (let i = G.npcs.length - 1; i >= 0; i--) {
+      const n = G.npcs[i];
+      if (n.isGuard && !n.isCop) {
+        if (n.mesh && n.mesh.parent) n.mesh.parent.remove(n.mesh);
+        G.npcs.splice(i, 1);
+      }
+    }
+  }
+  clearObjectiveVisuals();
+  missionVeh = null;
+  missionEscort = null;
+  missionTargets = [];
+  waveState = null;
+  G.blackout = false;
+  G.markers = [];
+}
+
+/* ============================================================
+   提示
+   ============================================================ */
+
+let toastTimer = 0;
+export function showToast(text, sub = '', dur = 2.0) {
+  const el = document.getElementById('toast');
+  if (!el) return;
+  el.innerHTML = text + (sub ? `<small>${sub}</small>` : '');
+  el.classList.add('show');
+  toastTimer = dur;
+}
+
+export function updateJobToasts(dt) {
+  if (toastTimer > 0) {
+    toastTimer -= dt;
+    if (toastTimer <= 0) document.getElementById('toast')?.classList.remove('show');
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "name": "wuchen-jiuchong",
+  "version": "1.0.0",
+  "description": "雾层九重 NINE FOG TIERS —— 浏览器 3D 开放世界游戏（原创剧情，地貌原型：重庆）",
+  "type": "module",
+  "scripts": {
+    "start": "node tools/serve.mjs",
+    "serve": "node tools/serve.mjs",
+    "test": "node js/_smoke.mjs && node js/_terraincheck.mjs && node js/_nodetest.mjs",
+    "check": "node --check js/main.js && node --check js/city.js && node --check js/mapdata.js"
+  },
+  "keywords": [
+    "threejs",
+    "webgl",
+    "open-world",
+    "game",
+    "chongqing"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "three": "^0.169.0"
+  }
+}

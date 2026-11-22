@@ -12,8 +12,8 @@
    ============================================================ */
 
 import { G, worldToCell, isDrivable, isRoad, heightAtWorld, hasLineOfSight } from './state.js';
-import { createVehicle } from './vehicles.js';
-import { spawnPed } from './npc.js';
+import { createVehicle, removeVehicle } from './vehicles.js';
+import { spawnPed, disposePed } from './npc.js';
 import {
   wantedPressure, getLastKnownPos, getSearchRadius, isSearched, isPlayerSeen,
 } from './wanted.js';
@@ -294,18 +294,7 @@ function driveTo(v, target, dt, pressure) {
 
 /** 移除一辆追捕车（网格 + 数组） */
 function removePoliceCar(v) {
-  const i = G.vehicles.indexOf(v);
-  if (i >= 0) G.vehicles.splice(i, 1);
-  if (v.mesh && v.mesh.parent) {
-    v.mesh.parent.remove(v.mesh);
-    v.mesh.traverse((o) => {
-      if (!o.isMesh) return;
-      o.geometry?.dispose();
-      if (Array.isArray(o.material)) o.material.forEach((m) => m.dispose());
-      else o.material?.dispose();
-    });
-  }
-  v.mesh = null;
+  removeVehicle(v);
 }
 
 /* ============================================================
@@ -393,7 +382,7 @@ function deployFootCops(car, count, postX, postZ, postR, out) {
 function removeCopPed(n) {
   const i = G.npcs.indexOf(n);
   if (i >= 0) G.npcs.splice(i, 1);
-  if (n.mesh && n.mesh.parent) n.mesh.parent.remove(n.mesh);
+  disposePed(n);
 }
 
 function updateFootCops(dt, p, searched) {
@@ -491,18 +480,7 @@ function roadTangent(x, z) {
 
 /** 移除一辆路障车（只处理我们自己生成的） */
 function removeRoadblockCar(v) {
-  const i = G.vehicles.indexOf(v);
-  if (i >= 0) G.vehicles.splice(i, 1);
-  if (v.mesh && v.mesh.parent) {
-    v.mesh.parent.remove(v.mesh);
-    v.mesh.traverse((o) => {
-      if (!o.isMesh) return;
-      o.geometry?.dispose();
-      if (Array.isArray(o.material)) o.material.forEach((m) => m.dispose());
-      else o.material?.dispose();
-    });
-  }
-  v.mesh = null;
+  removeVehicle(v);
 }
 
 function removeRoadblock(rb) {
@@ -605,8 +583,7 @@ export function clearPursuit() {
   for (let i = G.vehicles.length - 1; i >= 0; i--) {
     const v = G.vehicles[i];
     if (!v.isPolice) continue;
-    if (v.mesh && v.mesh.parent) v.mesh.parent.remove(v.mesh);
-    G.vehicles.splice(i, 1);
+    removeVehicle(v);
   }
   roadblocks.length = 0;
   roadblockTimer = 8;
@@ -615,7 +592,7 @@ export function clearPursuit() {
   for (let i = G.npcs.length - 1; i >= 0; i--) {
     const n = G.npcs[i];
     if (!n.isCop) continue;
-    if (n.mesh && n.mesh.parent) n.mesh.parent.remove(n.mesh);
+    disposePed(n);
     G.npcs.splice(i, 1);
   }
   copTimer = 0;

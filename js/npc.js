@@ -620,7 +620,7 @@ export function updatePeds(dt, ctx) {
       }
       ped.deathTimer += dt;
       if (ped.deathTimer > 8) {
-        G.scene.remove(ped.mesh);
+        disposePed(ped);
         G.npcs.splice(i, 1);
       }
       continue;
@@ -875,11 +875,28 @@ function fireAt(ped, player) {
 
 /* ---------------- 增删 ---------------- */
 
+/**
+ * 释放一名行人的 GPU 资源并从场景摘掉（不改 G.npcs，由调用方决定何时 splice）。
+ * 行人的几何体是每人一份的合并网格；材质是共享的 pedMat，绝不能跟着释放。
+ */
+export function disposePed(ped) {
+  const mesh = ped && ped.mesh;
+  if (!mesh) return;
+  if (mesh.parent) mesh.parent.remove(mesh);
+  mesh.traverse((o) => {
+    if (!o.isMesh) return;
+    o.geometry?.dispose();
+    const mats = Array.isArray(o.material) ? o.material : [o.material];
+    for (const m of mats) if (m && m !== pedMat) m.dispose();
+  });
+  ped.mesh = null;
+}
+
 /** 移除最老的行人 */
 function despawnOldestPed() {
   for (let i = 0; i < G.npcs.length; i++) {
     if (!G.npcs[i].dead) {
-      G.scene.remove(G.npcs[i].mesh);
+      disposePed(G.npcs[i]);
       G.npcs.splice(i, 1);
       return;
     }
@@ -893,11 +910,11 @@ export function despawnFarPeds() {
   for (let i = G.npcs.length - 1; i >= 0; i--) {
     const ped = G.npcs[i];
     if (ped.dead) continue;
-    // 任务守卫不回收
+    // 任务守卫不回收；徒步警员（isGuard 也成立）可以回收
     if (ped.isGuard) continue;
     const d = Math.hypot(ped.x - p.x, ped.z - p.z);
     if (d > 110) {
-      G.scene.remove(ped.mesh);
+      disposePed(ped);
       G.npcs.splice(i, 1);
     }
   }

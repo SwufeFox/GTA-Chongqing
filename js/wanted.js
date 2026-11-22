@@ -169,24 +169,8 @@ export function raiseStars(n, x, z) {
 }
 
 /**
- * 旧脚本（street.js / jobs.js）的兼容表：值现在是「加到哪个星级的刻度」。
- * 新代码一律用 reportCrime(kind, x, z)，别再加这张表。
- */
-export const CRIMES = {
-  pedHit: STAR_HEAT[1],
-  pedKill: STAR_HEAT[1],
-  carSteal: STAR_HEAT[1],
-  explosion: STAR_HEAT[1],
-  trespass: STAR_HEAT[1],
-  copHit: STAR_HEAT[2],
-  guardKill: STAR_HEAT[2],
-  copKill: STAR_HEAT[3],
-  carDestroy: STAR_HEAT[1],
-};
-
-/**
- * 热度加法的兼容包装（存档迁移 / 旧脚本）。
- * 只把热度抬到对应星级，再交给 raiseStars 统一处理。
+ * 热度加法（存档迁移的旧入口）：只把热度抬到对应星级，再交给 raiseStars
+ * 统一处理。游戏内一律走 reportCrime / raiseStars。
  */
 export function addHeat(amount) {
   if (!(amount > 0)) return;

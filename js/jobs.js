@@ -11,7 +11,7 @@ import { G, cellToWorld, worldToCell, heightAtWorld, isDrivable } from './state.
 import { clamp, damp, randRange, randInt, pick, makeRng } from './core.js';
 import { createVehicle, removeVehicle } from './vehicles.js';
 import { spawnPed } from './npc.js';
-import { addHeat, CRIMES } from './wanted.js';
+import { raiseStars } from './wanted.js';
 
 const rng = makeRng(90210);
 
@@ -471,7 +471,9 @@ function startRampage() {
       showToast('拿到冲锋枪', '横冲直撞开始');
     });
   }
-  addHeat(20);
+  // 街头屠杀：直接抬到 1★（满街开枪本身就是报案，不依赖某个目击者）
+  const rp = G.player;
+  if (rp) raiseStars(1, rp.x, rp.z);
   showToast('横冲直撞', `${limit} 秒内放倒 ${need} 个`);
   return true;
 }

@@ -8,9 +8,9 @@
    ============================================================ */
 
 import * as THREE from '../vendor/three.module.js';
-import { G, resolveCollisions, worldToCell, isDrivable, heightAtWorld } from './state.js';
+import { G, resolveCollisions, worldToCell, isDrivable, terrainHeightAt } from './state.js';
 import { clamp, randRange, randInt, pick, makeRng } from './core.js';
-import { addHeat, CRIMES } from './wanted.js';
+import { reportCrime } from './wanted.js';
 import { spawnPed, spawnPedCar, panicPedsAround } from './npc.js';
 import { damageNpc } from './combat.js';
 
@@ -93,7 +93,7 @@ export function dropCash(x, z, value) {
   });
   const mesh = new THREE.Mesh(geo, mat);
   mesh.rotation.x = -Math.PI / 2;
-  const y = heightAtWorld(x, z) + 0.1;
+  const y = terrainHeightAt(x, z) + 0.1;
   mesh.position.set(x, y, z);
   G.scene.add(mesh);
 
@@ -290,7 +290,7 @@ export function boardVehicle(player, best) {
   G.audio?.startRadio(G.radioIndex);
   G.showPlace?.(best.spec?.label || '车辆', 'car');
   // 抢车会被车主和路人看见（GTA：有人报警就上星）
-  addHeat(CRIMES.carSteal);
+  reportCrime('carSteal', best.x, best.z);
   if (best.type === 'ambulance' && !best.medClaimed) {
     best.medClaimed = true;
     player.health = Math.min(100, player.health + 25);

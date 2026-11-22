@@ -54,11 +54,15 @@ canvas#game{
 .brief-reward::before{content:"报酬 ";font-size:13px;letter-spacing:3px;color:var(--muted)}
 
 #radar-wrap{
-  position:absolute;left:20px;bottom:20px;width:204px;height:204px;
+  position:absolute;left:20px;bottom:52px;width:230px;height:230px;
   border-radius:16px;padding:2px;
   background:linear-gradient(135deg,rgba(61,240,255,.32),rgba(255,46,136,.18));
   box-shadow:0 10px 34px rgba(0,0,0,.7), 0 0 22px rgba(61,240,255,.16);
   backdrop-filter:blur(8px);
+}
+/* 「被搜索但没被看见」：屏幕不闪，改用雷达外框的冷灰环 */
+#radar-wrap.searched{
+  box-shadow:0 0 0 2px rgba(160,168,180,.55), 0 10px 34px rgba(0,0,0,.7);
 }
 #radar-wrap.wanted-pulse{
   animation:radarWanted 0.7s infinite alternate;
@@ -68,11 +72,23 @@ canvas#game{
   100%{background:linear-gradient(135deg,rgba(56,140,255,.85),rgba(255,46,136,.28));box-shadow:0 0 26px rgba(56,140,255,.55),0 10px 34px rgba(0,0,0,.7)}
 }
 #radar{
-  display:block;width:200px;height:200px;border-radius:14px;
+  display:block;width:226px;height:226px;border-radius:14px;
   background:radial-gradient(circle at 50% 50%, #0e1e36 0%, #050914 78%);
 }
+/* 生命 / 护甲：雷达正下方，两块 113×8 并排 */
+#bars{
+  position:absolute;left:20px;bottom:20px;
+  display:flex;gap:4px;width:230px;
+}
+#bars .bar{
+  flex:1;height:8px;margin:0;border-radius:4px;
+  background:rgba(255,255,255,.10);
+  box-shadow:inset 0 0 0 1px rgba(0,0,0,.55);
+  overflow:hidden;
+}
 .wanted{
-  margin-top:8px;display:flex;gap:6px;justify-content:flex-end;height:18px;
+  position:absolute;left:264px;bottom:52px;
+  display:flex;gap:5px;height:18px;
 }
 .wanted i{
   width:16px;height:16px;display:block;
@@ -87,13 +103,12 @@ canvas#game{
 @keyframes starPop{from{transform:scale(1.7) rotate(-18deg)}to{transform:none}}
 @keyframes starPulse{from{filter:drop-shadow(0 0 4px rgba(255,210,61,.75))}to{filter:drop-shadow(0 0 11px rgba(255,230,110,1))}}
 
-#stats{
-  position:absolute;right:22px;top:18px;width:220px;text-align:right;
-  padding:10px 14px;border-radius:12px;
-  background:rgba(8,10,20,.52);backdrop-filter:blur(8px);
-  border:1px solid rgba(255,255,255,.08);
+/* 右上：钱 / 武器（两块独立浮层，各自贴右上角） */
+#money-row{
+  position:absolute;right:22px;top:18px;
+  display:flex;align-items:baseline;justify-content:flex-end;gap:8px;
+  text-align:right;
 }
-#money-row{display:flex;align-items:baseline;justify-content:flex-end;gap:8px}
 #money-pop{
   font-family:var(--display);font-size:16px;letter-spacing:1px;
   color:#d9ff9e;text-shadow:0 0 8px rgba(140,255,80,.7);
@@ -102,7 +117,7 @@ canvas#game{
 #money-pop.show{opacity:1;transform:translateY(0)}
 #money{
   font-family:var(--display);
-  font-size:34px;letter-spacing:2px;line-height:1;
+  font-size:28px;letter-spacing:2px;line-height:1;
   color:#b6ff6a;
   text-shadow:0 0 12px rgba(140,255,80,.55), 0 2px 0 rgba(0,0,0,.75);
 }
@@ -119,10 +134,11 @@ canvas#game{
 .bar.vhp i{background:linear-gradient(90deg,#ff3b5c,#ffb43d 48%,#5affb4)}
 .bar.vhp.crit i{background:linear-gradient(90deg,#ff1e42,#ff7043)}
 
+/* 目标条：左上角，左对齐 */
 #objective{
-  position:absolute;left:50%;bottom:20px;transform:translateX(-50%);
-  text-align:center;min-width:250px;max-width:46%;
-  padding:8px 20px;border-radius:10px;
+  position:absolute;left:20px;top:16px;
+  text-align:left;max-width:420px;
+  padding:8px 18px;border-radius:10px;
   background:rgba(8,10,22,.66);backdrop-filter:blur(8px);
   border:1px solid rgba(61,240,255,.24);
   box-shadow:0 8px 28px rgba(0,0,0,.6);
@@ -165,9 +181,13 @@ canvas#game{
 #place-banner.car{color:var(--cyan)}
 #place-banner.show{opacity:1;transform:translateY(0)}
 
-#weapon{margin-top:8px;display:flex;align-items:baseline;justify-content:flex-end;gap:10px}
-.wp-name{font-family:var(--display);font-size:20px;letter-spacing:2px;color:var(--cream)}
-.wp-ammo{font-family:var(--display);font-size:15px;color:var(--cyan);letter-spacing:1px}
+#weapon{
+  position:absolute;right:22px;top:58px;
+  display:flex;align-items:baseline;justify-content:flex-end;gap:10px;
+  text-align:right;
+}
+.wp-name{font-family:var(--display);font-size:18px;letter-spacing:2px;color:var(--cream)}
+.wp-ammo{font-family:var(--display);font-size:14px;color:var(--cyan);letter-spacing:1px}
 
 #drive-hud{
   position:absolute;right:22px;bottom:52px;text-align:right;
@@ -315,6 +335,54 @@ kbd{
 .tagline{position:relative;font-size:15px;letter-spacing:6px;color:#e8dcff;opacity:.82;margin-top:16px}
 .logline{position:relative;font-size:14px;line-height:2;color:#c9bde4;margin:22px auto 26px;max-width:580px}
 .menu{position:relative;display:flex;flex-direction:column;gap:10px;align-items:center;margin-bottom:22px}
+/* 失败面板的三选一：和 .menu 同款竖排，但更紧凑 */
+.fail-menu{display:flex;flex-direction:column;gap:10px;align-items:center}
+.fail-menu .btn:disabled{opacity:.36;cursor:not-allowed}
+
+/* 暂停面板里的设置行 */
+.settings{
+  display:flex;flex-direction:column;gap:12px;
+  padding:16px 18px;margin:0 auto 8px;max-width:440px;
+  background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.10);
+  border-radius:10px;
+}
+.set-row{display:flex;align-items:center;gap:12px}
+.set-label{
+  flex:0 0 88px;text-align:left;
+  font-family:var(--display);font-size:14px;letter-spacing:2px;color:var(--muted);
+}
+.set-group{display:flex;gap:6px}
+.chip{
+  pointer-events:auto;cursor:pointer;
+  padding:5px 16px;border-radius:6px;
+  font-family:var(--display);font-size:13px;letter-spacing:2px;
+  color:var(--cream);background:rgba(255,255,255,.05);
+  border:1px solid rgba(255,255,255,.20);transition:.16s;
+}
+.chip:hover{border-color:var(--cyan)}
+.chip.on{background:rgba(61,240,255,.18);border-color:var(--cyan);color:#dffcff}
+.set-row input[type=range]{
+  flex:1;pointer-events:auto;accent-color:var(--cyan);
+  height:4px;cursor:pointer;
+}
+.set-val{
+  flex:0 0 44px;text-align:right;
+  font-family:var(--display);font-size:13px;color:var(--cyan);
+  font-variant-numeric:tabular-nums;
+}
+.switch{position:relative;display:inline-block;pointer-events:auto;cursor:pointer}
+.switch input{position:absolute;opacity:0;width:0;height:0}
+.switch i{
+  display:block;width:42px;height:22px;border-radius:11px;
+  background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.2);
+  transition:.18s;
+}
+.switch i::after{
+  content:"";display:block;width:16px;height:16px;border-radius:50%;
+  margin:2px;background:var(--muted);transition:.18s;
+}
+.switch input:checked + i{background:rgba(61,240,255,.24);border-color:var(--cyan)}
+.switch input:checked + i::after{transform:translateX(20px);background:var(--cyan)}
 .btn{
   pointer-events:auto;cursor:pointer;
   min-width:230px;padding:11px 26px;

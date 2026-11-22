@@ -32,7 +32,8 @@ import { buildStreetProps } from './props.js';
 import { initPaint, updatePaint } from './paint.js';
 import { buildMinimapBase, drawMinimap, drawBigMap } from './minimap.js';
 import { saveGame, loadGame, hasSave } from './save.js';
-import { CHAPTERS, FIRST_CHAPTER } from './missions.js';
+import { CHAPTERS, FIRST_CHAPTER, CHAPTER_LABELS } from './missions.js';
+import { captureCheckpoint, restoreCheckpoint, clearCheckpoint } from './mission/checkpoint.js';
 import {
   initJobs, updateJobs, setMissionMarker, clearMissionMarker as jobsClearMarker,
   beginObjective as jobsBeginObjective, updateObjective as jobsUpdateObjective,
@@ -200,8 +201,8 @@ const UI = {
   wanted: document.getElementById('wanted'),
   money: document.getElementById('money'),
   moneyPop: document.getElementById('money-pop'),
-  health: document.querySelector('#stats .health i'),
-  armor: document.querySelector('#stats .armor i'),
+  health: document.querySelector('#bars .health i'),
+  armor: document.querySelector('#bars .armor i'),
   objTitle: document.querySelector('#objective .obj-title'),
   objText: document.querySelector('#objective .obj-text'),
   wpName: document.querySelector('#weapon .wp-name'),
@@ -262,6 +263,65 @@ let camHeight = 1.72;
 let camShoulder = 0;
 let camFov = 62;
 let mouseLook = false;
+
+/* ============================================================
+   镜头预设 / 暂停面板设置（localStorage 持久化）
+   ============================================================ */
+const CAM_PRESETS = [
+  { dist: 3.2, high: 1.55 },
+  { dist: 4.6, high: 1.72 },
+  { dist: 6.4, high: 1.95 },
+];
+
+const settings = {
+  camPreset: 1,
+  quality: 'high',
+  sens: 1.0,
+  invertY: false,
+};
+
+function loadSettings() {
+  try {
+    const p = Number(localStorage.getItem('gta-cq.campreset'));
+    if (Number.isFinite(p) && p >= 0 && p < CAM_PRESETS.length) settings.camPreset = p | 0;
+    const q = localStorage.getItem('gta-cq.quality');
+    if (q === 'low' || q === 'medium' || q === 'high') settings.quality = q;
+    const s = Number(localStorage.getItem('gta-cq.sens'));
+    if (Number.isFinite(s) && s > 0) settings.sens = clamp(s, 0.5, 2.0);
+    settings.invertY = localStorage.getItem('gta-cq.invertY') === '1';
+  } catch { /* 无存储权限时用默认值 */ }
+}
+loadSettings();
+
+function cycleCamPreset() {
+  settings.camPreset = (settings.camPreset + 1) % CAM_PRESETS.length;
+  try { localStorage.setItem('gta-cq.campreset', String(settings.camPreset)); } catch { /* 忽略 */ }
+  Audio?.sfx('ui');
+  const names = ['近景', '标准', '远景'];
+  showToast(`镜头：${names[settings.camPreset]}`, `${CAM_PRESETS[settings.camPreset].dist.toFixed(1)}m`);
+}
+
+/** 暂停面板里的画质切换：有全局钩子就交给它，否则只存偏好 */
+function applyQuality(level) {
+  if (!['low', 'medium', 'high'].includes(level)) return;
+  settings.quality = level;
+  try { localStorage.setItem('gta-cq.quality', level); } catch { /* 忽略 */ }
+  window.NBGame?.setQuality?.(level);
+  showToast('画质已设置', level === 'low' ? '低' : level === 'medium' ? '中' : '高');
+}
+
+/** 暂停面板控件回读当前设置（打开面板时调用，避免显示过期值） */
+function syncSettingsUI() {
+  for (const b of UI.pause?.querySelectorAll('#set-quality .chip') || []) {
+    b.classList.toggle('on', b.dataset.level === settings.quality);
+  }
+  const sens = document.getElementById('set-sens');
+  const sensVal = document.getElementById('set-sens-val');
+  if (sens) sens.value = String(settings.sens);
+  if (sensVal) sensVal.textContent = settings.sens.toFixed(2);
+  const inv = document.getElementById('set-invert');
+  if (inv) inv.checked = settings.invertY;
+}
 
 function buildWorld() {
   const map = initMap();
@@ -359,9 +419,11 @@ function updateCamera(dt) {
   // 指针锁定（默认）或未锁定时按住右键拖动，鼠标直接转视角
   const locked = document.pointerLockElement === canvas;
   if (locked || (!locked && mouseLook)) {
-    const sens = locked ? (player.ads ? 0.0017 : 0.0026) : 0.0042;
+    const base = locked ? (player.ads ? 0.0017 : 0.0026) : 0.0042;
+    const sens = base * (settings.sens || 1);
+    const yMul = settings.invertY ? -1 : 1;
     camYaw -= Input.mouse.dx * sens;
-    camPitch = clamp(camPitch + Input.mouse.dy * sens * 0.62, -0.14, 0.72);
+    camPitch = clamp(camPitch + Input.mouse.dy * sens * 0.62 * yMul, -0.14, 0.72);
     if (Math.abs(Input.mouse.dx) > 0 || Math.abs(Input.mouse.dy) > 0) camAutoHold = 1.3;
   }
   // 防御：任何异常输入都不该让相机变成 NaN —— NaN 会让整屏一直黑到重开
@@ -394,8 +456,10 @@ function updateCamera(dt) {
   const inVeh = !!player.inVehicle;
   const ads = G.mode === 'play' && !inVeh && !!player.ads;
   const speedRatio = inVeh ? clamp(Math.abs(player.inVehicle.speed) / (player.inVehicle.spec?.maxSpeed || 34), 0, 1) : 0;
-  const wantDist = G.mode === 'wasted' ? 7.2 : (inVeh ? (6.8 + speedRatio * 1.5) : (ads ? 2.7 : 4.6));
-  const wantHigh = G.mode === 'wasted' ? 2.2 : (inVeh ? 2.45 : (ads ? 1.62 : 1.72));
+  // 步行时用玩家选的镜头预设；车内保持原有跟随距离（驾驶视角要稳定）
+  const preset = CAM_PRESETS[settings.camPreset] || CAM_PRESETS[1];
+  const wantDist = G.mode === 'wasted' ? 7.2 : (inVeh ? (6.8 + speedRatio * 1.5) : (ads ? 2.7 : preset.dist));
+  const wantHigh = G.mode === 'wasted' ? 2.2 : (inVeh ? 2.45 : (ads ? 1.62 : preset.high));
   const wantShoulder = ads ? 0.62 : 0;
   const wantFov = inVeh ? (62 + speedRatio * 14) : (ads ? 48 : 62);
 
@@ -753,7 +817,7 @@ function startChapter(index) {
   // 不自动开始：在街上放一个黄圈，开车进去才接活
   setMissionMarker(ch);
   G.mode = 'play';
-  showToast(`第 ${'一二三四五六七'[index] ?? index + 1} 单 · ${ch.title}`, '开车进黄圈接活');
+  showToast(`第 ${CHAPTER_LABELS[index] ?? index + 1} 单 · ${ch.title}`, '开车进黄圈接活');
 }
 
 /** 玩家开进黄圈 → 过场 → 简报 */
@@ -762,7 +826,7 @@ function onReachMarker(ch) {
   G.pendingChapter = ch;
   G.mode = 'interlude';
   UI.interlude.classList.remove('hidden');
-  UI.chapterNum.textContent = `第 ${'一二三四五六七'[ch.index - 1] ?? ch.index} 单`;
+  UI.chapterNum.textContent = chapterLabel(ch.index);
   UI.chapterTitle.textContent = ch.title;
   UI.chapterSub.textContent = ch.subtitle;
   Audio?.sfx('ui');
@@ -775,7 +839,7 @@ function onReachMarker(ch) {
     UI.interlude.classList.add('hidden');
     G.mode = 'brief';
     UI.brief.classList.remove('hidden');
-    UI.briefChapter.textContent = `第 ${'一二三四五六七'[ch.index - 1] ?? ch.index} 单`;
+    UI.briefChapter.textContent = chapterLabel(ch.index);
     UI.briefTitle.textContent = ch.title;
     UI.briefText.textContent = ch.brief;
     UI.briefObj.innerHTML = ch.objectives.map((o) => `<li>${o.label}</li>`).join('');
@@ -783,12 +847,18 @@ function onReachMarker(ch) {
   }, 1500);
 }
 
+/** 章节序号文案：0 = 序（教学），1..7 = 一..七 */
+function chapterLabel(index) {
+  const zh = CHAPTER_LABELS[index];
+  return `第 ${zh ?? index} 单`;
+}
+
 function acceptBrief() {
   if (briefTimer) { clearTimeout(briefTimer); briefTimer = null; }
   const ch = G.pendingChapter || CHAPTERS[G.chapterIndex];
   G.markerLock = false;
   UI.brief.classList.add('hidden');
-  G.mission = { chapter: ch, index: ch.index - 1, step: 0, timer: 0, done: false };
+  G.mission = { chapter: ch, index: ch.index, step: 0, timer: 0, done: false, checkpoint: null };
   G.currentObjective = null;
   showDialogue(ch.dialogueIn, () => {
     G.mode = 'play';
@@ -806,7 +876,8 @@ function beginObjective() {
   G.currentObjective.label = obj.label;
   UI.objTitle.textContent = m.chapter.title;
   UI.objText.textContent = obj.label;
-  Audio?.sfx('mission_pass');
+  // 目标已就位 → 抓一次检查点（重试时从这里重放，而不是退回本单开头）
+  captureCheckpoint(m.step);
 }
 
 function updateMission(dt) {
@@ -820,10 +891,13 @@ function updateMission(dt) {
 
 function nextObjective() {
   const m = G.mission;
+  if (!m) return;
   m.step++;
   G.currentObjective = null;
-  if (m.step >= m.chapter.objectives.length) completeChapter();
-  else beginObjective();
+  Audio?.sfx('ui');
+  if (m.step >= m.chapter.objectives.length) { completeChapter(); return; }
+  captureCheckpoint(m.step);
+  beginObjective();
 }
 
 function presentChoice(spec, done) {
@@ -866,18 +940,27 @@ function completeChapter() {
   G.stats.jobs++;
   clearObjective();
   G.currentObjective = null;
+  clearCheckpoint();
   G.mode = 'result';
+  Audio?.sfx('mission_pass');
 
   showResult('活儿干完了', `<p><b>${ch.title}</b></p>
     <p style="margin-top:12px">${ch.brief.split('。')[0]}。</p>
-    <p class="reward" style="margin-top:20px">+ ${formatMoney(ch.reward)}</p>`, () => {
+    <p class="reward" style="margin-top:20px">+ ${formatMoney(ch.reward)}</p>`, 'ok', () => {
     UI.result.classList.add('hidden');
     showDialogue(ch.dialogueOut, () => {
       const proceed = () => {
         G.mode = 'play';
         G.mission = null;
-        if (G.chapterIndex + 1 >= CHAPTERS.length) finishGame();
-        else startChapter(G.chapterIndex + 1);
+        // 教学单（ch0）完成后进入第一单，之后按序号往下走，最后一单通关
+        if (ch.index === 0) {
+          G.tutorialDone = true;
+          startChapter(FIRST_CHAPTER);
+        } else if (G.chapterIndex + 1 >= CHAPTERS.length) {
+          finishGame();
+        } else {
+          startChapter(G.chapterIndex + 1);
+        }
       };
       if (ch.choiceAfter) presentChoice(ch.choiceAfter, proceed);
       else proceed();
@@ -897,12 +980,7 @@ function missionFailed() {
   const reason = G.lastFailReason || '目标没了。这单白干。';
   G.lastFailReason = '';
   showResult('搞砸了', `<p>${reason}</p>
-    <p style="margin-top:12px">钱没拿到，活儿还得重来。</p>`, () => {
-    UI.result.classList.add('hidden');
-    G.mission = null;
-    G.mode = 'play';
-    startChapter(G.chapterIndex);
-  });
+    <p style="margin-top:12px">钱没拿到。可以从检查点重来，或者整单重开。</p>`, 'fail');
 }
 
 function finishGame() {
@@ -947,7 +1025,9 @@ function finishGame() {
 /* ============================================================
    结果面板
    ============================================================ */
-function showResult(title, html, onOk) {
+function showResult(title, html, kind = 'ok', onOk) {
+  // 兼容旧签名 showResult(title, html, onOk)：第三参是函数时按 ok 处理
+  if (typeof kind === 'function') { onOk = kind; kind = 'ok'; }
   UI.resTitle.textContent = title;
   UI.resBody.innerHTML = html;
   UI.result.classList.remove('hidden');
@@ -1062,11 +1142,11 @@ function startGame(fresh) {
 
   if (fresh) {
     resetRun();
-    G.chapterIndex = FIRST_CHAPTER;
     G.choices = {};
     G.blackout = false;
     lastDispatchWanted = 0;
-    startChapter(FIRST_CHAPTER);
+    // 教学单（ch0）只有当玩家还没上过课时；否则直接从第一单开始
+    startChapter(G.tutorialDone ? FIRST_CHAPTER : 0);
   } else {
     const sp = G.savedPlayer;
     if (sp) {
@@ -1191,8 +1271,8 @@ function updateHUD(dt) {
     }
   }
 
-  // 底部任务条与实时距离
-  const gpsTarget = (G.markers && G.markers[0]) || G.jobMarker || G.sideMarker || null;
+  // 底部任务条与实时距离：GPS 只认 gpsTarget（移动目标）→ 接活点 → 自定路点
+  const gpsTarget = G.gpsTarget || G.jobMarker || G.waypoint || null;
   const distTag = gpsTarget ? ` · ${Math.round(Math.hypot(gpsTarget.x - player.x, gpsTarget.z - player.z))}m` : '';
   if (G.activity) {
     UI.objTitle.textContent = G.activity.kind === 'taxi' ? '出租'
@@ -1211,8 +1291,12 @@ function updateHUD(dt) {
       : '';
   }
 
-  // 通缉闪屏
-  wantedFlash(dt);
+  /* 通缉闪屏：只有警察确实看得见才闪（street.js 的 wantedFlash 只判星级）。
+     被搜索但没被看见时，改由雷达边框的 searched 状态表达，屏幕不闪。 */
+  const seen = G.wanted > 0 && isPlayerSeen();
+  if (seen) wantedFlash(dt);
+  else if (UI.flash) UI.flash.style.opacity = '0';
+  UI.radarWrap?.classList.toggle('searched', G.wanted > 0 && !seen);
 
   drawMinimap(UI.radarCtx, UI.radar.width);
 }
@@ -1246,7 +1330,34 @@ function bindUI() {
         Audio?.stopRadio();
         break;
       case 'accept': acceptBrief(); break;
+      case 'quality':
+        applyQuality(e.target.closest('[data-level]')?.dataset.level);
+        syncSettingsUI();
+        break;
+      case 'campreset':
+        cycleCamPreset();
+        break;
       case 'resok': UI.result.querySelector('[data-act="resok"]').click(); break;
+      case 'retrycp':
+        UI.result.classList.add('hidden');
+        if (!restoreCheckpoint()) {
+          // 检查点丢了（例如切章清了任务）→ 退化成整单重开
+          G.mission = null;
+          startChapter(G.chapterIndex);
+        }
+        break;
+      case 'retrymission':
+        UI.result.classList.add('hidden');
+        G.mission = null;
+        startChapter(G.chapterIndex);
+        break;
+      case 'abandon':
+        UI.result.classList.add('hidden');
+        G.mission = null;
+        clearObjective();
+        clearCheckpoint();
+        G.mode = 'play';
+        break;
       case 'closemap': UI.mapview.classList.add('hidden'); break;
       case 'toTitle':
         G.mode = 'title';
@@ -1265,6 +1376,20 @@ function bindUI() {
     }
   });
 
+  /* 暂停面板：画质 / 灵敏度 / Y 轴反转 / 镜头预设 */
+  syncSettingsUI();
+
+  document.getElementById('set-sens')?.addEventListener('input', (e) => {
+    settings.sens = clamp(Number(e.target.value) || 1, 0.5, 2.0);
+    try { localStorage.setItem('gta-cq.sens', String(settings.sens)); } catch { /* 忽略 */ }
+    const v = document.getElementById('set-sens-val');
+    if (v) v.textContent = settings.sens.toFixed(2);
+  });
+  document.getElementById('set-invert')?.addEventListener('change', (e) => {
+    settings.invertY = !!e.target.checked;
+    try { localStorage.setItem('gta-cq.invertY', settings.invertY ? '1' : '0'); } catch { /* 忽略 */ }
+  });
+
   canvas.addEventListener('mousedown', (e) => {
     if (e.button === 0 && G.mode === 'play' && document.pointerLockElement !== canvas) {
       // 首次点击锁鼠标：吃掉这一次点击边沿，防止误出拳/误开枪
@@ -1280,6 +1405,32 @@ function bindUI() {
   addEventListener('mouseup', (e) => { if (e.button === 2) mouseLook = false; });
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
+  /* 全图点选：把点击位置吸附到最近路面，设为 GPS 路点（雷达上画金色菱形） */
+  UI.bigmap?.addEventListener('click', (e) => {
+    const r = UI.bigmap.getBoundingClientRect();
+    if (!r.width || !r.height) return;
+    const px = ((e.clientX - r.left) / r.width) * UI.bigmap.width;
+    const py = ((e.clientY - r.top) / r.height) * UI.bigmap.height;
+    // 大地图铺满整张地图：像素 → 世界坐标
+    const wx = (px / UI.bigmap.width) * (MAP_W * CELL) - (MAP_W * CELL) / 2;
+    const wz = (py / UI.bigmap.height) * (MAP_H * CELL) - (MAP_H * CELL) / 2;
+    const cell = worldToCell(wx, wz);
+    if (!isDrivable(cell.cx, cell.cy)) { showToast('那里是水', '点路面'); return; }
+    G.waypoint = { x: wx, z: wz };
+    drawBigMap(UI.bigmap);
+    Audio?.sfx('ui');
+    showToast('已设路点', `${Math.round(Math.hypot(wx - player.x, wz - player.z))}m`);
+  });
+  UI.bigmap?.addEventListener('contextmenu', (e) => {
+    // 右键清掉自定路点
+    e.preventDefault();
+    if (!G.waypoint) return;
+    G.waypoint = null;
+    drawBigMap(UI.bigmap);
+    Audio?.sfx('ui');
+    showToast('路点已清除', '');
+  });
+
   addEventListener('keydown', (e) => {
     if (G.mode === 'wasted' && G.wasted && G.wasted.t > 0.7 && (e.code === 'Space' || e.code === 'Enter')) {
       G.wasted.t = G.wasted.dur;
@@ -1294,6 +1445,10 @@ function bindUI() {
       if (!UI.controls.classList.contains('hidden')) { UI.controls.classList.add('hidden'); return; }
       if (!UI.mapview.classList.contains('hidden')) { UI.mapview.classList.add('hidden'); return; }
       if (G.mode === 'play' || G.mode === 'paused') togglePause();
+    }
+
+    if (e.code === 'KeyV' && (G.mode === 'play' || G.mode === 'paused')) {
+      cycleCamPreset();
     }
 
     if (e.code === 'KeyM' && (G.mode === 'play' || G.mode === 'paused')) {
@@ -1676,4 +1831,13 @@ window.NBGame = {
   },
   startActivity,
   stopActivity,
+  /** 暂停面板的画质按钮：交给 city.js 的 setQuality，同时更新后处理开销 */
+  setQuality: (level) => {
+    if (!['low', 'medium', 'high'].includes(level)) return;
+    city?.setQuality?.(level);
+    bloomPass.enabled = level !== 'low';
+    const pr = level === 'low' ? 1 : level === 'medium' ? Math.min(devicePixelRatio, 1.1) : Math.min(devicePixelRatio, 1.25);
+    renderer.setPixelRatio(pr);
+    composer.setSize(window.innerWidth, window.innerHeight);
+  },
 };

@@ -8,10 +8,11 @@
 
 import * as THREE from '../vendor/three.module.js';
 import { G, cellToWorld, worldToCell, heightAtWorld, isDrivable } from './state.js';
-import { clamp, damp, randRange, randInt, pick, makeRng } from './core.js';
+import { Input, clamp, damp, randRange, randInt, pick, makeRng } from './core.js';
 import { createVehicle, removeVehicle } from './vehicles.js';
 import { spawnPed } from './npc.js';
 import { raiseStars } from './wanted.js';
+
 
 const rng = makeRng(90210);
 
@@ -61,9 +62,10 @@ function makeMarker(color, radius = 3.2, height = 9) {
   return g;
 }
 
-/** 放一个标记到世界坐标 */
+/** 放一个标记到世界坐标（网格未建时安全跳过） */
 function placeMarker(mesh, x, z) {
   const y = heightAtWorld(x, z);
+  if (!mesh) return;
   mesh.position.set(x, y, z);
   mesh.visible = true;
 }
@@ -253,7 +255,7 @@ const WEAPON_SPAWNS = [
  * 把世界坐标吸附到最近的道路格中心。
  * 任务车生成在楼里会被撞毁 / 卡住。
  */
-function snapToRoad(x, z) {
+export function snapToRoad(x, z) {
   const map = G.map;
   if (!map) return { x, z };
   const W = 120;
@@ -669,7 +671,13 @@ export function beginObjective(obj) {
   waveState = null;
   const w = cellToWorld(obj.cx, obj.cy);
   G.blackout = !!obj.blackout;
-  G.markers = [{ x: w.x, z: w.z, color: obj.color || '#ffd23d' }];
+  const tint = obj.color || '#ffd23d';
+  // G.markers 只放剧情固定路点；移动目标（chase / tail / destroyVeh）走 G.gpsTarget，
+  // 否则雷达会把敌人点当成导航点，HUD 距离也会乱跳。
+  // steal / interact 不写 G.markers（抢车没有地点，操作点只靠 gpsTarget + 光柱）。
+  const storyPoint = obj.type !== 'steal' && obj.type !== 'interact';
+  G.markers = storyPoint ? [{ x: w.x, z: w.z, color: tint }] : [];
+  G.gpsTarget = { x: w.x, z: w.z, color: tint };
 
   const st = {
     obj,
@@ -681,6 +689,19 @@ export function beginObjective(obj) {
     elapsed: 0,
     commsSent: new Set(),
     done: false,
+    /* interact：按住 E 的累计秒数 */
+    hold: 0,
+    /* tail：被发现程度 0..1 */
+    suspect: 0,
+    /* chase：跟丢累计秒数 */
+    lost: 0,
+    /* survive：星级只加一次的闸门 */
+    starsAppliedStart: false,
+    starsAppliedMidway: false,
+    /* escort：卡死检测 */
+    escortCheckX: 0,
+    escortCheckZ: 0,
+    escortCheckT: 0,
   };
 
   if (obj.twist) showToast('局势突变', obj.twist, 4.0);
@@ -690,12 +711,30 @@ export function beginObjective(obj) {
     case 'drop': {
       setBeaconColor(obj.type === 'drop' ? 0x3df0ff : 0xffd23d);
       placeMarker(objectiveBeacon, w.x, w.z);
-      G.markers = [{ x: w.x, z: w.z, color: obj.type === 'drop' ? '#3df0ff' : '#ffd23d' }];
+      G.gpsTarget = { x: w.x, z: w.z, color: obj.type === 'drop' ? '#3df0ff' : '#ffd23d' };
       break;
     }
     case 'pickup': {
       if (pickupCrate) placeMarker(pickupCrate, w.x, w.z);
-      G.markers = [{ x: w.x, z: w.z, color: '#3df0ff' }];
+      setBeaconColor(0x3df0ff);
+      if (objectiveBeacon) objectiveBeacon.visible = false;
+      G.gpsTarget = { x: w.x, z: w.z, color: '#3df0ff' };
+      break;
+    }
+    case 'interact': {
+      // 金色操作点：站进圈里按住 E
+      setBeaconColor(0xffd23d);
+      placeMarker(objectiveBeacon, w.x, w.z);
+      st.hold = 0;
+      G.gpsTarget = { x: w.x, z: w.z, color: '#ffd23d' };
+      break;
+    }
+    case 'steal': {
+      // 抢车目标：没有光柱也没有导航点，上车即完成
+      if (objectiveBeacon) objectiveBeacon.visible = false;
+      if (pickupCrate) pickupCrate.visible = false;
+      G.markers = [];
+      G.gpsTarget = null;
       break;
     }
     case 'destroyVeh': {
@@ -719,7 +758,8 @@ export function beginObjective(obj) {
       }
       st.targets = list;
       missionTargets = list;
-      G.markers = list.map((v) => ({ x: v.x, z: v.z, color: '#ff4d6d' }));
+      st.indicatorVeh = list.find((v) => !v.destroyed) || null;
+      G.gpsTarget = list.length ? { x: list[0].x, z: list[0].z, color: '#ff4d6d' } : null;
       break;
     }
     case 'chase': {
@@ -733,7 +773,7 @@ export function beginObjective(obj) {
       G.vehicles.push(v);
       missionVeh = v;
       st.target = v;
-      G.markers = [{ x: v.x, z: v.z, color: '#ff4d6d' }];
+      G.gpsTarget = { x: v.x, z: v.z, color: '#ff4d6d' };
       break;
     }
     case 'escort': {
@@ -755,9 +795,11 @@ export function beginObjective(obj) {
       st.target = v;
       st.progress = 0;
       st.escortStartDist = Math.max(1, Math.hypot(w.x - sp.x, w.z - sp.z));
+      st.escortCheckX = v.x;
+      st.escortCheckZ = v.z;
       setBeaconColor(0x3df0ff);
       placeMarker(objectiveBeacon, w.x, w.z);
-      G.markers = [{ x: v.x, z: v.z, color: '#3df0ff' }, { x: w.x, z: w.z, color: '#ffd23d' }];
+      G.gpsTarget = { x: w.x, z: w.z, color: '#ffd23d' };
       break;
     }
     case 'tail': {
@@ -772,8 +814,8 @@ export function beginObjective(obj) {
       missionVeh = v;
       st.target = v;
       st.followTimer = 0;
-      st.alerted = 0;
-      G.markers = [{ x: v.x, z: v.z, color: '#ffd23d' }];
+      st.suspect = 0;
+      G.gpsTarget = { x: v.x, z: v.z, color: '#ffd23d' };
       break;
     }
     case 'waves': {
@@ -785,7 +827,6 @@ export function beginObjective(obj) {
       setBeaconColor(0xff4d6d);
       placeMarker(objectiveBeacon, w.x, w.z);
       const rng2 = makeRng(1000 + obj.cx * 31 + obj.cy);
-      const marks = [];
       for (let i = 0; i < (obj.count ?? 3); i++) {
         const a = rng2() * Math.PI * 2;
         const r = 3 + rng2() * 7;
@@ -795,14 +836,14 @@ export function beginObjective(obj) {
         npc.hp = 55;
         npc.shootTimer = 1.2 + rng2() * 2;
         npc.guardPost = { x: w.x, z: w.z, radius: 9 };
-        marks.push({ x: npc.x, z: npc.z, color: '#ff4d6d' });
       }
-      if (marks.length) G.markers = marks;
+      G.gpsTarget = { x: w.x, z: w.z, color: '#ff4d6d' };
       break;
     }
     case 'survive': {
       setBeaconColor(0xff4d6d);
       placeMarker(objectiveBeacon, w.x, w.z);
+      G.gpsTarget = { x: w.x, z: w.z, color: '#ff4d6d' };
       break;
     }
   }
@@ -862,13 +903,18 @@ export function updateObjective(st, dt) {
     }
   }
 
-  /* ---- 通用限时：任何带 seconds 的目标都会超时失败 ----
-     survive / tail 把 seconds 当作「要撑满的时长」，不是倒计时，跳过。 */
-  if (obj.seconds != null && obj.type !== 'survive' && obj.type !== 'tail') {
-    st.deadline = (st.deadline ?? 0) + dt;
-    if (st.deadline >= obj.seconds) {
-      G.lastFailReason = obj.failReason || '时间到了';
-      return 'fail';
+  /* ---- 只有 survive 用通用秒数（撑满时长）；其它类型靠各自语义判定 ----
+     goto / pickup / drop / chase / tail / escort 早已没有时限：
+     无限时能让玩家慢慢熟悉山路，也避免「开车路上超时」的廉价失败。 */
+  if (obj.type === 'survive') {
+    // 第 7 单：开场 3 星、过半 5 星（各只加一次）
+    if (obj.starsOnStart && !st.starsAppliedStart) {
+      st.starsAppliedStart = true;
+      applyMissionHeat(obj.starsOnStart);
+    }
+    if (obj.starsMidway && !st.starsAppliedMidway && st.timer >= (obj.seconds ?? 30) * 0.5) {
+      st.starsAppliedMidway = true;
+      applyMissionHeat(obj.starsMidway);
     }
   }
 
@@ -877,37 +923,69 @@ export function updateObjective(st, dt) {
     case 'pickup':
     case 'drop': {
       const d = Math.hypot(p.x - st.world.x, p.z - st.world.z);
-      if (d < st.radiusWorld) return 'done';
+      if (d < st.radiusWorld) {
+        if (obj.crimeOnComplete && !st.crimeDone) {
+          st.crimeDone = true;
+          applyMissionCrime(obj.crimeOnComplete);
+        }
+        return 'done';
+      }
+      return null;
+    }
+
+    case 'steal': {
+      // 上车即完成：G.player.inVehicle 由 street.js 的 boardVehicle 写入
+      if (p.inVehicle) return 'done';
+      return null;
+    }
+
+    case 'interact': {
+      const d = Math.hypot(p.x - st.world.x, p.z - st.world.z);
+      const inRange = d < Math.max(4, st.radiusWorld);
+      const target = obj.hold ?? 1.5;
+      if (inRange && Input.down('KeyE')) st.hold = Math.min(target, (st.hold || 0) + dt);
+      else st.hold = Math.max(0, (st.hold || 0) - dt * 2);
+      if (st.hold >= target) return 'done';
       return null;
     }
 
     case 'destroy': {
-      const alive = G.npcs.filter((n) => n.isGuard && !n.isCop && !n.dead &&
-        Math.hypot(n.x - st.world.x, n.z - st.world.z) < 42);
-      if (!alive.length) return 'done';
-      G.markers = alive.map((n) => ({ x: n.x, z: n.z, color: '#ff4d6d' }));
+      if (countAliveGuards(st) === 0) return 'done';
       return null;
     }
 
     case 'destroyVeh': {
       const alive = (st.targets || []).filter((v) => !v.destroyed && v.hp > 0);
       if (!alive.length) return 'done';
-      G.markers = alive.map((v) => ({ x: v.x, z: v.z, color: '#ff4d6d' }));
+      const t = alive[0];
+      st.indicatorVeh = t;
+      G.gpsTarget = { x: t.x, z: t.z, color: '#ff4d6d' };
       return null;
     }
 
     case 'chase': {
       const t = st.target;
       if (!t || t.destroyed || t.hp <= 0) return 'done';
-      G.markers = [{ x: t.x, z: t.z, color: '#ff4d6d' }];
-      // 目标逃跑：远离玩家
+      G.gpsTarget = { x: t.x, z: t.z, color: '#ff4d6d' };
       const d = Math.hypot(t.x - p.x, t.z - p.z);
       st.timer = d;
-      // 跟丢：目标跑出 chaseLimit（默认 320 米）就算失败
-      const limit = obj.chaseLimit ?? 320;
-      if (d > limit) {
-        G.lastFailReason = obj.failReason || '目标跑掉了';
-        return 'fail';
+      /* 橡皮筋：贴得近时目标全力逃（aiPanic → 1.05×极速），
+         被拉开到 150 米外就收敛成巡航速度等玩家追上来。
+         只借用 vehicles.js 已有的 AI 语义字段，不改车辆物理。 */
+      if (!t.destroyed) {
+        if (d < 55) { t.aiPanic = 0.5; t.isFleeing = true; }
+        else if (d > 150) { t.aiPanic = 0; t.isFleeing = false; }
+        else { t.aiPanic = 0; t.isFleeing = true; }
+      }
+      // 跟丢：连续 12 秒超出 120 米才失败；靠近时以两倍速度回退
+      if (d > 120) {
+        st.lost = (st.lost || 0) + dt;
+        if (st.lost >= 12) {
+          G.lastFailReason = obj.failReason || '目标跑掉了';
+          return 'fail';
+        }
+      } else {
+        st.lost = Math.max(0, (st.lost || 0) - dt * 2);
       }
       return null;
     }
@@ -918,13 +996,34 @@ export function updateObjective(st, dt) {
         G.lastFailReason = obj.failReason || '护送目标被摧毁';
         return 'fail';
       }
-      G.markers = [
-        { x: t.x, z: t.z, color: '#3df0ff' },
-        { x: st.world.x, z: st.world.z, color: '#ffd23d' },
-      ];
-      // 终点：护送目标到达（玩家在车旁或车队内即可交车）
-      const d = Math.hypot(t.x - st.world.x, t.z - st.world.z);
-      if (d < 20 && Math.hypot(t.x - p.x, t.z - p.z) < 110) return 'done';
+      G.gpsTarget = { x: t.x, z: t.z, color: '#3df0ff' };
+      const dEnd = Math.hypot(t.x - st.world.x, t.z - st.world.z);
+      const dPlayer = Math.hypot(t.x - p.x, t.z - p.z);
+      if (dEnd < 20 && dPlayer < 110) return 'done';
+
+      // 玩家掉队太远：护送车原地等（escortDest 钉在自己脚下，
+      // vehicles.js 对「距终点 <15m」的护送车会刹停），别让它自己冲进包围圈
+      if (dPlayer > 120 && dEnd > 24) {
+        t.waiting = true;
+        t.escortDest = { x: t.x, z: t.z };
+      } else if (t.waiting) {
+        t.waiting = false;
+        t.escortDest = st.world;
+        t.path = [];
+        t.aiTimer = 0;
+      }
+
+      // 卡死自救：15 秒内位移不足 3 米就把它挪回路面并重排路径（等待中不算卡死）
+      if (!t.waiting) {
+        st.escortCheckT = (st.escortCheckT || 0) + dt;
+        if (st.escortCheckT >= 15) {
+          const moved = Math.hypot(t.x - (st.escortCheckX ?? t.x), t.z - (st.escortCheckZ ?? t.z));
+          if (moved < 3 && dEnd > 20) nudgeEscort(t);
+          st.escortCheckT = 0;
+          st.escortCheckX = t.x;
+          st.escortCheckZ = t.z;
+        }
+      }
       return null;
     }
 
@@ -934,21 +1033,25 @@ export function updateObjective(st, dt) {
         G.lastFailReason = obj.failReason || '跟踪目标没了';
         return 'fail';
       }
-      G.markers = [{ x: t.x, z: t.z, color: '#ffd23d' }];
+      G.gpsTarget = { x: t.x, z: t.z, color: '#ffd23d' };
       const d = Math.hypot(t.x - p.x, t.z - p.z);
       st.timer = d;
-      // 跟住：10~90 米算跟住；太远计时清零；贴太近会被发现
-      if (d < 10) {
-        st.alerted += dt;
-        if (st.alerted > 2.5) {                     // 被发现，任务失败
-          G.lastFailReason = obj.failReason || '被发现了';
-          return 'fail';
-        }
-      } else {
-        st.alerted = Math.max(0, st.alerted - dt * 0.6);
+
+      /* 怀疑度仪表（GTA 式「跟太近会被发现」）：
+         <10m 贴太近 +0.55/s；10~60m 安全 -0.25/s；
+         60~110m 开始可疑 +0.15/s；>110m 跟丢 +0.35/s。满 1 = 被发现。 */
+      if (d < 10) st.suspect += 0.55 * dt;
+      else if (d <= 60) st.suspect -= 0.25 * dt;
+      else if (d <= 110) st.suspect += 0.15 * dt;
+      else st.suspect += 0.35 * dt;
+      st.suspect = clamp(st.suspect, 0, 1);
+      if (st.suspect >= 1) {
+        G.lastFailReason = obj.failReason || '被发现了';
+        return 'fail';
       }
-      if (d > 10 && d < 90) st.followTimer += dt;
-      else if (d > 130) st.followTimer = Math.max(0, st.followTimer - dt * 2);
+
+      // 跟住时间：只有处在「不近不远」的区间才累积
+      if (d >= 10 && d <= 110) st.followTimer = (st.followTimer || 0) + dt;
       if (st.followTimer >= (obj.seconds ?? 25)) return 'done';
       return null;
     }
@@ -974,8 +1077,6 @@ export function updateObjective(st, dt) {
           waveState.spawnTimer = 2.2;
           spawnWave();
         }
-      } else {
-        G.markers = alive.map((n) => ({ x: n.x, z: n.z, color: '#ff4d6d' }));
       }
       return null;
     }
@@ -987,36 +1088,40 @@ export function updateObjective(st, dt) {
 export function objectiveText(st) {
   const obj = st?.obj;
   if (!obj) return '';
-  /* 限时目标：把剩余秒数挂在标签后面（survive / tail 自己会显示时长） */
-  const clock = (obj.seconds != null && obj.type !== 'survive' && obj.type !== 'tail')
-    ? `（剩 ${Math.max(0, Math.ceil(obj.seconds - (st.deadline || 0)))}s）`
-    : '';
   switch (obj.type) {
     case 'survive':
       return `${obj.label}（${Math.max(0, Math.ceil((obj.seconds ?? 30) - st.timer))}s）`;
     case 'destroyVeh': {
       const left = (st.targets || []).filter((v) => !v.destroyed && v.hp > 0).length;
-      return `${obj.label}（剩 ${left}）${clock}`;
+      return `${obj.label}（剩 ${left}）`;
     }
-    case 'destroy': {
-      const left = G.npcs.filter((n) => n.isGuard && !n.isCop && !n.dead).length;
-      return `${obj.label}（剩 ${left}）${clock}`;
+    case 'destroy':
+      return `${obj.label}（剩 ${countAliveGuards(st)}）`;
+    case 'chase': {
+      const lost = st.lost || 0;
+      const tail = lost > 0.2 ? ` · 跟丢 ${lost.toFixed(1)}/12s` : '';
+      return `${obj.label}（目标 ${Math.round(st.timer || 0)}m）${tail}`;
     }
-    case 'chase':
-      return `${obj.label}（目标 ${Math.round(st.timer || 0)}m）${clock}`;
     case 'waves':
-      return `${obj.label}（第 ${waveState?.wave ?? 1}/${waveState?.max ?? 3} 波）${clock}`;
+      return `${obj.label}（第 ${waveState?.wave ?? 1}/${waveState?.max ?? 3} 波）`;
     case 'tail': {
       const need = obj.seconds ?? 25;
       const got = Math.floor(st.followTimer || 0);
-      return `${obj.label}（跟住 ${got}/${need}s · 距离 ${Math.round(st.timer || 0)}m）`;
+      const d = Math.round(st.timer || 0);
+      const zone = d < 10 ? '太近' : d > 110 ? '跟丢了' : d > 60 ? '可疑' : '安全';
+      const sus = Math.round((st.suspect || 0) * 100);
+      return `${obj.label}（跟住 ${got}/${need}s · ${d}m ${zone} · 怀疑 ${sus}%）`;
+    }
+    case 'interact': {
+      const target = obj.hold ?? 1.5;
+      return `${obj.label} ${Math.round(100 * (st.hold || 0) / target)}%`;
     }
     case 'escort':
       return `${obj.label}（${Math.round(Math.hypot(
         (st.target?.x ?? 0) - st.world.x,
-        (st.target?.z ?? 0) - st.world.z))}m）${clock}`;
+        (st.target?.z ?? 0) - st.world.z))}m）`;
   }
-  return obj.label + clock;
+  return obj.label;
 }
 
 /** 玩家附近的副业点类型（没有则 null） */
@@ -1058,6 +1163,7 @@ export function clearObjective() {
   waveState = null;
   G.blackout = false;
   G.markers = [];
+  G.gpsTarget = null;
 }
 
 /* ============================================================

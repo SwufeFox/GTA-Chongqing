@@ -5,7 +5,7 @@
 
 import { G } from './state.js';
 import { MAP_W, MAP_H, CELL, DISTRICTS, cellToWorld, LANDMARKS } from './mapdata.js';
-import { getLastKnownPos, getSearchRadius, getDropFlash } from './wanted.js';
+import { getLastKnownPos, getSearchRadius, getDropFlash, isPlayerSeen } from './wanted.js';
 import { SPRAY_SHOPS } from './paint.js';
 
 /* 副业点位置（与 jobs.js 保持一致） */
@@ -182,8 +182,9 @@ export function drawMinimap(ctx, size) {
     (wz / CELL + MAP_H / 2) * SCALE,
   ];
 
-  // GPS 导航引导线：优先激活主线目标 -> 黄圈接活点 -> 支线点
-  const gpsTarget = (G.markers && G.markers[0]) || G.jobMarker || G.sideMarker || null;
+  // GPS 导航引导线：主线/副业目标（gpsTarget）→ 接活黄圈 → 自定路点
+  const gpsTarget = G.gpsTarget || G.jobMarker || null;
+  const waypoint = G.waypoint || null;
   if (gpsTarget) {
     const [gx, gy] = worldToMini(gpsTarget.x, gpsTarget.z);
     ctx.strokeStyle = 'rgba(61,240,255,0.45)';
@@ -208,7 +209,7 @@ export function drawMinimap(ctx, size) {
     drawSearchZone(ctx, lx, ly, (searchR / CELL) * SCALE, getDropFlash());
   }
 
-  // 任务标记（黄）
+  // 任务路点（剧情固定点，黄/青色）
   for (const m of G.markers) {
     const [mx, my] = worldToMini(m.x, m.z);
     ctx.fillStyle = m.color || '#ffd23d';
@@ -220,16 +221,33 @@ export function drawMinimap(ctx, size) {
     ctx.stroke();
   }
 
-  // 支线标记（绿）
-  if (G.sideMarker) {
-    const [sx, sy] = worldToMini(G.sideMarker.x, G.sideMarker.z);
-    ctx.fillStyle = '#8bff6b';
-    ctx.beginPath();
-    ctx.arc(sx, sy, 4, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(0,0,0,0.6)';
-    ctx.lineWidth = 1;
-    ctx.stroke();
+  // 移动目标（gpsTarget 不是剧情路点时，画成红/金色菱形）
+  if (gpsTarget) {
+    const [gx, gy] = worldToMini(gpsTarget.x, gpsTarget.z);
+    const col = gpsTarget.color || '#ffd23d';
+    ctx.save();
+    ctx.translate(gx, gy);
+    ctx.rotate(Math.PI / 4);
+    ctx.fillStyle = col;
+    ctx.fillRect(-4, -4, 8, 8);
+    ctx.strokeStyle = 'rgba(0,0,0,0.7)';
+    ctx.lineWidth = 1.1;
+    ctx.strokeRect(-4, -4, 8, 8);
+    ctx.restore();
+  }
+
+  // 自定路点（金色菱形 + 内点）
+  if (waypoint) {
+    const [wx, wy] = worldToMini(waypoint.x, waypoint.z);
+    ctx.save();
+    ctx.translate(wx, wy);
+    ctx.rotate(Math.PI / 4);
+    ctx.fillStyle = '#ffd23d';
+    ctx.fillRect(-5, -5, 10, 10);
+    ctx.strokeStyle = 'rgba(0,0,0,0.8)';
+    ctx.lineWidth = 1.3;
+    ctx.strokeRect(-5, -5, 10, 10);
+    ctx.restore();
   }
 
   // 任务接活点（黄色）
@@ -272,13 +290,34 @@ export function drawMinimap(ctx, size) {
     }
   }
 
-  // 警察（蓝）：带朝向指示
+  // 警察（蓝）：带朝向指示；没被看见时画出 ±55° / 12m 的视野扇形
+  const seen = isPlayerSeen();
   for (const v of G.vehicles) {
     if (!v.isPolice || v.destroyed) continue;
     const [vx, vy] = worldToMini(v.x, v.z);
     // 距离越近越亮
     const d = Math.hypot(v.x - p.x, v.z - p.z);
     const a = Math.max(0.25, 1 - d / 90);
+
+    // 视野扇形：告诉他们「看不见你的时候在找哪儿」
+    if (!seen) {
+      const halfAngle = (55 * Math.PI) / 180;
+      const fanR = (12 / CELL) * SCALE;
+      ctx.save();
+      ctx.translate(vx, vy);
+      ctx.rotate(v.angle);
+      const grad = ctx.createRadialGradient(0, 0, 2, 0, 0, fanR);
+      grad.addColorStop(0, `rgba(120,190,255,${(0.28 * a).toFixed(3)})`);
+      grad.addColorStop(1, 'rgba(120,190,255,0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.arc(0, 0, fanR, -halfAngle, halfAngle);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+
     ctx.fillStyle = `rgba(79,157,255,${a.toFixed(2)})`;
     ctx.beginPath();
     ctx.arc(vx, vy, 3.4, 0, Math.PI * 2);
@@ -290,14 +329,6 @@ export function drawMinimap(ctx, size) {
     ctx.moveTo(vx, vy);
     ctx.lineTo(vx + Math.cos(v.angle) * 6, vy + Math.sin(v.angle) * 6);
     ctx.stroke();
-  }
-
-  // 车辆（暗红）
-  for (const v of G.vehicles) {
-    if (v.isPolice || v.destroyed) continue;
-    const [vx, vy] = worldToMini(v.x, v.z);
-    ctx.fillStyle = 'rgba(230,90,90,0.75)';
-    ctx.fillRect(vx - 1.5, vy - 1.5, 3, 3);
   }
 
   ctx.restore();
@@ -317,8 +348,9 @@ export function drawMinimap(ctx, size) {
   }
 
   // 屏幕外目标：沿雷达玻璃边缘画金色方向箭头
-  if (gpsTarget) {
-    const [gx, gy] = worldToMini(gpsTarget.x, gpsTarget.z);
+  const edgeFor = (target) => {
+    if (!target) return;
+    const [gx, gy] = worldToMini(target.x, target.z);
     const vx = (gx - px) * (zoom / SCALE);
     const vy = (gy - py) * (zoom / SCALE);
     const cosR = Math.cos(mapRot), sinR = Math.sin(mapRot);
@@ -326,33 +358,41 @@ export function drawMinimap(ctx, size) {
     const ry = vx * sinR + vy * cosR;
     const halfBox = size * 0.43;
     const maxAxis = Math.max(Math.abs(rx), Math.abs(ry));
-    if (maxAxis > halfBox) {
-      const clampScale = halfBox / maxAxis;
-      const ax = size / 2 + rx * clampScale;
-      const ay = size / 2 + ry * clampScale;
-      const ang = Math.atan2(ry, rx);
-      ctx.save();
-      ctx.translate(ax, ay);
-      ctx.rotate(ang);
-      ctx.fillStyle = gpsTarget.color || '#ffd23d';
-      ctx.beginPath();
-      ctx.moveTo(8, 0);
-      ctx.lineTo(-5, 5.5);
-      ctx.lineTo(-2.5, 0);
-      ctx.lineTo(-5, -5.5);
-      ctx.closePath();
-      ctx.fill();
-      ctx.strokeStyle = 'rgba(0,0,0,0.85)';
-      ctx.lineWidth = 1.4;
-      ctx.stroke();
-      ctx.restore();
-    }
-  }
+    if (maxAxis <= halfBox) return;
+    const clampScale = halfBox / maxAxis;
+    const ax = size / 2 + rx * clampScale;
+    const ay = size / 2 + ry * clampScale;
+    const ang = Math.atan2(ry, rx);
+    ctx.save();
+    ctx.translate(ax, ay);
+    ctx.rotate(ang);
+    ctx.fillStyle = target.color || '#ffd23d';
+    ctx.beginPath();
+    ctx.moveTo(8, 0);
+    ctx.lineTo(-5, 5.5);
+    ctx.lineTo(-2.5, 0);
+    ctx.lineTo(-5, -5.5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(0,0,0,0.85)';
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+    ctx.restore();
+  };
+  edgeFor(gpsTarget);
+  if (waypoint) edgeFor({ x: waypoint.x, z: waypoint.z, color: '#ffd23d' });
 
   // 玩家箭头（固定在中心，不旋转）
+  // 颜色语义：常态白；被通缉但没人看见 → 冷灰（被搜索）；
+  //           被通缉且被看见 → 红蓝交替（警灯在追你）
+  let arrowColor = '#f2f5ff';
+  if (G.wanted > 0) {
+    if (seen) arrowColor = (Math.floor(G.time * 5) % 2) ? '#ff2a55' : '#3d8bff';
+    else arrowColor = '#8b8f9a';
+  }
   ctx.save();
   ctx.translate(size / 2, size / 2);
-  ctx.fillStyle = '#3df0ff';
+  ctx.fillStyle = arrowColor;
   ctx.beginPath();
   ctx.moveTo(0, -8);
   ctx.lineTo(6, 7);
@@ -440,13 +480,37 @@ export function drawBigMap(canvas) {
     ctx.lineWidth = 1.5;
     ctx.stroke();
   }
-  if (G.sideMarker) {
-    const [mx, my] = toMap(G.sideMarker.x, G.sideMarker.z);
-    ctx.fillStyle = '#8bff6b';
-    ctx.beginPath();
-    ctx.arc(mx, my, 5, 0, Math.PI * 2);
-    ctx.fill();
+
+  // GPS 目标（移动中的敌人/接活点）
+  const gps = G.gpsTarget || G.jobMarker || null;
+  if (gps) {
+    const [gx, gy] = toMap(gps.x, gps.z);
+    ctx.save();
+    ctx.translate(gx, gy);
+    ctx.rotate(Math.PI / 4);
+    ctx.fillStyle = gps.color || '#ffd23d';
+    ctx.fillRect(-5.5, -5.5, 11, 11);
+    ctx.strokeStyle = 'rgba(0,0,0,0.75)';
+    ctx.lineWidth = 1.4;
+    ctx.strokeRect(-5.5, -5.5, 11, 11);
+    ctx.restore();
   }
+
+  // 自定路点
+  if (G.waypoint) {
+    const [wx, wy] = toMap(G.waypoint.x, G.waypoint.z);
+    ctx.save();
+    ctx.translate(wx, wy);
+    ctx.rotate(Math.PI / 4);
+    ctx.fillStyle = '#ffd23d';
+    ctx.fillRect(-6.5, -6.5, 13, 13);
+    ctx.strokeStyle = 'rgba(0,0,0,0.85)';
+    ctx.lineWidth = 1.6;
+    ctx.strokeRect(-6.5, -6.5, 13, 13);
+    ctx.restore();
+  }
+
+  drawMapLegend(ctx, W, H);
 
   const p = G.player;
   if (!p) return;
@@ -456,7 +520,7 @@ export function drawBigMap(canvas) {
   ctx.save();
   ctx.translate(px, py);
   ctx.rotate(-p.angle);
-  ctx.fillStyle = '#3df0ff';
+  ctx.fillStyle = G.wanted > 0 ? (isPlayerSeen() ? '#ff2a55' : '#8b8f9a') : '#f2f5ff';
   ctx.beginPath();
   ctx.moveTo(0, -9);
   ctx.lineTo(6, 7);

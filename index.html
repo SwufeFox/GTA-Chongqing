@@ -15,21 +15,26 @@
   <div id="wantedflash"></div>
   <div id="hud" class="hidden" aria-hidden="true">
     <div id="radar-wrap">
-      <canvas id="radar" width="204" height="204"></canvas>
+      <canvas id="radar" width="230" height="230"></canvas>
     </div>
 
-    <div id="stats">
-      <div id="money-row">
-        <span id="money-pop"></span>
-        <span id="money">$0</span>
-      </div>
+    <!-- 生命 / 护甲：雷达正下方的两块短条 -->
+    <div id="bars">
       <div class="bar health"><i></i></div>
       <div class="bar armor"><i></i></div>
-      <div id="weapon">
-        <div class="wp-name">拳头</div>
-        <div class="wp-ammo"></div>
-      </div>
-      <div id="wanted" class="wanted"></div>
+    </div>
+
+    <!-- 通缉星：雷达左侧 -->
+    <div id="wanted" class="wanted"></div>
+
+    <!-- 右上：钱 / 武器 -->
+    <div id="money-row">
+      <span id="money-pop"></span>
+      <span id="money">$0</span>
+    </div>
+    <div id="weapon">
+      <div class="wp-name">拳头</div>
+      <div class="wp-ammo"></div>
     </div>
 
     <div id="objective">
@@ -126,6 +131,31 @@
         <button class="btn" data-act="save">保存进度</button>
         <button class="btn" data-act="quit">回到标题</button>
       </div>
+
+      <div class="settings">
+        <div class="set-row">
+          <span class="set-label">画质</span>
+          <div class="set-group" id="set-quality">
+            <button class="chip" data-act="quality" data-level="low">低</button>
+            <button class="chip" data-act="quality" data-level="medium">中</button>
+            <button class="chip" data-act="quality" data-level="high">高</button>
+          </div>
+        </div>
+        <div class="set-row">
+          <span class="set-label">灵敏度</span>
+          <input id="set-sens" type="range" min="0.5" max="2.0" step="0.05" value="1.0">
+          <span class="set-val" id="set-sens-val">1.00</span>
+        </div>
+        <div class="set-row">
+          <span class="set-label">Y 轴反转</span>
+          <label class="switch"><input id="set-invert" type="checkbox"><i></i></label>
+        </div>
+        <div class="set-row">
+          <span class="set-label">镜头</span>
+          <button class="chip" data-act="campreset">切换 (V)</button>
+        </div>
+      </div>
+
       <p class="fineprint">进度会自动保存在浏览器本地 (localStorage)。</p>
     </div>
   </div>
@@ -135,6 +165,7 @@
     <div class="panel wide">
       <h2>雾都 · 重庆全图</h2>
       <canvas id="bigmap" width="900" height="700"></canvas>
+      <p class="fineprint">点地图设自定路点（金色菱形）· 右键清除</p>
       <button class="btn" data-act="closemap">关闭 (M)</button>
     </div>
   </div>
@@ -164,6 +195,11 @@
       <h2 class="res-title"></h2>
       <div class="res-body"></div>
       <button class="btn primary" data-act="resok">继续</button>
+      <div class="fail-menu hidden">
+        <button class="btn primary" data-act="retrycp">从检查点重试</button>
+        <button class="btn" data-act="retrymission">重新开始本单</button>
+        <button class="btn" data-act="abandon">放弃回到街头</button>
+      </div>
     </div>
   </div>
 

@@ -18,7 +18,8 @@
 import * as THREE from '../vendor/three.module.js';
 import { loftX } from './shapes.js';
 import { obbVsAABB, obbVsOBB } from './physics.js';
-import { G, resolveCollisions, worldToCell, isDrivable, isRoad, terrainHeightAt, slopeAt } from './state.js';
+import { MAP_W, MAP_H, CELL_BRIDGE } from './mapdata.js';
+import { G, resolveCollisions, worldToCell, isDrivable, isRoad, terrainHeightAt, surfaceHeightAt, slopeAt } from './state.js';
 import { clamp, lerp, normAngle, angleDiff, makeRng, randRange, randInt, pick, Input, TAU, damp } from './core.js';
 import { spawnPed, spawnPedCar } from './npc.js';
 
@@ -1395,9 +1396,10 @@ export function updateVehicle(v, dt, ctx) {
       if (!isDrivable(cell.cx, cell.cy)) { offRoad = true; break; }
     }
     if (!offRoad) {
-      // 山城放宽陡坡夹紧（>8.5m 才阻挡，正倒车均生效且仅柔和减速）
-      const stepH = Math.abs(terrainHeightAt(nx, nz) - terrainHeightAt(v.x, v.z));
-      if (stepH > 8.5) steepBlocked = true;
+      // 坡度按「抬升 / 实际走的距离」算，而不是按格子高度差一刀切
+      const run = Math.hypot(nx - v.x, nz - v.z);
+      const slope = (surfaceHeightAt(nx, nz) - surfaceHeightAt(v.x, v.z)) / Math.max(0.2, run);
+      if (slope > 0.8) steepBlocked = true;
     }
   }
   if (offRoad) {
@@ -1406,9 +1408,17 @@ export function updateVehicle(v, dt, ctx) {
     v.hp -= 6 * dt;
     if (v.hp <= 0) detonateVehicle(v);
   } else if (steepBlocked) {
-    v.vx *= 0.35; v.vz *= 0.35;
+    v.vx *= 0.3; v.vz *= 0.3;
   } else {
     v.x = nx; v.z = nz;
+    /* 越野惩罚：离开柏油路（非路、非桥）就掉速掉耐久 */
+    const dest = worldToCell(nx, nz);
+    const onBridge = G.map?.cells?.[dest.cy * MAP_W + dest.cx] === CELL_BRIDGE;
+    if (!isRoad(dest.cx, dest.cy) && !onBridge) {
+      v.vx *= 0.985;
+      v.vz *= 0.985;
+      v.hp -= 0.4 * dt;
+    }
   }
 
   /* ---------- 撞墙：小角度贴墙顺滑滑行，重撞才扣血与火花 ---------- */

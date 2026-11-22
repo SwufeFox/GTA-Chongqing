@@ -3,13 +3,15 @@
    ============================================================ */
 
 import * as THREE from '../vendor/three.module.js';
-import { G, resolveCollisions, worldToCell, isDrivable, terrainHeightAt, slopeAt } from './state.js';
+import { G, resolveCollisions, worldToCell, isDrivable, terrainHeightAt, surfaceHeightAt, slopeAt } from './state.js';
 import { clamp, damp, dampAngle, normAngle, angleDiff } from './core.js';
 import { loftY, roundedBox, mergeGeos } from './shapes.js';
 import { circleVsOBB } from './physics.js';
 import { panicPedsAround } from './npc.js';
 
 const PLAYER_RADIUS = 0.38;
+/** 可攀爬的最大坡度（rise/run）：tan(50°) ≈ 1.19，再陡就走不上去 */
+const MAX_SLOPE = 1.19;
 const WALK_SPEED = 4.2;
 const RUN_SPEED = 8.0;
 const AIM_SPEED_MUL = 0.62;
@@ -758,15 +760,16 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
     p.coyoteTimer = 0;
   }
 
-  // X/Z 分轴试步移动 + 禁入深水 + 陡坎沿边滑行
-  const curC = worldToCell(p.x, p.z);
-  const maxStepH = p.grounded ? 4.5 : 5.5;
+  // X/Z 分轴试步移动 + 禁入深水 + 按坡度限行（不再按格子高度差一刀切）
   const canStepTo = (tx, tz) => {
     const tc = worldToCell(tx, tz);
-    if (!isDrivable(tc.cx, tc.cy)) return false;
-    if (tc.cx !== curC.cx || tc.cy !== curC.cy) {
-      if (terrainHeightAt(tx, tz) - p.y > maxStepH) return false;
-    }
+    if (!isDrivable(tc.cx, tc.cy)) return false;        // 水 / 出界
+    const stepLen = Math.hypot(tx - p.x, tz - p.z);
+    const rise = surfaceHeightAt(tx, tz) - surfaceHeightAt(p.x, p.z);
+    /* 上坡：坡度超过 MAX_SLOPE（≈50°）就走不动 */
+    if (rise / Math.max(1e-4, stepLen) > MAX_SLOPE) return false;
+    /* 下坡：可以跳下去，但落差不能超过「这步长度能跨过的」高度 */
+    if (rise < -0.35 - stepLen * MAX_SLOPE) return false;
     return true;
   };
   const nextX = p.x + p.vx * dt;
@@ -830,10 +833,18 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
     p.vy = (p.vy || 0) - 19.5 * dt;
     p.y += p.vy * dt;
     if (p.y <= groundY) {
+      const fallVy = p.vy || 0;         // 先记下落速，置零前
       p.y = groundY;
       p.vy = 0;
       p.grounded = true;
-      if (!wasGrounded) p.landSquash = 0.18;
+      if (!wasGrounded) {
+        p.landSquash = 0.18;
+        /* 坠伤：14 m/s 以下的落地不算伤，越狠越疼（上限 60） */
+        if (fallVy < -14) {
+          const dmg = clamp((-fallVy - 14) * 4, 0, 60);
+          if (dmg > 0) G.onPlayerDamaged?.(dmg, 'crash', p.x, p.z);
+        }
+      }
     }
   } else {
     p.y = damp(p.y, groundY, 16, dt);

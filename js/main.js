@@ -35,6 +35,7 @@ import { buildStreetProps } from './props.js';
 import { initPaint, updatePaint } from './paint.js';
 import { buildRoadNetwork } from './world/roadnet.js';
 import { setWeather } from './world/weather.js';
+import { QUALITY_PRESETS, loadTier, saveTier, stepTier } from './quality.js';
 import { buildMinimapBase, drawMinimap, drawBigMap } from './minimap.js';
 import { saveGame, loadGame, hasSave } from './save.js';
 import { CHAPTERS, FIRST_CHAPTER, CHAPTER_LABELS } from './missions.js';
@@ -308,10 +309,8 @@ function cycleCamPreset() {
 
 /** 暂停面板里的画质切换：有全局钩子就交给它，否则只存偏好 */
 function applyQuality(level) {
-  if (!['low', 'medium', 'high'].includes(level)) return;
-  settings.quality = level;
-  try { localStorage.setItem('gta-cq.quality', level); } catch { /* 忽略 */ }
-  window.NBGame?.setQuality?.(level);
+  if (!QUALITY_PRESETS[level]) return;
+  applyQualityTier(level);
   showToast('画质已设置', level === 'low' ? '低' : level === 'medium' ? '中' : '高');
 }
 
@@ -1786,6 +1785,7 @@ function loop() {
   if (!(G.renderAlpha >= 0)) G.renderAlpha = 0;
   else if (G.renderAlpha > 0.999) G.renderAlpha = 0.999;
 
+  autoDegrade(frameDt);
   render(frameDt, steps);
 }
 
@@ -1805,6 +1805,8 @@ function boot() {
   camera.position.set(s.x + 9.5, terrainHeightAt(s.x, s.z) + 2.5, s.z + 7.5);
 
   UI.wanted.innerHTML = '<i></i>'.repeat(5);
+  /* 起始画质：上次存的档位，没有就按硬件猜 */
+  applyQualityTier(loadTier());
   loop();
 
   console.log('[雾层九重] 城市已生成:', {
@@ -1818,6 +1820,60 @@ addEventListener('pointerdown', () => Audio?.init(), { once: true });
 addEventListener('keydown', () => Audio?.init(), { once: true });
 
 boot();
+
+/**
+ * 应用一档画质：城市（阴影 / 细节层）+ 后处理泛光 + 渲染分辨率。
+ * 所有入口（暂停面板、boot、自动降档）都走这里，避免三处各写一份。
+ */
+function applyQualityTier(level) {
+  const preset = QUALITY_PRESETS[level];
+  if (!preset) return;
+  settings.quality = level;
+  saveTier(level);
+
+  city?.setQuality?.(level);
+
+  bloomPass.enabled = preset.bloom.strength > 0;
+  bloomPass.strength = preset.bloom.strength;
+  bloomPass.threshold = preset.bloom.threshold;
+  if (preset.bloom.radius != null) bloomPass.radius = preset.bloom.radius;
+  renderer.toneMappingExposure = preset.exposure;
+
+  renderer.setPixelRatio(Math.min(devicePixelRatio, preset.pixelRatio));
+  composer.setSize(window.innerWidth, window.innerHeight);
+
+  /* 阴影贴图边长：city.js 已按档位调太阳阴影，这里兜住渲染器的全局开关 */
+  renderer.shadowMap.enabled = preset.shadow > 0;
+}
+
+/**
+ * 自动降/升档：滚动 fps 连续低于 26 就降一档，连续高于 55 就升一档（每次会话只升一次）。
+ * @param {number} frameDt 本帧真实秒数
+ */
+let fpsLowRun = 0;
+let fpsHighRun = 0;
+let upgradedThisSession = false;
+function autoDegrade(frameDt) {
+  if (!(frameDt > 0)) return;
+  const fps = 1 / frameDt;
+  if (fps < 26) { fpsLowRun++; fpsHighRun = 0; } else if (fps > 55) { fpsHighRun++; fpsLowRun = 0; } else { fpsLowRun = 0; fpsHighRun = 0; }
+
+  if (fpsLowRun >= 90 && settings.quality !== 'low') {
+    fpsLowRun = 0;
+    const next = stepTier(settings.quality, -1);
+    if (next) {
+      applyQualityTier(next);
+      showToast('画质已降低', '为保持流畅');
+    }
+  } else if (fpsHighRun >= 600 && settings.quality !== 'high' && !upgradedThisSession) {
+    fpsHighRun = 0;
+    const next = stepTier(settings.quality, 1);
+    if (next) {
+      upgradedThisSession = true;
+      applyQualityTier(next);
+    }
+  }
+}
 
 /**
  * 点到路网最近路段的垂直距离（米）。调试用：AI 车是否走在车道里。
@@ -1869,15 +1925,8 @@ window.NBGame = {
   },
   startActivity,
   stopActivity,
-  /** 暂停面板的画质按钮：交给 city.js 的 setQuality，同时更新后处理开销 */
-  setQuality: (level) => {
-    if (!['low', 'medium', 'high'].includes(level)) return;
-    city?.setQuality?.(level);
-    bloomPass.enabled = level !== 'low';
-    const pr = level === 'low' ? 1 : level === 'medium' ? Math.min(devicePixelRatio, 1.1) : Math.min(devicePixelRatio, 1.25);
-    renderer.setPixelRatio(pr);
-    composer.setSize(window.innerWidth, window.innerHeight);
-  },
+  /** 画质档位（暂停面板 / boot / 自动降档共用这一条路径） */
+  setQuality: (level) => applyQualityTier(level),
 
   /* ============================================================
      调试入口（控制台）：都返回可直接打印的字面量，不抛异常

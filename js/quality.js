@@ -1,0 +1,90 @@
+/* ============================================================
+   quality.js — 画质档位（唯一真源）
+   ============================================================
+   档位只描述「渲染开销」这一件事：分辨率、泛光、阴影、细节。
+   谁需要画质就往这里读，别再在 main.js / city.js 各写一份。
+   ============================================================ */
+
+import { BLOOM, EXPOSURE } from './art/palette.js';
+
+/**
+ * 三档预设。
+ *  - pixelRatio：渲染分辨率倍率（上限，实际还要乘设备比）
+ *  - bloom：泛光强度 / 半径 / 阈值
+ *  - shadow：阴影贴图边长（0 = 关闭阴影）
+ *  - detail：城市细节层（道具、远景小件）
+ */
+export const QUALITY_PRESETS = {
+  low: {
+    pixelRatio: 1.0,
+    bloom: { strength: 0, radius: BLOOM.radius, threshold: 1.15 },
+    shadow: 0,
+    detail: false,
+    exposure: EXPOSURE,
+  },
+  medium: {
+    pixelRatio: 1.0,
+    bloom: { strength: 0.18, radius: BLOOM.radius, threshold: 1.05 },
+    shadow: 1024,
+    detail: true,
+    exposure: EXPOSURE,
+  },
+  high: {
+    pixelRatio: 1.25,
+    bloom: { strength: 0.22, radius: BLOOM.radius, threshold: 1.05 },
+    shadow: 2048,
+    detail: true,
+    exposure: EXPOSURE,
+  },
+};
+
+const KEY = 'gta-cq.quality';
+const ORDER = ['low', 'medium', 'high'];
+
+/**
+ * 按 GPU 名称猜一个起始档位：集显 / 移动端 GPU 走低档，其余直接高档。
+ * 认不出来就当高档（宁可让 auto-degrade 自己降下来）。
+ */
+export function detectDefaultTier() {
+  let name = '';
+  try {
+    if (typeof navigator !== 'undefined') name = `${navigator.userAgent || ''}`;
+    // 有 WebGL 上下文时取真实 GPU 名称（比 UA 可靠得多）
+    if (typeof document !== 'undefined' && document.createElement) {
+      const c = document.createElement('canvas');
+      const gl = c.getContext?.('webgl');
+      if (gl) {
+        const dbg = gl.getExtension?.('WEBGL_debug_renderer_info');
+        if (dbg) name += ` ${gl.getParameter?.(dbg.UNMASKED_RENDERER_WEBGL) || ''}`;
+      }
+    }
+  } catch { /* 拿不到 GPU 信息：按低端处理更安全 */ }
+  return /Intel|UHD|Iris|Mali|Adreno/i.test(name) ? 'low' : 'high';
+}
+
+/** 读上次存下的档位；没有就按硬件猜 */
+export function loadTier() {
+  try {
+    const v = localStorage.getItem(KEY);
+    if (v === 'low' || v === 'medium' || v === 'high') return v;
+  } catch { /* 无存储权限 */ }
+  return detectDefaultTier();
+}
+
+/** 存档位（存档失败不影响本局） */
+export function saveTier(tier) {
+  if (!QUALITY_PRESETS[tier]) return false;
+  try { localStorage.setItem(KEY, tier); return true; } catch { return false; }
+}
+
+/** 档位上下调节：clamp 在低/高之间 */
+export function stepTier(tier, dir) {
+  const i = ORDER.indexOf(tier);
+  if (i < 0) return null;
+  const next = ORDER[clampInt(i + dir, 0, ORDER.length - 1)];
+  return next === tier ? null : next;
+}
+
+function clampInt(v, lo, hi) {
+  return v < lo ? lo : (v > hi ? hi : v);
+}

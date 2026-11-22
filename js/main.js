@@ -556,7 +556,8 @@ function startWasted(kind, title, line) {
   }
 }
 
-function busted(title, line) {
+/** 结算面板的共用骨架：扣钱 → 复活 → 清通缉 → 回到游戏 */
+function respawnAfter(title, line, kind, fee, placeKind) {
   if (G.mode === 'result') return;
   G.mode = 'result';
   G.wasted = null;
@@ -564,16 +565,23 @@ function busted(title, line) {
   Audio?.setEngine(false);
   Audio?.setSiren(false);
 
-  const fee = Math.min(G.money, 300 + G.wanted * 250);
+  const broke = Math.max(0, G.money - fee);
+  // 任务进行中阵亡 / 被捕：标记重试检查点，回简报重接
+  const inMission = !!G.mission && !G.mission.done;
+  if (inMission) G.pendingRetry = 'checkpoint';
+
   showResult(title, `<p>${line}</p>
-    <p style="margin-top:12px">${G.wanted > 0 ? '他们把你带到派出所，登记，按手印，收走了你身上的现金。' : '有人在雾里把你捡了回来。'}</p>
+    <p style="margin-top:12px">${kind === 'busted'
+      ? '他们把你带进分局，登记、按手印，收走了你身上的现金和枪。'
+      : '有人在雾里把你捡了回来，账单寄到了你的户头。'}</p>
     <p class="reward" style="margin-top:18px">− ${formatMoney(fee)}</p>`, () => {
     UI.result.classList.add('hidden');
-    G.money = Math.max(0, G.money - fee);
+    G.money = broke;
     clearWanted();
     clearPursuit();
-    const hosp = cellToWorld(60, 58);
-    revivePlayer(player, hosp.x + 4, hosp.z + 4);
+    const lm = LANDMARKS.find((l) => l.kind === placeKind);
+    const w = lm ? cellToWorld(lm.cx, lm.cy) : cellToWorld(60, 58);
+    revivePlayer(player, w.x + 4, w.z + 4);
     G.mode = 'play';
     // 丢掉的进度：任务中断，回简报重接
     if (G.mission && !G.mission.done) {
@@ -581,6 +589,22 @@ function busted(title, line) {
       startChapter(G.chapterIndex);
     }
   });
+  // P4.1 hook: showResult 的 kind 参数与重试按钮由 P4.1 接管
+}
+
+/** 被打死：只扣医疗费，弹药与武器保留，医院门口醒来 */
+function wasted(title, line) {
+  const fee = Math.min(Math.floor(G.money * 0.05), 5000);
+  respawnAfter(title, line, 'wasted', fee, 'hospital');
+}
+
+/** 被捕：扣更多保释金，弹药清空、武器收回，公安分局门口醒来 */
+function busted(title, line) {
+  const fee = Math.min(Math.floor(G.money * 0.10), 5000);
+  for (const k of Object.keys(G.ammo)) G.ammo[k] = 0;
+  player.weapon = 'fists';
+  setWeapon(player, 'fists');
+  respawnAfter(title, line, 'busted', fee, 'police');
 }
 
 /* ============================================================
@@ -1427,7 +1451,8 @@ function step(dt) {
     G.wasted.t += dt;
     if (G.wasted.t >= G.wasted.dur) {
       UI.wastedBanner?.classList.add('hidden');
-      busted(G.wasted.title, G.wasted.line);
+      if (G.wasted.kind === 'busted') busted(G.wasted.title, G.wasted.line);
+      else wasted(G.wasted.title, G.wasted.line);
     }
     return;
   }
@@ -1496,16 +1521,39 @@ function step(dt) {
     updateMission(dt);
     updateStreetHints(dt);
 
-    // 1★ 时靠得太近且停着（步行或停车） → 被捕（GTA 的逮捕机制）
+    /* ---- 逮捕机制（GTA：低星被警察贴身逼停 / 重伤被徒步警员围住） ---- */
     const playerSpeed = player.inVehicle ? Math.abs(player.inVehicle.speed) : Math.hypot(player.vx, player.vz);
+
+    // 1★ 且站着不动：警察贴到 6 米内并停稳 → 直接被捕
     if (G.wanted === 1 && playerSpeed < 1.2) {
       for (const v of G.vehicles) {
         if (!v.isPolice || v.destroyed) continue;
-        if (Math.hypot(v.x - player.x, v.z - player.z) < 5.2 && Math.abs(v.speed) < 2.5) {
+        if (Math.hypot(v.x - player.x, v.z - player.z) < 6 && Math.abs(v.speed) < 3) {
           startWasted('busted', '被捕 · BUSTED', '他们拉开车门把你按在车盖上。');
           return;
         }
       }
+    }
+
+    // 徒步 + 重伤：两名以上警员贴身 8 米超过 2 秒 → 被捕
+    if (!player.inVehicle && player.alive && player.health <= 25) {
+      let close = 0;
+      for (const n of G.npcs) {
+        if (!n.isCop || n.dead) continue;
+        if (Math.hypot(n.x - player.x, n.z - player.z) < 8) close++;
+      }
+      if (close >= 2) {
+        G.arrestTimer = (G.arrestTimer || 0) + dt;
+        if (G.arrestTimer >= 2) {
+          G.arrestTimer = 0;
+          startWasted('busted', '被捕 · BUSTED', '你流了太多血，几只枪口顶住了你的后颈。');
+          return;
+        }
+      } else {
+        G.arrestTimer = 0;
+      }
+    } else {
+      G.arrestTimer = 0;
     }
   }
 }

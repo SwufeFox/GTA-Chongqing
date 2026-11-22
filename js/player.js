@@ -618,7 +618,7 @@ function computeCrosshairTarget(ray, maxRange = 180) {
  * @param input Input 单例
  * @param camera 相机
  * @param canvas 画布
- * @param ctx { audio, onShoot }
+ * @param ctx { audio, onShoot, onShotFired }
  */
 export function updatePlayer(p, dt, input, camera, canvas, ctx) {
   p.fireCooldown = Math.max(0, p.fireCooldown - dt);
@@ -1001,6 +1001,8 @@ function fire(p, ray, w, ctx) {
   const baseDir = targetPt.clone().sub(muzzleOrigin).normalize();
   const spreadMul = p.ads ? 0.5 : 1.0;
 
+  /* 开枪的「热度」按一次扣扳机算，而不是按弹丸数：霰弹 7 颗也只算一发 */
+  ctx.onShotFired?.(p.x, p.z);
   const pellets = p.weapon === 'shotgun' ? 7 : 1;
   for (let i = 0; i < pellets; i++) {
     const d = baseDir.clone();
@@ -1047,6 +1049,7 @@ export function updateDriveBy(p, input, camera, canvas, ctx) {
   }
   const muzzle = muzzleOrigin.addScaledVector(d, 1.3);
   panicPedsAround(muzzle.x, muzzle.z, 28, 4.5);
+  ctx.onShotFired?.(v.x, v.z);
   ctx.onShoot?.(muzzle, d, w.dmg, w.range);
 }
 

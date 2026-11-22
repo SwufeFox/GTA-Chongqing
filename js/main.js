@@ -489,9 +489,9 @@ const combatCtx = {
       }
     }
     panicTrafficNear(muzzle.x, muzzle.z, 30);
-    // 开枪本身就会被听见（GTA：2★ 起）
-    addHeat(8);
   },
+  /* 扣一次扳机只加一次热度（霰弹的 7 颗弹丸不叠加） */
+  onShotFired: () => { addHeat(8); },
   onMelee: (p, w, heavy) => {
     const fx = Math.sin(p.angle), fz = Math.cos(p.angle);
     let best = null, bestScore = 99;

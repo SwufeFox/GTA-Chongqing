@@ -4,7 +4,7 @@
 
 import * as THREE from '../vendor/three.module.js';
 import { loftY, roundedBox } from './shapes.js';
-import { G, resolveCollisions, worldToCell, cellToWorld, isDrivable, isRoad, heightAtWorld, slopeAt } from './state.js';
+import { G, resolveCollisions, worldToCell, cellToWorld, isDrivable, isRoad, hasLineOfSight, heightAtWorld, slopeAt } from './state.js';
 import { clamp, damp, dampAngle, randRange, randInt, pick, makeRng } from './core.js';
 import { circleVsOBB } from './physics.js';
 
@@ -20,7 +20,7 @@ const OUTFITS = [
   { id: 'local',    shirt: 0x3f5e56, pants: 0x2b2d38, shoe: 0x221d1a, hair: 0x2b231e, skin: 0xcf9b76, accent: 0xd4a45a, scarf: true },
 ];
 
-const PED_RADIUS = 0.55;
+const PED_RADIUS = 0.34;
 const WALK_SPEED = 1.9;
 const FLEE_SPEED = 5.6;
 /* 髋部高度：腿 mesh 的支点，也是走路时腿摆动的转轴 */
@@ -88,6 +88,24 @@ function crossingCost(x0, z0, x1, z1) {
     if (nearCrossing(x, z)) return 1;
   }
   return hit ? 2 : 0;
+}
+
+/**
+ * 在 (x,z) 周围 rMin~rMax 环带里找一个「可站立的人行道/空地」点。
+ * 路面（沥青）上不站人，水里也不站人；找不到返回 null。
+ */
+export function pickSidewalkPoint(x, z, rMin = 25, rMax = 85) {
+  for (let tries = 0; tries < 12; tries++) {
+    const a = rng() * Math.PI * 2;
+    const r = randRange(rng, rMin, rMax);
+    const px = x + Math.cos(a) * r;
+    const pz = z + Math.sin(a) * r;
+    const c = worldToCell(px, pz);
+    if (!isDrivable(c.cx, c.cy)) continue;
+    if (onAsphalt(px, pz)) continue;
+    return { x: px, z: pz };
+  }
+  return null;
 }
 
 /* ---------------- 恐慌 ---------------- */
@@ -464,7 +482,7 @@ export function spawnPed(x, z, opts = {}) {
   if (!G.scene) return null;
 
   // 防止无限增长
-  if (G.npcs.length > 90) despawnOldestPed();
+  if (G.npcs.length > 140) despawnOldestPed();
 
   const role = opts.role || (opts.isCop ? 'cop' : opts.isGuard ? 'guard' : 'civilian');
   const mesh = makePedMesh(opts.tint, role);
@@ -627,6 +645,16 @@ export function updatePeds(dt, ctx) {
     }
 
     ped.timer -= dt;
+
+    /* 玩家举枪瞄准（非驾车）→ 8 米内路人拔腿就跑；每人每 2 秒最多一次 */
+    if (!p.inVehicle && p.ads === true && p.weapon && p.weapon !== 'fists' && !ped.isGuard) {
+      const now = G.time || 0;
+      const ad = Math.hypot(p.x - ped.x, p.z - ped.z);
+      if (ad < 8 && (ped.aimPanicAt == null || now - ped.aimPanicAt >= 2)) {
+        ped.aimPanicAt = now;
+        startPanic(ped, 4, p.x, p.z);
+      }
+    }
 
     /* 外部（main.js 开枪回调 / combat.js 中弹 / street.js 抢车）直接把 state
        设成 flee 时，补上威胁点并向外扩散一次。 */
@@ -850,6 +878,9 @@ function syncMesh(ped, dt = 0.016) {
 
 /** 守卫向玩家开火 */
 function fireAt(ped, player) {
+  // 看不到玩家就别开枪。state.js 目前只导出 4 参 hasLineOfSight；
+  // upgrade to 6-arg lineOfSight when state.js lands
+  if (!hasLineOfSight(ped.x, ped.z, player.x, player.z)) return;
   ped.shootRecoil = 1;
   const Audio = window.NB?.Audio;
   Audio?.sfx('shot');
@@ -931,14 +962,10 @@ export function maintainPedDensity(target = 30) {
   }
   let toSpawn = target - near;
   let guard = 0;
-  while (toSpawn > 0 && guard++ < 8) {
-    const a = rng() * Math.PI * 2;
-    const r = randRange(rng, 25, 85);
-    const x = p.x + Math.cos(a) * r;
-    const z = p.z + Math.sin(a) * r;
-    const c = worldToCell(x, z);
-    if (!isDrivable(c.cx, c.cy)) continue;
-    spawnPed(x, z);
+  while (toSpawn > 0 && guard++ < 12) {
+    const pt = pickSidewalkPoint(p.x, p.z, 25, 85);
+    if (!pt) continue;
+    spawnPed(pt.x, pt.z);
     toSpawn--;
   }
 }

@@ -1004,7 +1004,8 @@ function fire(p, ray, w, ctx) {
     p.punchArm = (p.punchArm || 0) ^ 1;
     p.comboStep = ((p.comboStep || 0) + 1) % 3;
     p.punchTimer = 0.24;
-    ctx.onMelee?.(p, w, p.comboStep === 0);
+    /* comboStep 0→1→2 循环：第三拳（2）才是重拳 */
+    ctx.onMelee?.(p, w, p.comboStep === 2);
     if (ctx.audio) ctx.audio.sfx('hit');
     return;
   }

@@ -884,8 +884,10 @@ function fireAt(ped, player) {
   const playerEye = (player.y ?? terrainHeightAt(player.x, player.z)) + 1.2;
   if (!lineOfSight(ped.x, pedEye, ped.z, player.x, playerEye, player.z)) return;
   ped.shootRecoil = 1;
+  /* 按世界坐标做距离衰减 / 左右定位；老环境没有 sfxAt 时退回单声道 */
   const Audio = window.NB?.Audio;
-  Audio?.sfx('shot');
+  if (Audio?.sfxAt) Audio.sfxAt('shot', ped.x, ped.z);
+  else Audio?.sfx('shot');
   const pedY = ped.y ?? terrainHeightAt(ped.x, ped.z);
   const playerY = player.y ?? terrainHeightAt(player.x, player.z);
   const fx = ped.x, fy = pedY + 1.3, fz = ped.z;

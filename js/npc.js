@@ -13,8 +13,8 @@ const rng = makeRng(5150077);
 /* 六套山城雾都重庆着装原型 + 警员/潮汐守卫专属阵营剪影 */
 const OUTFITS = [
   { id: 'commuter', shirt: 0x5c5346, pants: 0x1e222e, shoe: 0x16171d, hair: 0x18161d, skin: 0xe6bfa0, accent: 0xb88b5a, coat: true, bag: true },
-  { id: 'raincoat', shirt: 0xd99b26, pants: 0x222834, shoe: 0x14171e, hair: 0x1d1916, skin: 0xd8a882, accent: 0x3df0ff, hood: true },
-  { id: 'courier',  shirt: 0x22293a, pants: 0x1b1e26, shoe: 0x181a20, hair: 0x141418, skin: 0xdca984, accent: 0x2ec7d6, cap: true, pack: true },
+  { id: 'raincoat', shirt: 0x243049, pants: 0x222834, shoe: 0x14171e, hair: 0x1d1916, skin: 0xd8a882, accent: 0x8a2a3c, hood: true },
+  { id: 'courier',  shirt: 0x22293a, pants: 0x1b1e26, shoe: 0x181a20, hair: 0x141418, skin: 0xdca984, accent: 0x3a3f47, cap: true, pack: true },
   { id: 'street',   shirt: 0x8f2d46, pants: 0x202330, shoe: 0xd8dce4, hair: 0x241914, skin: 0xe4ba96, accent: 0x3df0ff, shades: true, hood: true },
   { id: 'suit',     shirt: 0x2a3142, pants: 0x222736, shoe: 0x13151a, hair: 0x17151c, skin: 0xebc6a8, accent: 0xd8dde8, tie: true },
   { id: 'local',    shirt: 0x3f5e56, pants: 0x2b2d38, shoe: 0x221d1a, hair: 0x2b231e, skin: 0xcf9b76, accent: 0xd4a45a, scarf: true },

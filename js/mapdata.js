@@ -119,14 +119,14 @@ export const DISTRICTS = [
     hMin: 7, hMax: 26, density: 0.72, palms: 0.15, industrial: true,
   },
   {
-    id: 'little_havana', name: '小哈瓦那', en: 'LITTLE HAVANA',
+    id: 'xiakou', name: '下浩老街', en: 'XIAKOU',
     rect: [26, 42, 40, 56],
     fill: '#33302a', wall: ['#f2c98e', '#e0b478', '#cb9d63'], roof: '#b4603f',
     neon: '#ffd23d', accent: '#ff8a3d', rx: 4, ry: 4,
     hMin: 5, hMax: 19, density: 0.76, palms: 0.3, oldtown: true,
   },
   {
-    id: 'little_haiti', name: '小海地', en: 'LITTLE HAITI',
+    id: 'cuntan', name: '寸滩老街', en: 'CUNTAN',
     rect: [10, 38, 28, 50],
     fill: '#2a2a33', wall: ['#c9d6d8', '#b1c0c4', '#98a9ae'], roof: '#6d4a55',
     neon: '#ff6bd6', accent: '#8bff6b', rx: 4, ry: 4,

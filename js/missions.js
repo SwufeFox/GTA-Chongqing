@@ -34,7 +34,7 @@ export const CHAPTERS = [
     index: 1,
     title: '重新开机',
     subtitle: 'DEAD AIR',
-    district: 'little_havana',
+    district: 'xiakou',
     start: { cx: 58, cy: 60 },
     brief: '市政以「频率占用」为由，把阁楼那台发射机的功放模块收走了。东西在七号码头的调度中心仓库里。开过去，拿回来，别多话。',
     reward: 800,

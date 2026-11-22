@@ -44,7 +44,7 @@ export const VEHICLE_TYPES = {
    常量
    ------------------------------------------------------------ */
 const LANE_OFFSET = 2.5;      // 靠右行驶的车道偏移（单位：米）
-const MAX_TRAFFIC = 20;       // 交通车总数上限
+const MAX_TRAFFIC = 28;       // 交通车总数上限（与 main.js 的 civilian 上限一致）
 const FAR_LOD = 80;           // 超过该距离的 AI 车降频更新
 const WHEEL_R = 0.42;
 const GRAVITY = 9.81;         // 重力加速度（坡度阻力用）
@@ -1139,7 +1139,8 @@ export function createVehicle(type, x, z, angle = 0, opts = {}) {
     hp: opts.hp != null ? opts.hp : maxHp, maxHp,
     onFire: false, destroyed: false,
     driver: opts.driver || null,      // null | 'player' | 'ai'
-    aiTimer: 0, targetNode: -1, nodeIndex: -1, prevNode: -1, path: [],
+    aiTimer: 0,
+    lane: null, laneT: 0, trip: null,        // 交通 AI：当前车道 + 行程（车道序列）
     mesh: null,
     /* faction: 'police' → 借用民用车体（如 4★ 特警卡车）也走警用涂装 / 警笛 / 路障 */
     isPolice: type === 'police' || opts.faction === 'police',
@@ -1659,52 +1660,6 @@ function updateVehicleAudio(v) {
 
 /* ============================================================
    交通 AI
-   ============================================================ */
-
-/** 邻接表（缓存到路网对象上） */
-function netAdj(net) {
-  if (net.__adj) return net.__adj;
-  const adj = net.nodes.map(() => []);
-  for (const e of net.edges) {
-    const a = e[0], b = e[1];
-    if (!adj[a] || !adj[b]) continue;
-    adj[a].push(b);
-    adj[b].push(a);
-  }
-  net.__adj = adj;
-  return adj;
-}
-
-function nearestNode(nodes, x, z) {
-  let best = 0, bestD = Infinity;
-  for (let i = 0; i < nodes.length; i++) {
-    const n = nodes[i];
-    const d = (n.x - x) * (n.x - x) + (n.z - z) * (n.z - z);
-    if (d < bestD) { bestD = d; best = i; }
-  }
-  return best;
-}
-
-/** 依据当前行驶方向重建路点（含靠右车道偏移） */
-function refreshPath(v, net) {
-  const nodes = net.nodes;
-  const from = nodes[v.nodeIndex] || nodes[v.targetNode];
-  const to = nodes[v.targetNode];
-  if (!from || !to) { v.path = []; return; }
-  const dx = to.x - from.x, dz = to.z - from.z;
-  const len = Math.hypot(dx, dz) || 1;
-  const rx = -dz / len, rz = dx / len;     // 右向量
-  const toPt = { x: to.x + rx * LANE_OFFSET, z: to.z + rz * LANE_OFFSET };
-  // 若车已经越过起点节点（中途生成），直接从目标点开始
-  const dFrom = Math.hypot(v.x - from.x, v.z - from.z);
-  const dTo = Math.hypot(v.x - to.x, v.z - to.z);
-  if (dTo < dFrom) { v.path = [toPt]; return; }
-  v.path = [
-    { x: from.x + rx * LANE_OFFSET, z: from.z + rz * LANE_OFFSET },
-    toPt,
-  ];
-}
-
 /** 前方最近车辆间距（用于避让） */
 function forwardGap(v) {
   const c = Math.cos(v.angle), s = Math.sin(v.angle);
@@ -1725,136 +1680,90 @@ function forwardGap(v) {
   return gap;
 }
 
-/** 节点决策：到达节点后选下一条边（不立刻掉头，优先直行） */
-function aiDecide(v, net) {
-  const nodes = net.nodes;
-  const adj = netAdj(net);
+/* ---------------- 车道跟随 ---------------- */
 
-  if (v.targetNode < 0 || !nodes[v.targetNode]) {
-    v.nodeIndex = nearestNode(nodes, v.x, v.z);
-    v.prevNode = -1;
-    v.targetNode = v.nodeIndex;
-    refreshPath(v, net);
-    return;
-  }
-
-  const t = nodes[v.targetNode];
-  if (!v.path.length) { refreshPath(v, net); return; }   // 路点用尽 → 重新规划
-
-  if (Math.hypot(t.x - v.x, t.z - v.z) < 9) {
-    v.prevNode = v.nodeIndex;
-    v.nodeIndex = v.targetNode;
-
-    const nbrs = adj[v.nodeIndex] || [];
-    const heading = Math.atan2(t.z - v.z, t.x - v.x);
-    let next = -1, best = -Infinity;
-    const toDest = v.escortDest
-      ? Math.atan2(v.escortDest.z - t.z, v.escortDest.x - t.x)
-      : 0;
-    const curDist = v.escortDest
-      ? Math.hypot(v.escortDest.x - t.x, v.escortDest.z - t.z)
-      : 0;
-    for (const n of nbrs) {
-      if (n === v.prevNode) continue;            // 不掉头
-      const nn = nodes[n];
-      const dir = Math.atan2(nn.z - t.z, nn.x - t.x);
-      const straight = Math.cos(angleDiff(dir, heading));
-      let score = straight * 1.8 + randRange(rng, 0, 0.45);
-      if (v.escortDest) {
-        score += Math.cos(angleDiff(dir, toDest)) * 3.2;
-        if (Math.hypot(v.escortDest.x - nn.x, v.escortDest.z - nn.z) < curDist) score += 0.9;
-      }
-      if (score > best) { best = score; next = n; }
-    }
-    if (next < 0) next = nbrs.length ? nbrs[0] : v.nodeIndex;   // 死胡同才掉头
-    v.targetNode = next;
-    refreshPath(v, net);
-  }
+/** 车在这条车道上的投影参数（0=入口，1=出口）；越界视为已过完 */
+function laneParam(lane, x, z) {
+  const dx = lane.bx - lane.ax, dz = lane.bz - lane.az;
+  const l2 = dx * dx + dz * dz;
+  if (l2 < 1e-6) return 0;
+  return ((x - lane.ax) * dx + (z - lane.az) * dz) / l2;
 }
-
-/* ---------------- 路口让行 ---------------- */
-
-const YIELD_R = 9;            // 路口中心这个半径内算「正在过路口」
-const YIELD_APPROACH = 16;    // 距路口这么近才开始观察
 
 /**
- * 该不该在路口前让行：只看车头前方最近的那个路口，
- * 若已有一辆 AI 车比我先到路口（更靠近路口中心）且还在动，就让它先过。
- * 只扫一遍 G.vehicles，平方距离先早退，不额外嵌套循环。
+ * 给 AI 车重新选一条「起步车道」。
+ * 车可能停在路口里、也可能刚生成，所以取最近车道并允许中途接入。
  */
-function shouldYield(v, net) {
-  const nodes = net.nodes;
-  const adj = netAdj(net);
-
-  // 候选：即将到达的路口（targetNode）+ 刚进入的路口（nodeIndex）
-  let jx = 0, jz = 0, jd2 = Infinity;
-  for (let k = 0; k < 2; k++) {
-    const idx = k ? v.nodeIndex : v.targetNode;
-    const n = nodes[idx];
-    if (!n) continue;
-    if ((adj[idx] || []).length < 3) continue;      // 不是路口
-    const dx = n.x - v.x, dz = n.z - v.z;
-    const d2 = dx * dx + dz * dz;
-    if (d2 < jd2) { jd2 = d2; jx = n.x; jz = n.z; }
-  }
-  if (jd2 > YIELD_APPROACH * YIELD_APPROACH) return false;
-
-  // 车头得朝着路口：已经开过去 / 正在掉头的不让
-  if (Math.cos(angleDiff(Math.atan2(jz - v.z, jx - v.x), v.angle)) < 0.3) return false;
-
-  for (const o of G.vehicles) {
-    if (o === v || o.driver !== 'ai' || o.destroyed) continue;
-    const ox = o.x - jx, oz = o.z - jz;
-    const od2 = ox * ox + oz * oz;
-    if (od2 > YIELD_R * YIELD_R) continue;          // 对方还没进路口
-    if (od2 >= jd2) continue;                       // 对方还没我近 → 我先走（免得互让死锁）
-    if (Math.abs(o.speed) < 1.2) continue;          // 停着的车不用让
-    return true;
-  }
-  return false;
+function adoptLane(v, net) {
+  const hit = net.laneFor(v.x, v.z);
+  if (!hit.lane) { v.lane = null; v.trip = null; return false; }
+  v.lane = hit.lane;
+  v.laneT = hit.t;
+  v.trip = null;
+  planTrip(v, net);
+  return true;
 }
 
-function aiCornerSpeed(v, turn) {
-  // 用路口内可用的转弯距离估计曲率，转向迟钝的重车再放慢。
-  return turn > 0.05 ? Math.sqrt(90 * Math.min(1, v.spec.turn / 2.4) / turn) : Infinity;
+/**
+ * 规划下一段行程：从当前车道的出口出发，随机走 3–6 段。
+ * 结果存进 v.trip = { route: [lane...], idx }。
+ */
+function planTrip(v, net) {
+  const from = v.lane;
+  if (!from) { v.trip = null; return; }
+  const want = 3 + Math.floor(rng() * 4);       // 3..6 段
+  const route = [];
+  let cur = from;
+  for (let k = 0; k < want; k++) {
+    const options = net.laneNext[cur.id];
+    if (!options || !options.length) break;
+    // 偏好直行（cos 越大越可能），再加一点随机
+    let best = null, bestScore = -Infinity;
+    for (const o of options) {
+      const straight = Math.cos(angleDiff(o.angle, cur.angle));
+      const score = straight * 1.6 + rng() * 1.1;
+      if (score > bestScore) { bestScore = score; best = o; }
+    }
+    if (!best) break;
+    route.push(best);
+    cur = best;
+  }
+  v.trip = route.length ? { route, idx: 0 } : null;
 }
 
-/** 按到下个路口前剩余的制动距离限速，弯越急，允许的入弯速度越低。 */
-function aiApproachSpeed(v, net) {
-  const from = net.nodes[v.nodeIndex];
-  const junction = net.nodes[v.targetNode];
-  if (!from || !junction || from === junction) return Infinity;
+/**
+ * 推进行程：当前车道走完后换下一条；行程空了就重新规划。
+ * 返回当前应当在的车道（可能与 v.lane 相同）。
+ */
+function advanceTrip(v, net) {
+  if (!v.lane) return adoptLane(v, net) ? v.lane : null;
+  const p = laneParam(v.lane, v.x, v.z);
+  // 还没走完这条车道（留一点余量给路口内的投影越界）
+  if (p < 1.0) return v.lane;
 
-  const neighbors = netAdj(net)[v.targetNode];
-  const incoming = Math.atan2(junction.z - from.z, junction.x - from.x);
-  let turn = neighbors.length === 1 ? Math.PI : 0;   // 死路得掉头
-  for (const next of neighbors) {
-    if (next === v.nodeIndex) continue;
-    const exit = net.nodes[next];
-    const outgoing = Math.atan2(exit.z - junction.z, exit.x - junction.x);
-    turn = Math.max(turn, Math.abs(angleDiff(outgoing, incoming)));
+  if (!v.trip || v.trip.idx >= v.trip.route.length) planTrip(v, net);
+
+  if (v.trip && v.trip.idx < v.trip.route.length) {
+    const nextLane = v.trip.route[v.trip.idx++];
+    v.lane = nextLane;
+    // 新车道可能离车有几百米（行程是提前规划的），接管时要重新投影
+    if (laneParam(nextLane, v.x, v.z) < -0.02 || laneParam(nextLane, v.x, v.z) > 1.02) {
+      return adoptLane(v, net) ? v.lane : null;
+    }
+    return nextLane;
   }
+  return adoptLane(v, net) ? v.lane : null;
+}
 
-  // 出口在进路口时才选定，提前为可能的最急弯留够速度余量。
-  const cornerSpeed = aiCornerSpeed(v, turn);
-  const entrySpeed = Math.min(cornerSpeed, neighbors.length >= 3 ? 10 : Infinity);
-  const remaining = Math.max(0, Math.hypot(junction.x - v.x, junction.z - v.z) - 11);
-  const approach = Math.sqrt(entrySpeed * entrySpeed + 2 * v.spec.brake * 0.55 * remaining);
-
-  // 路点切换后继续限速，直到车头对准出口再加速。
-  const previous = net.nodes[v.prevNode];
-  if (previous && previous !== from && Math.abs(angleDiff(incoming, v.angle)) > 0.2
-      && Math.hypot(from.x - v.x, from.z - v.z) < 14) {
-    const priorHeading = Math.atan2(from.z - previous.z, from.x - previous.x);
-    return Math.min(approach, aiCornerSpeed(v, Math.abs(angleDiff(incoming, priorHeading))));
-  }
-  return approach;
+/** 车道出口在车前方多远（米） */
+function distToLaneEnd(v) {
+  if (!v.lane) return Infinity;
+  return Math.max(0, (1 - clamp(laneParam(v.lane, v.x, v.z), 0, 1)) * v.lane.length);
 }
 
 /** AI 驾驶控制 */
 function aiControl(v, dt, ctx) {
-  const city = G.city;
-  const net = city && city.roadNetwork;
+  const net = G.roadnet;
 
   /* 警车追捕：玩家脱离视线一段时间后失去目标，转为巡游 */
   if (v.isPolice && G.wanted > 0) {
@@ -1866,18 +1775,19 @@ function aiControl(v, dt, ctx) {
       G.policeChasing = true;
       return;
     }
-    // 失去目标：关警笛，按普通交通巡游
     v.sirenOn = false;
   }
   v.sirenOn = false;
 
-  if (!net || !net.nodes || !net.nodes.length) { v.throttle = 0; v.steer = 0; return; }
+  if (!net || !net.lanes || !net.lanes.length) { v.throttle = 0; v.steer = 0; return; }
 
+  // 短时间间隔推进行程（车道 / 路线是离散状态，不必每帧重算）
   v.aiTimer -= dt;
   if (v.aiTimer <= 0) {
-    v.aiTimer = 0.15;
-    aiDecide(v, net);
+    v.aiTimer = 0.12;
+    advanceTrip(v, net);
   }
+  if (!v.lane) { v.throttle = 0; v.steer = 0; return; }
 
   // 护送目标车到达终点后停稳等玩家汇合，不冲过头
   if (v.escortDest && Math.hypot(v.escortDest.x - v.x, v.escortDest.z - v.z) < 15) {
@@ -1885,42 +1795,62 @@ function aiControl(v, dt, ctx) {
     return;
   }
 
-  // 走完当前路点
-  if (v.path.length && Math.hypot(v.path[0].x - v.x, v.path[0].z - v.z) < 6) v.path.shift();
-
-  const wp = v.path[0];
-  if (!wp) { v.throttle = 0; v.steer = 0; v.brake = 0; return; }
-
-  const want = Math.atan2(wp.z - v.z, wp.x - v.x);
-  const diff = angleDiff(want, v.angle);
-  v.steer = clamp(diff * 2.4, -1, 1);
-
   if (v.aiPanic > 0) v.aiPanic = Math.max(0, v.aiPanic - dt);
 
-  // 路口让行：路口里已经有车 → 收油点刹，等它过去（受惊逃窜时除外）
-  if (!v.aiPanic && shouldYield(v, net)) {
-    v.throttle = 0;
-    v.brake = Math.abs(v.speed) > 0.6 ? 1 : 0.5;
-    return;
-  }
+  /* ---- 横向误差：到车道的垂直距离与航向偏差 ---- */
+  const lane = v.lane;
+  const dxL = lane.bx - lane.ax, dzL = lane.bz - lane.az;
+  const laneLen = Math.hypot(dxL, dzL) || 1;
+  const ux = dxL / laneLen, uz = dzL / laneLen;       // 车道行进方向
+  const relX = v.x - lane.ax, relZ = v.z - lane.az;
+  const along = relX * ux + relZ * uz;                // 沿线已走的距离
+  const across = -relX * uz + relZ * ux;              // 右正左负（车道右向量 = (-uz, ux)）
+  const headDiff = angleDiff(lane.angle, v.angle);
 
-  // 目标速度
+  /* ---- 转向：前视点 + 横向纠偏 ---- */
+  const look = clamp(6 + Math.abs(v.speed) * 0.55, 7, 18);
+  const targetAlong = Math.min(laneLen, along + look);
+  const aimX = lane.ax + ux * targetAlong;
+  const aimZ = lane.az + uz * targetAlong;
+  const want = Math.atan2(aimZ - v.z, aimX - v.x);
+  const diff = angleDiff(want, v.angle);
+  // 靠右行驶会被推回车道；偏差大时用航向差补偿，别一把打死
+  const correction = clamp(-across * 0.06, -0.35, 0.35);
+  v.steer = clamp(diff * 2.6 + correction, -1, 1);
+
+  /* ---- 目标速度 ---- */
   let target = v.spec.maxSpeed * 0.62;
   if (v.aiPanic > 0) target = v.spec.maxSpeed * 1.05;     // 听见枪声/鸣笛急加速避让
-  if (v.isFleeing) target = v.spec.maxSpeed * 1.0;      // 带东西跑的车开得飞快
-  if (v.isTailing) target = v.spec.maxSpeed * 0.55;     // 尾行目标开得慢
+  if (v.isFleeing) target = v.spec.maxSpeed * 1.0;
+  if (v.isTailing) target = v.spec.maxSpeed * 0.55;
   if (v.escort) target = v.spec.maxSpeed * 0.5;
-  target = Math.min(target, aiApproachSpeed(v, net));
-  if (Math.abs(diff) > 0.7) target *= 0.7;         // 弯道
-  if (G.map) {
-    // 前方不是路面 → 准备过弯，减速
-    const ahead = worldToCell(v.x + Math.cos(v.angle) * 9, v.z + Math.sin(v.angle) * 9);
-    if (!isRoad(ahead.cx, ahead.cy)) target *= 0.75;
+
+  /* ---- 路口：红灯停，转弯限速 ---- */
+  const remain = distToLaneEnd(v);
+  const endNode = net.nodes[lane.to];
+  const nextLane = v.trip && v.trip.idx < v.trip.route.length ? v.trip.route[v.trip.idx] : null;
+  if (endNode && endNode.deg >= 3 && !net.isGreen(endNode, lane.seg.axis, G.time)) {
+    // 停止线在路口中心前 8 m：留出车身半长
+    const stopLine = Math.max(0, remain - 8 - v.len * 0.5);
+    const allow = Math.sqrt(2 * v.spec.brake * 0.6 * stopLine);
+    target = Math.min(target, allow);
   }
-  // 前车避让：12 单位内减速，再近就停下
+  if (nextLane) {
+    const turn = Math.abs(angleDiff(nextLane.angle, lane.angle));
+    if (turn > 0.15) {
+      // 转弯：按剩余距离线性降到弯心速度（90° 弯 ≈ 6 m/s）
+      const corner = clamp(turn, 0.15, Math.PI * 0.55);
+      const cornerSpeed = Math.max(5.5, v.spec.maxSpeed * (1 - corner / (Math.PI * 0.62)));
+      const brakeDist = Math.max(1, remain - 4);
+      const allow = Math.sqrt(cornerSpeed * cornerSpeed + 2 * v.spec.brake * 0.55 * brakeDist);
+      target = Math.min(target, allow);
+    }
+  }
+  if (Math.abs(headDiff) > 0.9) target = Math.min(target, 6);   // 车头还没对准：慢点
+
+  /* ---- 前车避让 ---- */
   const gap = forwardGap(v);
   if (gap < 14) target = Math.min(target, Math.max(0, (gap - 4) * 2.2));
-  if (Math.abs(diff) > 1.3) target = 0;
 
   const cur = Math.abs(v.speed);
   if (target <= 0.25) {
@@ -1930,22 +1860,18 @@ function aiControl(v, dt, ctx) {
   else if (cur > target + 1.6) { v.throttle = 0; v.brake = 0.7; }
   else { v.throttle = 0.3; v.brake = 0; }
 
-  // 卡住自救：堵死时重新规划路线并换个方向
+  /* ---- 卡住自救：堵死超过 3 秒就把车挪回最近车道并重排行程 ---- */
   if (cur < 0.4 && v.throttle > 0.5) {
     v.stuckTimer = (v.stuckTimer || 0) + dt;
     if (v.stuckTimer > 3) {
       v.stuckTimer = 0;
-      v.nodeIndex = nearestNode(net.nodes, v.x, v.z);
-      v.prevNode = -1;
-      v.targetNode = v.nodeIndex;
-      refreshPath(v, net);
+      adoptLane(v, net);
       v.steer = -v.steer || 0.5;
     }
   } else {
     v.stuckTimer = 0;
   }
 }
-
 /** 警车追玩家（2★ 起主动撞击，1★ 只是跟随） */
 function chaseControl(v, p) {
   const dx = p.x - v.x, dz = p.z - v.z;
@@ -2009,7 +1935,7 @@ function spotOccupied(x, z) {
 export function maintainParkedCars(player = G.player, wantedCount = 12) {
   const cap = Math.max(0, Math.min(wantedCount | 0, PARKED_MAX));
   const p = player || G.player;
-  const net = G.city && G.city.roadNetwork;
+  const net = G.roadnet;
 
   /* ---- 回收：被开走的、烧掉的、离玩家太远的 ---- */
   let count = 0;
@@ -2022,18 +1948,18 @@ export function maintainParkedCars(player = G.player, wantedCount = 12) {
   }
 
   if (!p || count >= cap) return null;
-  if (!net || !net.nodes || !net.nodes.length || !net.edges || !net.edges.length) return null;
+  if (!net || !net.segments || !net.segments.length) return null;
 
   // 限频：一辆一辆补齐，别每帧扫路网
   const now = G.time || 0;
   if (now - parkedLast < PARKED_EVERY) return null;
   parkedLast = now;
 
-  /* ---- 找车位：玩家附近任意一条边的路缘 ---- */
+  /* ---- 找车位：玩家附近任意一条路段的右缘 ---- */
   const nodes = net.nodes;
   for (let attempt = 0; attempt < 12; attempt++) {
-    const e = net.edges[randInt(rng, 0, net.edges.length - 1)];
-    const a = nodes[e[0]], b = nodes[e[1]];
+    const seg = net.segments[randInt(rng, 0, net.segments.length - 1)];
+    const a = nodes[seg.from], b = nodes[seg.to];
     if (!a || !b) continue;
     const dx = b.x - a.x, dz = b.z - a.z;
     const len = Math.hypot(dx, dz) || 1;
@@ -2046,14 +1972,14 @@ export function maintainParkedCars(player = G.player, wantedCount = 12) {
     const side = rng() < 0.5 ? 1 : -1;                 // 停哪一侧
     const x = bx + rx * PARKED_OFFSET * side;
     const z = bz + rz * PARKED_OFFSET * side;
-    const yaw = side > 0 ? ang : ang + Math.PI;        // 车头顺着这一侧的车流
+    const yaw = side > 0 ? ang - Math.PI : ang;        // 车头顺着这一侧的车流（靠右）
 
     const cell = worldToCell(x, z);
     if (!isDrivable(cell.cx, cell.cy)) continue;
     // 只停直路的路缘：拐角/路口（roadAxis 为 null）不停，
     // 且所在格的道路朝向必须与这条边一致，免得斜停在弯道上
     const axis = roadAxis(cell.cx, cell.cy);
-    if (axis === null || axis !== (Math.abs(dx) > Math.abs(dz) ? 'h' : 'v')) continue;
+    if (axis === null || axis !== (seg.axis === 'x' ? 'h' : 'v')) continue;
     if (Math.hypot(x - p.x, z - p.z) < 26) continue;        // 别在玩家眼前凭空冒出来
     if (spotOccupied(x, z)) continue;                       // 别叠在别的车上
 
@@ -2073,9 +1999,8 @@ export function spawnTraffic(count = 10) {
   // 路边停车先补齐/回收：它不吃 count 配额，也不走下面的早退分支
   maintainParkedCars(G.player, PARKED_MAX);
 
-  const city = G.city;
-  const net = city && city.roadNetwork;
-  if (!net || !net.nodes || !net.nodes.length || !net.edges || !net.edges.length) return;
+  const net = G.roadnet;
+  if (!net || !net.lanes || !net.lanes.length) return;
 
   let alive = 0;
   for (const v of G.vehicles) if (v.driver === 'ai' && !v.destroyed) alive++;
@@ -2084,34 +2009,23 @@ export function spawnTraffic(count = 10) {
 
   const p = G.player;
 
-  /* 只在玩家附近的边上生成，否则生成的车玩家看不到，还会被立刻回收。
-     先把玩家附近的边收集起来。 */
+  /* 只在玩家附近的车道上生成，否则生成的车玩家看不到，还会被立刻回收。 */
   const NEAR = 95;
   const near = [];
-  for (let i = 0; i < net.edges.length; i++) {
-    const e = net.edges[i];
-    const a = net.nodes[e[0]], b = net.nodes[e[1]];
-    if (!a || !b) continue;
-    const mx = (a.x + b.x) / 2, mz = (a.z + b.z) / 2;
-    if (!p) { near.push(i); continue; }
-    const d = Math.hypot(mx - p.x, mz - p.z);
-    if (d < NEAR) near.push(i);
+  for (const lane of net.lanes) {
+    if (!p) { near.push(lane); continue; }
+    const mx = (lane.ax + lane.bx) * 0.5, mz = (lane.az + lane.bz) * 0.5;
+    if (Math.hypot(mx - p.x, mz - p.z) < NEAR) near.push(lane);
   }
   if (!near.length) return;
 
   let spawned = 0;
   const maxTry = room * 12;
   for (let attempt = 0; attempt < maxTry && spawned < room; attempt++) {
-    const e = net.edges[near[randInt(rng, 0, near.length - 1)]];
-    const a = net.nodes[e[0]], b = net.nodes[e[1]];
-    if (!a || !b) continue;
-    const t = rng();
-    const bx = lerp(a.x, b.x, t), bz = lerp(a.z, b.z, t);
-    const dx = b.x - a.x, dz = b.z - a.z;
-    const len = Math.hypot(dx, dz) || 1;
-    const ang = Math.atan2(dz, dx);
-    const rx = -dz / len, rz = dx / len;      // 右侧
-    const x = bx + rx * LANE_OFFSET, z = bz + rz * LANE_OFFSET;
+    const lane = near[randInt(rng, 0, near.length - 1)];
+    // 车道两端各留出 12 m，免得一生成就在路口里
+    const t = randRange(rng, 0.15, 0.85);
+    const x = lerp(lane.ax, lane.bx, t), z = lerp(lane.az, lane.bz, t);
     if (p && Math.hypot(x - p.x, z - p.z) < 20) continue;   // 别生在玩家脸上
     // 别叠在别的车上
     let crowded = false;
@@ -2121,15 +2035,15 @@ export function spawnTraffic(count = 10) {
     }
     if (crowded) continue;
 
-    const v = createVehicle(pick(rng, TRAFFIC_TYPES), x, z, ang, { driver: 'ai' });
+    const v = createVehicle(pick(rng, TRAFFIC_TYPES), x, z, lane.angle, { driver: 'ai' });
     G.vehicles.push(v);
-    v.nodeIndex = e[0];
-    v.prevNode = -1;
-    v.targetNode = e[1];
+    v.lane = lane;
+    v.laneT = t;
+    v.trip = null;
     v.speed = v.spec.maxSpeed * 0.45;
-    v.vx = Math.cos(ang) * v.speed;
-    v.vz = Math.sin(ang) * v.speed;
-    refreshPath(v, net);
+    v.vx = Math.cos(lane.angle) * v.speed;
+    v.vz = Math.sin(lane.angle) * v.speed;
+    planTrip(v, net);
     spawned++;
   }
 }

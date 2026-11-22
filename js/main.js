@@ -1690,8 +1690,9 @@ function step(dt) {
     maintainPedDensity(20 + G.wanted);
     updatePickups(dt);
 
-    // 交通：星级越高，民用车辆越少（GTA 的 5★ 封锁感）
-    const trafficWant = G.wanted >= 5 ? 6 : G.wanted >= 3 ? 10 : 16;
+    // 交通：星级越高，民用车辆越少（GTA 的 5★ 封锁感）；深夜车流减少到 60%
+    let trafficWant = G.wanted >= 5 ? 8 : G.wanted >= 4 ? 12 : G.wanted >= 2 ? 20 : 28;
+    if (G.timeOfDay >= 22 || G.timeOfDay < 6) trafficWant = Math.round(trafficWant * 0.6);
     spawnTraffic(trafficWant);
     for (const v of G.vehicles) {
       if (v === player.inVehicle) continue;
@@ -1914,21 +1915,12 @@ function autoDegrade(frameDt) {
  * 点到路网最近路段的垂直距离（米）。调试用：AI 车是否走在车道里。
  * 路段两端就是两个路口节点，直接取节点世界坐标做点-线段距离。
  */
+/* 离最近「车道中线」的距离（米）。车道已含 ±LANE_OFFSET 靠右偏移，
+   所以正确行驶的车应当接近 0，而不是 2.5。实现见 roadnet.laneDistance()。 */
 function nearestSegmentDist(net, x, z) {
-  let best = Infinity;
-  for (const seg of net.segments) {
-    const a = net.nodes[seg.from], b = net.nodes[seg.to];
-    if (!a || !b) continue;
-    const dx = b.x - a.x, dz = b.z - a.z;
-    const len2 = dx * dx + dz * dz;
-    if (len2 < 1e-6) continue;
-    let t = ((x - a.x) * dx + (z - a.z) * dz) / len2;
-    t = t < 0 ? 0 : (t > 1 ? 1 : t);
-    const px = a.x + dx * t, pz = a.z + dz * t;
-    const d = Math.hypot(x - px, z - pz);
-    if (d < best) best = d;
-  }
-  return best === Infinity ? 0 : best;
+  if (!net || typeof net.laneDistance !== 'function') return 0;
+  const d = net.laneDistance(x, z);
+  return Number.isFinite(d) ? d : 0;
 }
 
 window.NBGame = {
@@ -2110,6 +2102,8 @@ window.NBGame = {
           if (net) {
             for (const v of G.vehicles) {
               if (v.driver !== 'ai') continue;
+              // 任务车（逃跑 / 护送 / 尾行 / 目标 / 罪犯）可以合法离开车道
+              if (v.isFleeing || v.isTailing || v.isTarget || v.isCriminal || v.escort) continue;
               const dev = nearestSegmentDist(net, v.x, v.z);
               if (dev > max) max = dev;
             }

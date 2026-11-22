@@ -308,6 +308,7 @@ function updateGunfire(dt, p, pressure) {
   for (const v of G.vehicles) {
     if (!v.isPolice || v.destroyed) continue;
     if (v.driver === 'player') continue;
+    if (v.roadblock) continue;                    // 路障车是布景，不会开火
     const dist = Math.hypot(p.x - v.x, p.z - v.z);
     if (dist > range) continue;
     v.fireTimer = (v.fireTimer ?? 1) - dt;

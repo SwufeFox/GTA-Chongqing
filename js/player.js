@@ -1070,6 +1070,16 @@ export function damagePlayer(p, amount, ctx) {
 
 /** 复活 / 医院重生 */
 export function revivePlayer(p, x, z) {
+  /* 死亡时可能还在车里：先彻底下车复位，否则 p.obj 会一直隐藏并被冰回残骸处 */
+  p.inVehicle = null;
+  G.inVehicle = null;
+  p.entering = null;
+  p.ads = false;
+  p.recoil = 0;
+  p.punchTimer = 0;
+  p.aimHoldTimer = 0;
+  p.hurtCooldown = 0;
+  p.obj.visible = true;
   p.health = 100;
   p.armor = 0;
   p.alive = true;

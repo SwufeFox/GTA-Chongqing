@@ -32,6 +32,50 @@
 验收：同一台机器 `NBGame.debug.perf()` 的 `calls` ≤ 400、`fps` ≥ 55。
 改完请回来勾掉本节。
 
+## 🔴 URGENT — 白天不可读（B5 / B6 / B7 未落地）
+
+实测（Intel UHD 630，high 档，`NBGame.setTime(12)`，同样机位）：
+
+| 时段 | 天空 | 结论 |
+|---|---|---|
+| 12:00 | 淡蓝灰、有日光 | **可读**：路面/人行道/斑马线清楚，建筑有明暗面 |
+| 22:00 | 紫红霓虹 | 正常夜景 |
+
+也就是说「白天能看清」这一条**已经成立**，但它是靠 `DAY_KEYS` 里的高位行
+（t=9 / t=17，`neon: 0.08~0.15`）硬压出来的，**不是** B5/B6/B7 落地后的结果。
+`js/city.js` 仍然是旧光照：
+
+- **没有任何 `palette` 引用**（`grep -c palette js/city.js` → `0`），只有两条 import。
+- `DAY_KEYS`（`js/city.js:1134`）仍是 9 行手写表，**夜里两行 `sunCol: '#9eb8ff'`**
+  （`js/city.js:1136` t=0 与 `:1143-1144` t=21/t=24）——月亮用天蓝色当阳光。
+  B6 要求换成统一的 9 行日照表（`k.neon` / 太阳强度逐行给定），别再各自手写。
+- 自发光仍按 `k.neon` 线性放大，白天没有归零：
+
+  ```js
+  js/city.js:3836   matWall.emissiveIntensity     = k.neon * 1.15 * gridPow;
+  js/city.js:3837   matWall2.emissiveIntensity    = k.neon * 1.05 * gridPow;
+  js/city.js:3839   matGlass.emissiveIntensity    = k.neon * 0.95 * gridPow;
+  js/city.js:3841   matGround.emissiveIntensity   = (0.16 + k.neon * 0.28) * (1 - blackoutMix * 0.78);
+  js/city.js:3843   matRoad.emissiveIntensity     = (0.08 + k.neon * 0.14) * (1 - blackoutMix * 0.85);
+  js/city.js:3845   matSidewalk.emissiveIntensity = (0.14 + k.neon * 0.24) * (1 - blackoutMix * 0.80);
+  ```
+
+  按 **B7**：任何 `emissiveIntensity` 不得超过当前 `k.neon`；
+  **地面 / 路面 / 人行道白天必须是 0**（现在 t=12 仍量到 0.16~0.24 的常量项，
+  所以白天路面在发灰光，雨夜泛光也糊在沥青上）。实测 t=12 时场景里仍有
+  `MeshStandardMaterial: 0.19` / `MeshPhysicalMaterial: 0.45` 的自发光。
+
+**必须改的地方（全部在 `js/city.js`，ART 所有）：**
+1. **B5**：顶部 `import { DAY, DUSK, NIGHT, BLOOM, EXPOSURE, NEON_SHARE, WINDOW_NIGHT, LAMP } from './art/palette.js'`，
+   把 `DAY_KEYS` 里所有硬编码十六进制换成从 palettes 取；`renderer.toneMappingExposure` 读 `EXPOSURE`。
+2. **B6**：用 9 行等距日照表替换 `DAY_KEYS`（细化 `sampleDay` 的插值端点，
+   现在 0/5/21/24 四行完全重复，中间只有 7/9/17/18.5/19.5 五行）。
+3. **B7**：上面 6 行的自发光全部夹到 `Math.min(k.neon, …)`，
+   并让 `matGround` / `matRoad` / `matSidewalk` 在 `k.neon < 0.2` 时归零。
+
+验收：`NBGame.setTime(12)` 后场景内 `emissiveIntensity > 0.05` 的材质只剩窗户类；
+`NBGame.setTime(0)` 天空由 `NIGHT` 调色板决定而不是 `'#9eb8ff'`。
+
 ## A 组 — 可以直接做，风险低
 
 ### A1 删除死代码 + 导出地标种类表

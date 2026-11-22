@@ -1052,7 +1052,22 @@ function showResult(title, html, kind = 'ok', onOk) {
   UI.resTitle.textContent = title;
   UI.resBody.innerHTML = html;
   UI.result.classList.remove('hidden');
-  UI.result.querySelector('[data-act="resok"]').onclick = () => onOk();
+
+  const okBtn = UI.result.querySelector('[data-act="resok"]');
+  const failMenu = UI.result.querySelector('.fail-menu');
+  const retryCp = UI.result.querySelector('[data-act="retrycp"]');
+  const fail = kind === 'fail';
+
+  okBtn?.classList.toggle('hidden', fail);
+  failMenu?.classList.toggle('hidden', !fail);
+  if (okBtn) okBtn.onclick = () => onOk?.();
+
+  if (fail && retryCp) {
+    // 没有检查点（例如简报阶段就失败）→ 只能整单重开
+    const hasCp = !!G.mission?.checkpoint;
+    retryCp.classList.toggle('hidden', !hasCp);
+    retryCp.disabled = !hasCp;
+  }
 }
 
 /* ============================================================

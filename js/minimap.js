@@ -7,6 +7,7 @@ import { G } from './state.js';
 import { MAP_W, MAP_H, CELL, DISTRICTS, cellToWorld, LANDMARKS } from './mapdata.js';
 import { getLastKnownPos, getSearchRadius, getDropFlash, isPlayerSeen } from './wanted.js';
 import { SPRAY_SHOPS } from './paint.js';
+import { SHOP_POINTS, PROPERTIES } from './economy.js';
 
 /* 副业点位置（与 jobs.js 保持一致） */
 const ACTIVITIES = [
@@ -273,6 +274,38 @@ export function drawMinimap(ctx, size) {
     ctx.strokeRect(ax - 2.5, ay - 2.5, 5, 5);
   }
 
+  // 枪店（青色实心菱形，带脉冲描边；雷达上只留色块，不画字）
+  const pulse = 0.55 + 0.45 * Math.abs(Math.sin(G.time * 2.4));
+  for (const s of SHOP_POINTS) {
+    const w = cellToWorld(s.cx, s.cy);
+    const [sx, sy] = worldToMini(w.x, w.z);
+    ctx.save();
+    ctx.translate(sx, sy);
+    ctx.rotate(Math.PI / 4);
+    ctx.fillStyle = '#3df0ff';
+    ctx.fillRect(-2.1, -2.1, 4.2, 4.2);
+    ctx.strokeStyle = `rgba(0,0,0,${(0.55 * pulse).toFixed(2)})`;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(-2.1, -2.1, 4.2, 4.2);
+    ctx.restore();
+  }
+
+  // 产业（青绿小圆点；已买下的带一圈实心环）
+  for (const s of PROPERTIES) {
+    const w = cellToWorld(s.cx, s.cy);
+    const [sx, sy] = worldToMini(w.x, w.z);
+    const owned = !!G.assets?.[s.id]?.bought;
+    ctx.fillStyle = owned ? '#6bffc4' : 'rgba(61,240,255,0.55)';
+    ctx.beginPath();
+    ctx.arc(sx, sy, 3.0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = owned ? 'rgba(0,0,0,0.7)' : 'rgba(61,240,255,0.85)';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.arc(sx, sy, owned ? 5.2 : 4.4, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
   // 喷漆店（青色车库方块，比副业点大一号，冷却中画成空心）
   for (const s of SPRAY_SHOPS) {
     const [sx, sy] = worldToMini(s.x, s.z);
@@ -496,6 +529,38 @@ export function drawBigMap(canvas) {
     ctx.restore();
   }
 
+  // 枪店（青色菱形）与产业（青绿圆点 + 名称，只在全图上标字）
+  for (const s of SHOP_POINTS) {
+    const w = cellToWorld(s.cx, s.cy);
+    const [mx, my] = toMap(w.x, w.z);
+    ctx.save();
+    ctx.translate(mx, my);
+    ctx.rotate(Math.PI / 4);
+    ctx.fillStyle = '#3df0ff';
+    ctx.fillRect(-5, -5, 10, 10);
+    ctx.strokeStyle = 'rgba(0,0,0,0.75)';
+    ctx.lineWidth = 1.3;
+    ctx.strokeRect(-5, -5, 10, 10);
+    ctx.restore();
+  }
+  ctx.font = '10px sans-serif';
+  for (const s of PROPERTIES) {
+    const w = cellToWorld(s.cx, s.cy);
+    const [mx, my] = toMap(w.x, w.z);
+    const owned = !!G.assets?.[s.id]?.bought;
+    ctx.fillStyle = owned ? '#6bffc4' : 'rgba(61,240,255,0.8)';
+    ctx.beginPath();
+    ctx.arc(mx, my, owned ? 5.5 : 4.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(0,0,0,0.7)';
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+    ctx.fillStyle = owned ? 'rgba(140,255,210,0.85)' : 'rgba(180,240,255,0.62)';
+    ctx.textAlign = 'left';
+    ctx.fillText(owned ? `${s.name} · 已买` : s.name, mx + 8, my + 3);
+    ctx.textAlign = 'center';
+  }
+
   // 自定路点
   if (G.waypoint) {
     const [wx, wy] = toMap(G.waypoint.x, G.waypoint.z);
@@ -542,7 +607,8 @@ function drawMapLegend(ctx, W, H) {
   const rows = [
     { color: '#ffd23d', text: '主线' },
     { color: '#c45bff', text: '副业' },
-    { color: '#3df0ff', text: '喷漆' },
+    { color: '#3df0ff', text: '枪店 / 喷漆' },
+    { color: '#6bffc4', text: '产业' },
     { color: '#4f9dff', text: '警察' },
   ];
   const padX = 12, rowH = 18, boxW = 118;

@@ -30,6 +30,7 @@ import {
 } from './street.js';
 import { buildStreetProps } from './props.js';
 import { initPaint, updatePaint } from './paint.js';
+import { buildRoadNetwork } from './world/roadnet.js';
 import { buildMinimapBase, drawMinimap, drawBigMap } from './minimap.js';
 import { saveGame, loadGame, hasSave } from './save.js';
 import { CHAPTERS, FIRST_CHAPTER, CHAPTER_LABELS } from './missions.js';
@@ -330,6 +331,9 @@ function buildWorld() {
 
   city = buildCity(scene, map, { quality: 'high', playerPos: player });
   G.city = city;
+
+  /* 路网图（节点 / 路段 / 寻路）：追捕驾驶与交通 AI 共用同一张图 */
+  G.roadnet = buildRoadNetwork(map);
 
   // 喷漆店 + 街道道具：墙与道具的碰撞盒一并进城市碰撞索引（必须在建索引时汇总）
   const paintColliders = initPaint(scene);
@@ -1807,6 +1811,8 @@ boot();
 window.NBGame = {
   G,
   city: () => city,
+  /** 路网图（调试 / 验证）：nodes / segments / nearestNode / route ... */
+  roadnet: () => G.roadnet,
   player: () => player,
   THREE,
   // 调试用：直接跳到某一单

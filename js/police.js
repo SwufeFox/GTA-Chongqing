@@ -252,17 +252,81 @@ function updatePursuitCars(dt, p, pressure, lkp) {
 }
 
 /**
- * 简易警车驾驶：转向目标、控制速度、卡住时倒车。
+ * 追捕车辆的下一个路网航点：沿 roadnet 从车所在节点开向目标所在节点。
+ * 返回 { x, z } 或 null（没有路网 / 找不到路 / 已经同节点）。
+ * 每辆车缓存 route 与重算时刻，避免每帧 BFS。
+ */
+function routeWaypoint(v, target, dt) {
+  const net = G.roadnet;
+  if (!net) return null;
+
+  v.routeTimer = (v.routeTimer ?? 0) - dt;
+  const stale = v.routeTimer <= 0 || !v.route || !v.route.length;
+  /* 偏离路线太远（>15 m）也立刻重算 */
+  const offRoute = v.routeWp && Math.hypot(v.routeWp.x - v.x, v.routeWp.z - v.z) > 15;
+
+  if (stale || offRoute) {
+    v.routeTimer = 2;
+    v.route = null;
+    v.routeWp = null;
+
+    const a = net.nearestNode(v.x, v.z);
+    const b = net.nearestNode(target.x, target.z);
+    if (!a || !b) return null;
+    if (a.id === b.id) {
+      /* 同一个路口：直接开向目标 */
+      return null;
+    }
+    const segs = net.route(a, b);
+    if (!segs || !segs.length) return null;
+    v.route = segs;
+    v.routeIdx = 0;
+  }
+
+  if (!v.route || !v.route.length) return null;
+
+  /* 推进航点：已经到手的这个路口（或开过去了）就换下一个 */
+  let idx = v.routeIdx ?? 0;
+  let seg = v.route[idx];
+  let node = net.nodes[seg.dir > 0 ? seg.to : seg.from];
+  while (node && Math.hypot(node.x - v.x, node.z - v.z) < 9 && idx < v.route.length - 1) {
+    idx++;
+    seg = v.route[idx];
+    node = net.nodes[seg.dir > 0 ? seg.to : seg.from];
+  }
+  v.routeIdx = idx;
+
+  /* 车道偏移：往行进方向的右侧让出半个车道，别贴着中线开 */
+  const fromN = net.nodes[seg.dir > 0 ? seg.from : seg.to];
+  if (!node || !fromN) return null;
+  const sx = node.x - fromN.x, sz = node.z - fromN.z;
+  const sl = Math.hypot(sx, sz) || 1;
+  const off = seg.laneOffset ?? 2.5;
+  const wp = { x: node.x + (-sz / sl) * off, z: node.z + (sx / sl) * off };
+  v.routeWp = wp;
+  return wp;
+}
+
+/** 简易警车驾驶：转向目标、控制速度、卡住时倒车。
  * 只写 throttle / steer / brake，物理仍由 vehicles.js 负责。
- * // P6.2a: switch to roadnet route when available
+ *
+ * 转向分两种情况：
+ *   近（≤25 m）且看得见 → 直接朝目标开（近身逼停 / 撞人）
+ *   远或看不见          → 沿 roadnet 的下一个路口转向，像人一样开马路
+ * 寻路每车缓存，最多 2 秒重算一次，或车偏离路线 15 米以上时才提前重算。
  */
 function driveTo(v, target, dt, pressure) {
   const dx = target.x - v.x, dz = target.z - v.z;
   const d = Math.hypot(dx, dz);
-  const want = Math.atan2(dz, dx);
+
+  const direct = d <= 25 && !!v.seesPlayer;
+  const aim = direct ? target : (routeWaypoint(v, target, dt) || target);
+
+  const want = Math.atan2(aim.z - v.z, aim.x - v.x);
   const diff = angleDiff(want, v.angle);
 
   v.sirenOn = true;
+
 
   /* ---- 卡住自救：倒车一秒再重来 ---- */
   v.unstick = Math.max(0, (v.unstick || 0) - dt);

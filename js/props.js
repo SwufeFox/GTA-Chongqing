@@ -6,6 +6,7 @@
 
 import * as THREE from '../vendor/three.module.js';
 import { G, terrainHeightAt } from './state.js';
+import { MAP_W, MAP_H, CELL } from './mapdata.js';
 import { makeRng } from './core.js';
 
 const rng = makeRng(778899);
@@ -58,17 +59,16 @@ function mergePropParts(parts) {
  */
 export function buildStreetProps(scene, map, existingColliders = []) {
   if (!map) return [];
-  const W = 120, H = 90, CELL = 30;
-  const halfW = (W * CELL) / 2;
-  const halfH = (H * CELL) / 2;
+  const halfW = (MAP_W * CELL) / 2;
+  const halfH = (MAP_H * CELL) / 2;
 
   const isRoad = (cx, cy) => {
-    if (cx < 0 || cy < 0 || cx >= W || cy >= H) return false;
-    return map.road[cy * W + cx] === 1;
+    if (cx < 0 || cy < 0 || cx >= MAP_W || cy >= MAP_H) return false;
+    return map.road[cy * MAP_W + cx] === 1;
   };
   const isLand = (cx, cy) => {
-    if (cx < 0 || cy < 0 || cx >= W || cy >= H) return false;
-    return map.cells[cy * W + cx] === 1;
+    if (cx < 0 || cy < 0 || cx >= MAP_W || cy >= MAP_H) return false;
+    return map.cells[cy * MAP_W + cx] === 1;
   };
 
   const overlapsBuilding = (x, z, pad = 1.6) => {
@@ -80,8 +80,8 @@ export function buildStreetProps(scene, map, existingColliders = []) {
   };
 
   const curb = [];
-  for (let cy = 1; cy < H - 1; cy++) {
-    for (let cx = 1; cx < W - 1; cx++) {
+  for (let cy = 1; cy < MAP_H - 1; cy++) {
+    for (let cx = 1; cx < MAP_W - 1; cx++) {
       if (!isLand(cx, cy) || isRoad(cx, cy)) continue;
       const dirs = [];
       if (isRoad(cx - 1, cy)) dirs.push([-1, 0]);

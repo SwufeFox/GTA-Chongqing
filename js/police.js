@@ -393,6 +393,13 @@ function updateFootCops(dt, p, searched) {
       if (n.guardPost) n.guardPost = null;
       n.state = 'walk';
     }
+    /* 通缉清零：徒步警员就地消失，否则每轮追捕都会把上一轮的警员留下 */
+    if (G.wanted < 1) {
+      for (let i = G.npcs.length - 1; i >= 0; i--) {
+        const n = G.npcs[i];
+        if (n.isCop) removeCopPed(n);
+      }
+    }
     return;
   }
 

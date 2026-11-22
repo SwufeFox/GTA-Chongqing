@@ -911,7 +911,7 @@ export function despawnFarPeds() {
     const ped = G.npcs[i];
     if (ped.dead) continue;
     // 任务守卫不回收；徒步警员（isGuard 也成立）可以回收
-    if (ped.isGuard) continue;
+    if (ped.isGuard && !ped.isCop) continue;
     const d = Math.hypot(ped.x - p.x, ped.z - p.z);
     if (d > 110) {
       disposePed(ped);

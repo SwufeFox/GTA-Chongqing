@@ -2324,21 +2324,6 @@ export function buildCity(scene, map, opts = {}) {
         }
     }
 
-    /** 水平面片（常数高度：桥面等平直结构） */
-    function flatPatch(chunks, x0, z0, x1, z1, y, colorFn) {
-        const px = [x0, x1, x1, x0];
-        const pz = [z0, z0, z1, z1];
-        const tile = tileOf(chunks);
-        const buf = chunkBuffer(chunks, (x0 + x1) / 2, (z0 + z1) / 2);
-        const base = buf.v;
-        for (let i = 0; i < 4; i++) {
-            const c = colorFn(px[i], y, pz[i]);
-            buf.vertex(px[i], y, pz[i], 0, 1, 0, px[i] / tile, pz[i] / tile, c.r, c.g, c.b);
-        }
-        buf.tri(base, base + 2, base + 1);
-        buf.tri(base + 1, base + 2, base + 3);
-    }
-
     /** 竖直崖面（沿格边，从 yLow 到两端各自的顶高），法线由 nDir 指定 */
     function cliffPatch(chunks, x0, z0, x1, z1, yLow, yTopA, yTopB, colorFn, nDir) {
         const buf = chunkBuffer(chunks, (x0 + x1) / 2, (z0 + z1) / 2);
@@ -2523,9 +2508,10 @@ export function buildCity(scene, map, opts = {}) {
             const zc = (z0 + z1) / 2;
 
             if (type === 2) {
-                // 桥面：常数高度 + 桥都斜拉索桥塔 / 承台桥墩 / 桥侧照明灯与霓虹灯带
+                // 桥面：mapdata 的 stampSpans 现在按「岸线插值 + 拱 + 12% 纵坡」写高度，
+                // 桥面是连续坡道而不是水平面 —— 用 groundPatch 采样 hAtWorld 才贴得住。
                 const deckY = heightMap ? heightMap[i] : 0;
-                flatPatch(roadBuf, x0, z0, x1, z1, deckY, roadColor);
+                groundPatch(roadBuf, x0, z0, x1, z1, 0.02, roadColor, ROAD_SUBDIV);
                 const overWater = isWater(cx + 1, cy) || isWater(cx - 1, cy) || isWater(cx, cy + 1) || isWater(cx, cy - 1);
                 if (overWater && (cx + cy) % 2 === 0) {
                     pushChunked(propGeos, cylGeo(1.9, 2.5, Math.max(1, deckY - 0.6), 10, wc, (deckY - 0.6) / 2, zc, '#6e737c'));
@@ -2594,7 +2580,7 @@ export function buildCity(scene, map, opts = {}) {
                     pushChunked(lampGeos, bar);
                     colliders.push({ x: x1 - 0.3, z: zc, hw: 0.3, hd: CELL / 2, h: deckY + 1.2 });
                 }
-                flatPatch(markBuf, wc - 0.35, zc - 12, wc + 0.35, zc - 4, deckY + 0.06, markColor);
+                groundPatch(markBuf, wc - 0.35, zc - 12, wc + 0.35, zc - 4, 0.08, markColor, 1);
                 continue;
             }
             if (type !== 1) continue;

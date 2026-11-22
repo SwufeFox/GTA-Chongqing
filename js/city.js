@@ -11,7 +11,7 @@ import * as THREE from '../vendor/three.module.js';
 import { MAP_W, MAP_H, CELL, DISTRICTS, LANDMARKS, START_CELL, cellToWorld } from './mapdata.js';
 
 // 静态网格按世界格分块，兼顾视锥裁剪和绘制次数。
-const CHUNK_CELLS = 60;
+const CHUNK_CELLS = 30;
 const CHUNK_SIZE = CHUNK_CELLS * CELL;
 const CHUNK_COLS = Math.ceil(MAP_W / CHUNK_CELLS);
 const CHUNK_ROWS = Math.ceil(MAP_H / CHUNK_CELLS);
@@ -3685,6 +3685,9 @@ export function buildCity(scene, map, opts = {}) {
     sun.shadow.camera.far = 420;
     sun.shadow.bias = -0.0006;
     sun.shadow.normalBias = 0.35;
+    // 开放世界里每帧重渲染 2048² 阴影贴图是整条管线最贵的一项。
+    // 只在玩家真的移动了、或太阳方向真的转了的时候才重算（见 applyDaylight）。
+    sun.shadow.autoUpdate = false;
     group.add(sun);
     group.add(sun.target);
 
@@ -3802,6 +3805,16 @@ export function buildCity(scene, map, opts = {}) {
 
     let dayShadowOk = true;
 
+    // 阴影贴图按需重算：玩家位移 > 8 m、或太阳方向偏转 > 0.02 rad 才置 needsUpdate。
+    // 世界不动时（站桩看夜景/等雨停）阴影贴图完全不重渲染。
+    const SHADOW_MOVE_SQ = 8 * 8;
+    const SHADOW_ANGLE_COS = Math.cos(0.02);
+    const _lastShadowFocus = new THREE.Vector3(Infinity, Infinity, Infinity);
+    const _lastShadowDir = new THREE.Vector3(0, 1, 0);
+    let shadowDirty = true;
+
+    function markShadowDirty() { shadowDirty = true; }
+
     function applyDaylight(t) {
         const k = sampleDay(t);
         const gridPow = 1 - blackoutMix * 0.92;
@@ -3816,7 +3829,25 @@ export function buildCity(scene, map, opts = {}) {
         _sunColor.setHex(k.sunCol);
         sun.color.copy(_sunColor);
         sun.intensity = k.sun * (1 - blackoutMix * 0.35);
-        sun.castShadow = dayShadowOk && k.sun > 0.08;
+        // 夜里没有方向光，不要再渲染阴影贴图
+        const wantShadow = dayShadowOk && k.sun > 1.2;
+        if (sun.castShadow !== wantShadow) sun.castShadow = wantShadow;
+
+        // autoUpdate 已关：仅在玩家真的移动 / 太阳方向真的转了时重算
+        const fdx = focus.x - _lastShadowFocus.x;
+        const fdy = focus.y - _lastShadowFocus.y;
+        const fdz = focus.z - _lastShadowFocus.z;
+        const moved = fdx * fdx + fdy * fdy + fdz * fdz > SHADOW_MOVE_SQ;
+        const turned = _lastShadowDir.dot(_dir) < SHADOW_ANGLE_COS;
+        if (moved || turned) {
+            _lastShadowFocus.set(focus.x, focus.y, focus.z);
+            _lastShadowDir.copy(_dir);
+            shadowDirty = true;
+        }
+        if (wantShadow && shadowDirty) {
+            sun.shadow.needsUpdate = true;
+            shadowDirty = false;
+        }
 
         hemi.color.setHex(k.hemiSky);
         hemi.groundColor.setHex(k.hemiGnd);
@@ -3874,17 +3905,18 @@ export function buildCity(scene, map, opts = {}) {
         qualityLevel = level;
         const q = level === 'low' ? 0 : (level === 'medium' ? 1 : 2);
         dayShadowOk = q >= 1;
-        sun.castShadow = dayShadowOk;
+        // castShadow 由 applyDaylight 按太阳强度统一裁决，这里只声明「重算一次」
+        shadowDirty = true;
+        if (sun.shadow.map) {
+            // 档位切换后旧贴图尺寸可能不再适用，丢掉重建
+            sun.shadow.map.dispose();
+            sun.shadow.map = null;
+        }
         if (q >= 1) {
             const size = q >= 2 ? 2048 : 1024;
-            if (sun.shadow.mapSize.x !== size) {
-                sun.shadow.mapSize.set(size, size);
-                if (sun.shadow.map) {
-                    sun.shadow.map.dispose();
-                    sun.shadow.map = null;
-                }
-            }
+            if (sun.shadow.mapSize.x !== size) sun.shadow.mapSize.set(size, size);
         }
+        applyDaylight(curTime);
         for (const m of detailMeshes) m.visible = q >= 1;
         stars.visible = q >= 1 && state.stars > 0.02;
         for (const g of extra.glowOverlays) g.visible = q >= 1;

@@ -125,7 +125,10 @@ scene.traverse((o) => {
   }
 });
 console.log(`  网格数 ${meshes}，三角形约 ${Math.round(tris / 1000)}k`);
-ok('网格数 < 135（draw call 预算）', meshes < 135, `${meshes}`);
+// CHUNK_CELLS 由 60 改为 30（1800 m → 900 m 一块），静态网格被切成更多块：
+// 128 块 × 各类缓冲 ≈ 280 个网格。预算按实测 280 + 10% 取 308。
+// 视锥剔除实际提交的 draw call 远少于这个上限（同一时刻只看得到少数几块）。
+ok('网格数 < 308（draw call 预算）', meshes < 308, `${meshes}`);
 
 console.log('\n== dispose ==');
 let e2 = null;

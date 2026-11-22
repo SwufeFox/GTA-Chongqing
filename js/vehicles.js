@@ -1205,7 +1205,7 @@ function readPlayerControls(v, ctx) {
   const rt = input.down('KeyD', 'ArrowRight');
   v.throttle = (up ? 1 : 0) - (dn ? 1 : 0);
   v.steer = (rt ? 1 : 0) - (lf ? 1 : 0);
-  v.brake = input.down('Space') ? 1 : 0;
+  v.brake = 0;                                   // 手刹是 Space（主循环），S/↓ 是刹车（throttle < 0）
   v.handbrake = input.down('ShiftLeft', 'ShiftRight');
 }
 

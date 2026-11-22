@@ -24,6 +24,10 @@
     var ctx = null;              // 全局唯一的 AudioContext
     var masterGain = null;       // 总线
     var sfxBus = null;           // 音效总线
+    /* sfxAt 的空间化：4 个 panner 轮转，够短的枪声错开，且不会每发都新建节点 */
+    var sfxPanner = null;        // 当前这一发临时挂上的 panner
+    var panPool = null;
+    var panIdx = 0;
     var musicBus = null;         // 音乐（电台）总线
     var comp = null;             // 总线限幅，防止叠加削波
     var noiseBuf = null;         // 复用的白噪声缓冲（2 秒）
@@ -222,7 +226,7 @@
         g.gain.linearRampToValueAtTime(peak, time + attack);
         g.gain.exponentialRampToValueAtTime(0.0001, time + dur);
         osc.connect(g);
-        g.connect(opts.dest || sfxBus);
+        g.connect(opts.dest || sfxPanner || sfxBus);
         osc.start(time);
         osc.stop(time + dur + 0.02);
         onEnd(osc, [osc, g]);
@@ -251,7 +255,7 @@
         g.gain.exponentialRampToValueAtTime(0.0001, time + dur);
         src.connect(filt);
         filt.connect(g);
-        g.connect(opts.dest || sfxBus);
+        g.connect(opts.dest || sfxPanner || sfxBus);
         src.start(time);
         src.stop(time + dur + 0.02);
         onEnd(src, [src, filt, g]);
@@ -408,6 +412,77 @@
         } catch (e) {
             /* 单个音效异常不应影响游戏主循环 */
         }
+    }
+
+    /** 轮转拿一个 panner（没有 StereoPanner 时返回 null，退化为单声道） */
+    function panNodeFor(pan) {
+        if (typeof ctx.createStereoPanner !== 'function') { return null; }
+        if (!panPool) {
+            panPool = [];
+            for (var i = 0; i < 4; i++) {
+                var pn = ctx.createStereoPanner();
+                pn.connect(sfxBus);
+                panPool.push(pn);
+            }
+        }
+        var node = panPool[panIdx++ % panPool.length];
+        node.pan.value = Math.max(-1, Math.min(1, pan || 0));
+        return node;
+    }
+
+    /**
+     * 世界坐标处的音效：90 米外不播，音量按 (1 - d/90)^1.6 衰减，
+     * 方位用相机右向量投影成 StereoPanner 的 pan。
+     * @param name SFX 键名
+     * @param x,z  世界坐标
+     * @param opts { volume }
+     */
+    function sfxAt(name, x, z, opts) {
+        if (!ctx) { return; }
+        var G = gameState();
+        var fn = SFX[name];
+        if (!fn) { return; }
+
+        /* 听者：优先用相机位置，没有相机就退回玩家位置 */
+        var cam = G && G.camera;
+        var lx, lz;
+        if (cam && cam.position) {
+            lx = cam.position.x; lz = cam.position.z;
+        } else if (G && G.player) {
+            lx = G.player.x; lz = G.player.z;
+        } else {
+            return;
+        }
+        var dx = x - lx, dz = z - lz;
+        var d = Math.sqrt(dx * dx + dz * dz);
+        if (d > 90) { return; }
+
+        var vol = opts && typeof opts.volume === 'number' ? clamp01(opts.volume) : 1;
+        vol *= Math.pow(1 - d / 90, 1.6);
+        if (vol <= 0.002) { return; }
+
+        /* 左右：相机右向量在水平面的投影（与警笛同一套算法） */
+        var lateral;
+        var inv = d > 0.001 ? 1 / d : 0;
+        if (cam && cam.matrixWorld) {
+            var e = cam.matrixWorld.elements;
+            lateral = dx * inv * e[0] + dz * inv * e[2];
+        } else if (G && G.player) {
+            var a = G.player.angle || 0;
+            lateral = dx * inv * -Math.sin(a) + dz * inv * Math.cos(a);
+        } else {
+            lateral = 0;
+        }
+        /* 远处的声源 pan 收窄，避免贴脸时左右乱跳 */
+        var width = 0.9 * Math.min(1, 40 / Math.max(6, d));
+
+        sfxPanner = panNodeFor(lateral * width);
+        try {
+            fn(ctx.currentTime, vol);
+        } catch (e) {
+            /* 单个音效异常不应影响游戏主循环 */
+        }
+        sfxPanner = null;
     }
 
     /* ============================================================
@@ -1807,6 +1882,7 @@
     NB.Audio = {
         init: init,
         sfx: sfx,
+        sfxAt: sfxAt,
         setEngine: setEngine,
         setSiren: setSiren,
         updateSiren: updateSiren,

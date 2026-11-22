@@ -346,10 +346,11 @@ function updateGunfire(dt, p, pressure) {
   }
 }
 
-/** 警察开枪 */
+/** 警察开枪（按世界坐标做距离衰减 / 左右定位） */
 function shootAtPlayer(car, player, dmg) {
   const Audio = window.NB?.Audio;
-  Audio?.sfx('shot');
+  if (Audio?.sfxAt) Audio.sfxAt('shot', car.x, car.z);
+  else Audio?.sfx('shot');
   const carY = car.y ?? heightAtWorld(car.x, car.z);
   const playerY = player.y ?? heightAtWorld(player.x, player.z);
   const from = { x: car.x, y: carY + 1.5, z: car.z };

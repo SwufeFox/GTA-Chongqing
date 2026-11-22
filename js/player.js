@@ -534,6 +534,8 @@ export function createPlayer() {
     alive: true,
     recoil: 0,
     punchTimer: 0,
+    stepDist: 0,        // 步行累计距离：跨过 0.42 米放一次脚步
+    lastDamageAt: -99,
   };
 
   group.userData.player = p;
@@ -832,6 +834,17 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
     p.y = damp(p.y, groundY, 16, dt);
     p.vy = 0;
     p.grounded = true;
+  }
+
+  /* 脚步：按「走过的距离」而不是动画相位触发，站定 / 滑行时不会连响 */
+  if (p.grounded && !p.inVehicle && p.speed > 0.12) {
+    p.stepDist = (p.stepDist || 0) + p.speed * dt;
+    if (p.stepDist >= 0.42) {
+      p.stepDist -= 0.42;
+      ctx?.audio?.sfx('footstep', { volume: clamp(p.speed / 8, 0.2, 1) });
+    }
+  } else if (p.stepDist) {
+    p.stepDist = 0;
   }
 
   // 朝向：举枪/持枪停顿维持瞄准，否则朝速度方向平滑转向

@@ -706,6 +706,8 @@ function startChapter(index) {
   const ch = CHAPTERS[index];
   if (!ch) { finishGame(); return; }
   G.chapterIndex = index;
+  // 第 3 单开始：锁定频率解除
+  if (index >= 2) G.radioUnlocked = true;
   G.mission = null;
   G.currentObjective = null;
   G.pendingChapter = null;
@@ -1357,7 +1359,13 @@ function bindUI() {
     }
 
     if (e.code === 'KeyQ' && G.mode === 'play') {
-      G.radioIndex = (G.radioIndex + 1) % RADIO_STATIONS.length;
+      /* 跳过还没解锁的电台（剧情进度解锁） */
+      let idx = G.radioIndex;
+      for (let i = 0; i < RADIO_STATIONS.length; i++) {
+        idx = (idx + 1) % RADIO_STATIONS.length;
+        if (!RADIO_STATIONS[idx].locked || G.radioUnlocked) break;
+      }
+      G.radioIndex = idx;
       const st = RADIO_STATIONS[G.radioIndex];
       if (player.inVehicle) Audio?.startRadio(G.radioIndex);
       showToast(st.name, player.inVehicle ? st.sub : '上车后收听');

@@ -531,7 +531,12 @@ const combatCtx = {
   onDeath: () => startWasted('wasted', '你被放倒了', '雾霭的巡逻车从你身边开过去，没有人下车。'),
 };
 
-G.onPlayerDamaged = (dmg) => damagePlayer(player, dmg, combatCtx);
+/* 伤害来源与命中点交给 damagePlayer：爆炸/撞车不吃无敌帧，AI 也知道该往哪反击 */
+G.onPlayerDamaged = (dmg, src, hx, hz) => {
+  combatCtx.hitX = hx;
+  combatCtx.hitZ = hz;
+  damagePlayer(player, dmg, combatCtx, src);
+};
 G.onReachMarker = (ch) => onReachMarker(ch);
 G.onNpcKilled = (npc) => {
   if (Math.random() < 0.7) dropCash(npc.x, npc.z, 20 + Math.floor(Math.random() * 65));
@@ -1332,7 +1337,7 @@ function bindUI() {
           player.vx = Math.cos(a) * v.speed * 0.55;
           player.vz = Math.sin(a) * v.speed * 0.55;
           G.camShake = Math.max(G.camShake || 0, 0.35);
-          damagePlayer(player, 8, combatCtx);
+          damagePlayer(player, 8, combatCtx, 'crash');
         } else {
           player.vx = player.vz = 0;
         }

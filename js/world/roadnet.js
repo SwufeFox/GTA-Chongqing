@@ -7,7 +7,7 @@
    ============================================================ */
 
 import { MAP_W, MAP_H, CELL } from '../mapdata.js';
-import { LANE_OFFSET } from './streets.js';
+import { LANE_OFFSET, ASPHALT_HALF } from './streets.js';
 
 /** 单个路口的红绿灯周期（秒）与绿灯时长 */
 const CYCLE_S = 14;
@@ -16,6 +16,92 @@ const GREEN_S = 6;
 const MAX_ROUTE_SEGMENTS = 24;
 /** 最近节点空间哈希的格子边长（米） */
 const HASH_CELL = 60;
+/** 车道在路口端缩回的米数：正好让出半个路口，转弯弧才有切线空间 */
+const JUNCTION_CUT = ASPHALT_HALF;
+/** 连接段圆弧一段最多扫过的弧度（30°）：弦长 ≈ 1.8 m，跟车够平滑 */
+const ARC_STEP = Math.PI / 6;
+const TAU = Math.PI * 2;
+
+/**
+ * 生成一条连接段的中线折线：从 link.ax/az（进口车道终点）到 link.bx/bz
+ * （出口车道起点），两端分别与 `hIn` / `hOut` 相切。
+ *
+ * 做法：圆心取「过两端点且垂直端部切向」的两条直线的交点 —— 这样弧在两端
+ * 都与车道中线相切，车按切线开进去就是顺的。两条切向近似平行时：
+ *   · 同向 → 直行，直接用一条直线；
+ *   · 反向 → 掉头，圆心取两端点中点，半径取半个弦长（= 车道间距的一半）。
+ *
+ * 结果写回 link：pts（折线）/ cum（累计弧长）/ length / radius / angle。
+ */
+function buildLinkPath(link) {
+  const ax = link.ax, az = link.az, bx = link.bx, bz = link.bz;
+  const dx = bx - ax, dz = bz - az;
+  const gap = Math.hypot(dx, dz) || 1e-6;
+  const hIn = link.angle;
+  const hOut = link.next.angle;
+  const d0x = Math.cos(hIn), d0z = Math.sin(hIn);
+  const d1x = Math.cos(hOut), d1z = Math.sin(hOut);
+  const cross = d0x * d1z - d0z * d1x;
+  const dot = d0x * d1x + d0z * d1z;
+
+  const setStraight = (h) => {
+    link.pts = new Float32Array([ax, az, bx, bz]);
+    link.cum = new Float32Array([0, gap]);
+    link.length = gap;
+    link.radius = Infinity;
+    link.angle = h;
+  };
+
+  // 直行：两端切向一致，一条直线穿过路口
+  if (Math.abs(cross) < 1e-3 && dot > 0) { setStraight(hOut); return; }
+
+  let cx, cz, r;
+  if (Math.abs(cross) < 1e-3) {
+    // 掉头：圆心在两端点中点，半径 = 半个弦长
+    cx = (ax + bx) * 0.5; cz = (az + bz) * 0.5;
+    r = gap * 0.5;
+  } else {
+    // 圆心 = 两条端部法线的交点（左转 / 右转取同一侧，符号由叉积定）
+    const side = cross > 0 ? 1 : -1;
+    const n0x = -d0z * side, n0z = d0x * side;
+    const n1x = -d1z * side, n1z = d1x * side;
+    const den = n0x * n1z - n0z * n1x;
+    if (Math.abs(den) < 1e-6) { setStraight(hOut); return; }
+    const s = ((bx - ax) * n1z - (bz - az) * n1x) / den;
+    cx = ax + n0x * s; cz = az + n0z * s;
+    r = Math.abs(s);
+    if (!(r > 0.5) || r > 60) { setStraight(hOut); return; }   // 退化几何：直弦兜底
+  }
+
+  const a0 = Math.atan2(az - cz, ax - cx);
+  const a1 = Math.atan2(bz - cz, bx - cx);
+  /* 扫过方向取「起点切向正好等于 hIn」的那一侧：
+     逆时针切向 = (-sin a0, cos a0)，顺时针 = (sin a0, -cos a0)。 */
+  const ccw = -Math.sin(a0) * d0x + Math.cos(a0) * d0z >= 0;
+  let sweep = a1 - a0;
+  if (ccw) { while (sweep < 0) sweep += TAU; }
+  else { while (sweep > 0) sweep -= TAU; }
+
+  const n = Math.max(1, Math.ceil(Math.abs(sweep) / ARC_STEP));
+  const pts = new Float32Array((n + 1) * 2);
+  const cum = new Float32Array(n + 1);
+  pts[0] = ax; pts[1] = az;
+  let total = 0;
+  for (let i = 1; i <= n; i++) {
+    const th = a0 + sweep * (i / n);
+    // 末点钉在出口车道起点上，避免浮点误差留下几毫米的缝
+    const px = i === n ? bx : cx + Math.cos(th) * r;
+    const pz = i === n ? bz : cz + Math.sin(th) * r;
+    pts[i * 2] = px; pts[i * 2 + 1] = pz;
+    total += Math.hypot(px - pts[i * 2 - 2], pz - pts[i * 2 - 1]);
+    cum[i] = total;
+  }
+  link.pts = pts;
+  link.cum = cum;
+  link.length = total;
+  link.radius = r;
+  link.angle = hIn;
+}
 
 /**
  * 构建路网。
@@ -111,7 +197,10 @@ export function buildRoadNetwork(map) {
 
   /* ---------- 车道：每条路段两个方向，各自靠右 ---------- */
   // lane = { seg, dir, ax, az, bx, bz, angle, length }
-  // 起点/终点都是「路口内的减速位置」，所以车道两端各回退半个路口。
+  /* 两端各从节点中心缩回 JUNCTION_CUT（= 沥青半宽），也就是车道停在
+     「路口边线」上。缩回之前车道一直顶到节点中心，转弯的连接段只能是一条
+     横穿路口的斜线（90° 弯是与两条车道都成 45° 的弦），掉头更是和两条车道
+     都垂直的直线 —— 车必须原地转 90° 才上得去，实测被甩到 4~14 m 外。 */
   const lanes = [];
   for (const seg of segments) {
     for (const dir of [1, -1]) {
@@ -119,24 +208,34 @@ export function buildRoadNetwork(map) {
       const b = nodes[dir > 0 ? seg.to : seg.from];
       const ox = seg.lx * LANE_OFFSET * dir;
       const oz = seg.lz * LANE_OFFSET * dir;
+      const ux = (b.x - a.x) / seg.length, uz = (b.z - a.z) / seg.length;
+      // 断头路（1 度节点）不缩：掉头弧要用满路端，缩了就没地方转了
+      const cutA = a.deg >= 2 ? JUNCTION_CUT : 0;
+      const cutB = b.deg >= 2 ? JUNCTION_CUT : 0;
+      const toNode = dir > 0 ? seg.to : seg.from;
       lanes.push({
         id: lanes.length,
         seg, dir,
-        ax: a.x + ox, az: a.z + oz,
-        bx: b.x + ox, bz: b.z + oz,
+        ax: a.x + ox + ux * cutA, az: a.z + oz + uz * cutA,
+        bx: b.x + ox - ux * cutB, bz: b.z + oz - uz * cutB,
         angle: Math.atan2(b.z - a.z, b.x - a.x),
-        length: seg.length,
+        length: seg.length - cutA - cutB,
         from: dir > 0 ? seg.from : seg.to,
-        to: dir > 0 ? seg.to : seg.from,
+        to: toNode,
+        /* 开进死胡同（1 度节点）的车道：尽头只能掉头，交通车不该往里开 */
+        spur: nodes[toNode].deg <= 1,
       });
     }
   }
 
   /* ---------- 路口连接段：把进口车道接到出口车道 ----------
-     正交路网里两条垂直车道在路口内不相交（端点各差 2.5 m），
-     车如果直接从一条车道的中线跳到另一条，必然切角（实测峰值 2.5 m）。
-     这里给每一对「能接上的进口 / 出口」生成一段路口内的连接线 ——
-     它就是车在路口里真正该走的那条弧弦，既用来转向，也计入车道距离。 */
+     每条「进口车道 × 可行出口」生成一条连接线，按两条端部切向做成圆弧：
+       直行 → 直线（长度 = 2×JUNCTION_CUT，正好穿过路口）；
+       90° 弯 → 半径 JUNCTION_CUT − LANE_OFFSET = 3.5 m 的四分之一圆；
+       掉头 → 半径 LANE_OFFSET = 2.5 m 的半圆，甩向断头那一侧。
+     圆弧按 ≤30° 一段采样成折线，每段都进 laneDistance() 的查询表 ——
+     车跟着折线开，「离车道多远」量到的就是它和自己那条线的距离，而不是
+     横穿路口的弦。 */
   const laneNext = lanes.map(() => []);
   const links = [];
   {
@@ -150,17 +249,9 @@ export function buildRoadNetwork(map) {
       const node = nodes[lane.to];
       const outs = byFromNode.get(lane.to) || [];
       for (const out of outs) {
-        /* 同一条路段的反方向 = 掉头：只在断头 / 端点路口才允许，
-           而且必须给一条连接线 —— 两条反向车道的中线在路的两侧，
-           相差 2×LANE_OFFSET，没有连接线时车会横着「平移」过去。 */
+        /* 同一条路段的反方向 = 掉头：只在断头 / 端点路口才允许。 */
         const uTurn = out.seg === lane.seg;
         if (uTurn && node.deg > 1) continue;
-        const dx = out.bx - out.ax, dz = out.bz - out.az;
-        const len = Math.hypot(dx, dz) || 1;
-        /* 连接段：从进口车道终点到出口车道起点。
-           直行时两点几乎重合（<0.2 m）→ 不需要连接段，直接接出口车道。 */
-        const gapX = out.ax - lane.bx, gapZ = out.az - lane.bz;
-        const gap = Math.hypot(gapX, gapZ);
         const link = {
           id: lanes.length + links.length,
           isLink: true,
@@ -168,16 +259,23 @@ export function buildRoadNetwork(map) {
           dir: out.dir,
           ax: lane.bx, az: lane.bz,
           bx: out.ax, bz: out.az,
-          angle: Math.atan2(out.bz - out.az, out.bx - out.ax) || Math.atan2(dz, dx),
-          length: gap,
+          angle: lane.angle,
           from: lane.to,
           to: out.to,
           node,
-          gap,
+          gap: Math.hypot(out.ax - lane.bx, out.az - lane.bz),
           uTurn,
+          /* 掉头连接段只是几何兜底：交通车不该主动往里开（见 planTrip）。 */
+          noTraffic: uTurn,
+          next: out,
+          pts: null,                       // 折线（x0,z0,x1,z1,…）
+          cum: null,                       // 折线上每个折点的累计弧长
+          length: 0,
+          radius: Infinity,
         };
-        if (gap > 0.2) { links.push(link); laneNext[lane.id].push(link); link.next = out; }
-        else laneNext[lane.id].push(out);
+        buildLinkPath(link);
+        links.push(link);
+        laneNext[lane.id].push(link);
       }
     }
   }
@@ -225,16 +323,36 @@ export function buildRoadNetwork(map) {
     return best;
   }
 
-  // 车道 + 路口连接段都在里面：车在路口里走的也是「车道」
+  // 车道 + 路口连接段都在里面：车在路口里走的也是「车道」。
+  // 连接段是折线，按「小段」进查询表；segOwner 记每小段属于哪条车道，
+  // laneFor() 仍然只返回车道对象本身。
   const allLanes = lanes.concat(links);
   const LANE_STRIDE = 5;
-  const laneData = new Float32Array(allLanes.length * LANE_STRIDE);
-  for (let i = 0; i < allLanes.length; i++) {
-    const l = allLanes[i];
-    const o = i * LANE_STRIDE;
-    laneData[o] = l.ax; laneData[o + 1] = l.az;
-    laneData[o + 2] = l.bx; laneData[o + 3] = l.bz;
-    laneData[o + 4] = l.angle;
+  let segCount = lanes.length;
+  for (const l of links) segCount += l.pts.length / 2 - 1;
+  const laneData = new Float32Array(segCount * LANE_STRIDE);
+  const segOwner = new Int32Array(segCount);
+  {
+    let i = 0;
+    for (const l of lanes) {
+      const o = i * LANE_STRIDE;
+      laneData[o] = l.ax; laneData[o + 1] = l.az;
+      laneData[o + 2] = l.bx; laneData[o + 3] = l.bz;
+      laneData[o + 4] = l.angle;
+      segOwner[i++] = l.id;
+    }
+    for (const l of links) {
+      const pts = l.pts;
+      for (let k = 0; k + 3 < pts.length; k += 2) {
+        const ax2 = pts[k], az2 = pts[k + 1];
+        const bx2 = pts[k + 2], bz2 = pts[k + 3];
+        const o = i * LANE_STRIDE;
+        laneData[o] = ax2; laneData[o + 1] = az2;
+        laneData[o + 2] = bx2; laneData[o + 3] = bz2;
+        laneData[o + 4] = Math.atan2(bz2 - az2, bx2 - ax2);
+        segOwner[i++] = l.id;
+      }
+    }
   }
 
   /** 点到最近车道中线的距离（米）。热路径专用：零分配。 */
@@ -251,6 +369,51 @@ export function buildRoadNetwork(map) {
       if (d < best) best = d;
     }
     return best === Infinity ? Infinity : Math.sqrt(best);
+  }
+
+  /* laneProject() 的复用结果：车在车道上的投影（零分配） */
+  const projHit = { t: 0, off: 0, x: 0, z: 0, ux: 1, uz: 0 };
+  /**
+   * 把 (x,z) 投到车道上。t = 沿线归一化弧长（0=入口，1=出口），
+   * off = 有符号横向偏移（右正左负），ux/uz = 所在那一小段的行进方向。
+   * 连接段是折线，逐段取最近；直车道就一段。
+   */
+  function laneProject(lane, x, z) {
+    const pts = lane.pts;
+    if (!pts) {
+      const dx = lane.bx - lane.ax, dz = lane.bz - lane.az;
+      const l2 = dx * dx + dz * dz;
+      const raw = l2 > 1e-9 ? ((x - lane.ax) * dx + (z - lane.az) * dz) / l2 : 0;
+      const t = raw < 0 ? 0 : raw > 1 ? 1 : raw;
+      const len = Math.sqrt(l2) || 1;
+      projHit.ux = dx / len; projHit.uz = dz / len;
+      projHit.t = raw;                     // 不夹：越界要靠它判断（>1 已冲过出口）
+      projHit.x = lane.ax + dx * t;
+      projHit.z = lane.az + dz * t;
+      projHit.off = -(x - lane.ax) * projHit.uz + (z - lane.az) * projHit.ux;
+      return projHit;
+    }
+    let best = Infinity;
+    const cum = lane.cum;
+    for (let k = 0; k + 3 < pts.length; k += 2) {
+      const ax = pts[k], az = pts[k + 1];
+      const dx = pts[k + 2] - ax, dz = pts[k + 3] - az;
+      const l2 = dx * dx + dz * dz;
+      const raw = l2 > 1e-9 ? ((x - ax) * dx + (z - az) * dz) / l2 : 0;
+      const t = raw < 0 ? 0 : raw > 1 ? 1 : raw;
+      const px = x - (ax + dx * t), pz = z - (az + dz * t);
+      const d = px * px + pz * pz;
+      if (d < best) {
+        best = d;
+        const len = Math.sqrt(l2) || 1;
+        projHit.ux = dx / len; projHit.uz = dz / len;
+        projHit.t = lane.length > 1e-6 ? (cum[k >> 1] + len * raw) / lane.length : 0;
+        projHit.x = ax + dx * t;
+        projHit.z = az + dz * t;
+        projHit.off = -(x - ax) * (dz / len) + (z - az) * (dx / len);
+      }
+    }
+    return projHit;
   }
 
   // laneFor() 的复用结果（避免每帧为采样分配对象）
@@ -274,10 +437,11 @@ export function buildRoadNetwork(map) {
       t = t < 0 ? 0 : t > 1 ? 1 : t;
       const px = x - (ax + dx * t), pz = z - (az + dz * t);
       let d = px * px + pz * pz;
-      if (i === exclude) d = Infinity;      // allLanes[i].id === i，直接比下标
+      const owner = segOwner[i];
+      if (owner === exclude) d = Infinity;
       // lanesOnly：只考虑真正的车道（不含路口连接段）。上车 / 重投用这个，
       // 否则车会认领一条连接段，而连接段在 laneNext 里没有出口，直接卡死。
-      if (lanesOnly && i >= lanes.length) d = Infinity;
+      if (lanesOnly && owner >= lanes.length) d = Infinity;
       if (hasHeading) {
         const len = Math.sqrt(l2) || 1;
         if ((dx * hx + dz * hz) / len < 0.2) d *= 9;      // 反向车道：重罚而不是直接排除
@@ -285,7 +449,7 @@ export function buildRoadNetwork(map) {
       if (d < best) { best = d; bi = i; bt = t; }
     }
     if (bi < 0) { laneHit.lane = null; laneHit.dist = Infinity; return laneHit; }
-    const lane = allLanes[bi];
+    const lane = allLanes[segOwner[bi]];
     const o = bi * LANE_STRIDE;
     laneHit.lane = lane;
     laneHit.t = bt;
@@ -394,11 +558,12 @@ export function buildRoadNetwork(map) {
   }
 
   /* ---------- 车道查询：扁平 Float32Array，无逐帧分配 ---------- */
-  // 车道中线端点烘进一个 Float32Array（每条车道 5 个数：ax, az, bx, bz, angle）。
-  // laneDistance() 只读它，返回距离；laneFor() 额外写回模块级结果对象。
+  // 车道中线（连接段按折线拆成小段）都烘进一个 Float32Array（每段 5 个数：
+  // ax, az, bx, bz, angle）。laneDistance() 只读它；laneFor() / laneProject()
+  // 额外写回模块级结果对象。
   return {
     nodes, segments, lanes, links, laneNext, adj,
-    nearestNode, nearestLane, laneFor, laneDistance,
+    nearestNode, nearestLane, laneFor, laneDistance, laneProject,
     route, randomTrip, randomLane, isGreen,
     halfW, halfH,
   };

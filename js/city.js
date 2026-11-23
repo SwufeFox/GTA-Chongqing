@@ -3666,6 +3666,8 @@ export function buildCity(scene, map, opts = {}) {
         return m;
     }
 
+    const shadowCasterMeshes = [];
+
     function addChunkMeshes(chunks, geometryFrom, material, name, castShadow, receiveShadow) {
         const meshes = [];
         for (const [key, source] of chunks) {
@@ -3673,7 +3675,12 @@ export function buildCity(scene, map, opts = {}) {
             if (!geometry) continue;
             // 无法定位的几何仍走原来的单网格路径。
             const suffix = key === null ? '' : `#${key % CHUNK_COLS},${Math.floor(key / CHUNK_COLS)}`;
-            meshes.push(addMesh(geometry, material, name + suffix, castShadow, receiveShadow));
+            const m = addMesh(geometry, material, name + suffix, castShadow, receiveShadow);
+            if (m && key !== null) {
+                m.userData.chunkKey = key;
+                if (castShadow) shadowCasterMeshes.push(m);
+            }
+            meshes.push(m);
         }
         return meshes;
     }
@@ -3768,29 +3775,45 @@ export function buildCity(scene, map, opts = {}) {
     // 世界不动时（站桩看夜景/等雨停）阴影贴图完全不重渲染。
     const SHADOW_MOVE_SQ = 8 * 8;
     const SHADOW_ANGLE_COS = Math.cos(0.02);
+    // 阴影投射范围：超过这个距离的静态块不再进阴影 pass（接收阴影保持不变）
+    const SHADOW_CASTER_RANGE = 160;
+    const SHADOW_CASTER_RANGE_SQ = SHADOW_CASTER_RANGE * SHADOW_CASTER_RANGE;
     const _lastShadowFocus = new THREE.Vector3(Infinity, Infinity, Infinity);
     const _lastShadowDir = new THREE.Vector3(0, 1, 0);
     let shadowDirty = true;
 
-    function markShadowDirty() { shadowDirty = true; }
+    // 昼夜状态只在时刻/停电/画质真的变化时重算（见 update）。
+    let _lastDaylightTime = NaN;
+    let _lastDaylightMix = NaN;
+    let daylightDirty = true;
 
-    function applyDaylight(t) {
-        const k = sampleDay(t);
-        const gridPow = 1 - blackoutMix * 0.92;
-        state.neon = k.neon;
-        state.stars = k.stars;
+    /**
+     * 按块中心到玩家的最近距离裁决 castShadow。
+     * 块是 900 m 见方，所以用块 AABB 的最近点：包含玩家所在位置的块永远保留。
+     */
+    function updateShadowCasterDistance() {
+        const fx = focus.x, fz = focus.z;
+        for (let i = 0; i < shadowCasterMeshes.length; i++) {
+            const m = shadowCasterMeshes[i];
+            const key = m.userData.chunkKey;
+            const cx = key % CHUNK_COLS;
+            const cz = (key / CHUNK_COLS) | 0;
+            const x0 = -MAP_W * CELL / 2 + cx * CHUNK_SIZE;
+            const z0 = -MAP_H * CELL / 2 + cz * CHUNK_SIZE;
+            const dx = Math.max(x0 - fx, 0, fx - (x0 + CHUNK_SIZE));
+            const dz = Math.max(z0 - fz, 0, fz - (z0 + CHUNK_SIZE));
+            m.castShadow = dx * dx + dz * dz <= SHADOW_CASTER_RANGE_SQ;
+        }
+    }
 
+    /** 便宜的一半：太阳/阴影相机跟随玩家 + 8 m 位移触发的阴影重算。 */
+    function updateSunFollow(t) {
         sunDirection(t, _dir);
         const fy = focus.y || 0;
         sun.position.set(focus.x + _dir.x * 150, fy + Math.max(45, _dir.y * 170), focus.z + _dir.z * 150);
         sun.target.position.set(focus.x, fy, focus.z);
         sun.target.updateMatrixWorld();
-        _sunColor.setHex(k.sunCol);
-        sun.color.copy(_sunColor);
-        sun.intensity = k.sun * (1 - blackoutMix * 0.35);
-        // 夜里没有方向光，不要再渲染阴影贴图
-        const wantShadow = dayShadowOk && k.sun > 1.2;
-        if (sun.castShadow !== wantShadow) sun.castShadow = wantShadow;
+        sunSprite.position.set(focus.x + _dir.x * 1900, Math.max(60, _dir.y * 1900), focus.z + _dir.z * 1900);
 
         // autoUpdate 已关：仅在玩家真的移动 / 太阳方向真的转了时重算
         const fdx = focus.x - _lastShadowFocus.x;
@@ -3803,9 +3826,41 @@ export function buildCity(scene, map, opts = {}) {
             _lastShadowDir.copy(_dir);
             shadowDirty = true;
         }
-        if (wantShadow && shadowDirty) {
-            sun.shadow.needsUpdate = true;
-            shadowDirty = false;
+        markShadowUpdate();
+    }
+
+    function markShadowUpdate() {
+        if (!sun.castShadow || !shadowDirty) return;
+        updateShadowCasterDistance();
+        sun.shadow.needsUpdate = true;
+        shadowDirty = false;
+    }
+
+    /** 一次性应用全部昼夜材质 + 阴影状态（时刻/停电/画质变化时调用）。 */
+    function applyDaylightNow() {
+        updateSunFollow(curTime);
+        applyDaylight(curTime);
+        _lastDaylightTime = curTime;
+        _lastDaylightMix = blackoutMix;
+        daylightDirty = false;
+        markShadowUpdate();
+    }
+
+    function applyDaylight(t) {
+        const k = sampleDay(t);
+        const gridPow = 1 - blackoutMix * 0.92;
+        state.neon = k.neon;
+        state.stars = k.stars;
+
+        _sunColor.setHex(k.sunCol);
+        sun.color.copy(_sunColor);
+        sun.intensity = k.sun * (1 - blackoutMix * 0.35);
+        // 夜里没有方向光，不要再渲染阴影贴图
+        const wantShadow = dayShadowOk && k.sun > 1.2;
+        if (sun.castShadow !== wantShadow) {
+            sun.castShadow = wantShadow;
+            // 从「不投影」切回「投影」时必须重算一次，否则贴图是上一个太阳角度
+            if (wantShadow) shadowDirty = true;
         }
 
         hemi.color.setHex(k.hemiSky);
@@ -3851,17 +3906,16 @@ export function buildCity(scene, map, opts = {}) {
         const lampC = lampTint;
         matLamp.color.setRGB(lampC.r * lampK, lampC.g * lampK, lampC.b * lampK);
 
-        // 星空 / 日月
+        // 星空 / 日月（位置由 updateSunFollow 逐帧跟随，这里只改外观）
         starMat.opacity = k.stars * 0.9;
         stars.visible = k.stars > 0.02;
-        sunSprite.position.set(focus.x + _dir.x * 1900, Math.max(60, _dir.y * 1900), focus.z + _dir.z * 1900);
         const warm = clamp(1 - Math.abs(t - 12) / 8, 0, 1);
         sunSpriteMat.color.setRGB(1, 0.85 + 0.12 * (1 - warm), 0.55 + 0.4 * (1 - warm));
         sunSpriteMat.opacity = clamp(0.35 + 0.65 * (1 - k.stars), 0, 1);
         sunSprite.scale.setScalar(280 + 120 * (1 - k.stars));
     }
 
-    applyDaylight(curTime);
+    applyDaylightNow();
 
     /* ---------------- 质量设置 ---------------- */
 
@@ -3882,7 +3936,7 @@ export function buildCity(scene, map, opts = {}) {
             const size = q >= 2 ? 2048 : 1024;
             if (sun.shadow.mapSize.x !== size) sun.shadow.mapSize.set(size, size);
         }
-        applyDaylight(curTime);
+        applyDaylightNow();
         for (const m of detailMeshes) m.visible = q >= 1;
         stars.visible = q >= 1 && state.stars > 0.02;
         for (const g of extra.glowOverlays) g.visible = q >= 1;
@@ -3915,7 +3969,18 @@ export function buildCity(scene, map, opts = {}) {
             focus.y = playerPos.y ?? 0;
             focus.z = playerPos.z;
         }
-        applyDaylight(curTime);
+        // 昼夜材质重算只在时刻推进 ≥0.01 小时（24 分钟一昼夜 ≈ 0.6 s）、
+        // 停电过渡或画质切换时执行；其余时候只做天空/星空的跟随。
+        if (daylightDirty ||
+            Math.abs(curTime - _lastDaylightTime) >= 0.01 ||
+            Math.abs(blackoutMix - _lastDaylightMix) >= 0.002) {
+            applyDaylightNow();
+        } else {
+            // 玩家移动 > 8 m 时阴影盒与日月位置才需要跟上
+            const dxf = focus.x - _lastShadowFocus.x;
+            const dzf = focus.z - _lastShadowFocus.z;
+            if (dxf * dxf + dzf * dzf > SHADOW_MOVE_SQ) updateSunFollow(curTime);
+        }
         // 海面法线缓慢流动
         if (waterNormal.offset) {
             waterNormal.offset.x = (clock * 0.012) % 1;

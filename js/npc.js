@@ -1052,16 +1052,6 @@ export function updatePeds(dt, ctx) {
     }
     if (ped.state === 'flee' && ped.panicActive) spreadPanic(ped);
 
-  if (!G.vehicles) return;
-  for (let i = 0; i < G.vehicles.length; i++) {
-    const v = G.vehicles[i];
-    if (!v || v.destroyed) continue;
-    if (Math.abs((v.y ?? 0) - (ped.y ?? 0)) > 2.0) continue;
-    const h = circleVsOBB(ped.x, ped.z, ped.radius, v.x, v.z, v.spec.len * 0.5, v.spec.wid * 0.5, v.angle);
-    if (h) { ped.x += h.nx * h.depth; ped.z += h.nz * h.depth; }
-  }
-}
-
     // 守卫 / 徒步警员
     if (ped.isGuard && ped.guardPost) {
       if (ped.isCop) updateFootCop(ped, p, dt);

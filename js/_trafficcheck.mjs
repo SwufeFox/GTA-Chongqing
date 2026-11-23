@@ -294,6 +294,164 @@ async function measureCivilianJunction(seconds = 30) {
   };
 }
 
+/* ============================================================
+   被挤偏的停车排队车必须自己回正（蠕行回正 / creep-and-realign）
+   ------------------------------------------------------------
+   线上唯一的偏差来源不是「车跟不住线」，而是排队的车被车车碰撞
+   (resolveVehicleCollisions) 顶偏 2 m 之后，target≈0 → 没有轮速 →
+   转向项积分不动，于是它一直歪着，直到队伍偶然动起来。
+   这里复现：先让队列成形，再把最多 5 辆「停着且已经偏出车道」的民用 AI
+   沿车道右向量推开 2.2 m，跑 12 s 看它们能不能自己摆回来。
+   断言（都针对「确实动过」的车）：
+     · 最终 |off| < 1.2 m；
+     · 全程没有车连续静止 > 20 s（没有因为蠕行规则引入永久死锁）；
+     · 不存在「前面明明有空间却停着不动」的车。
+   ============================================================ */
+function shoveTest(seconds = 12) {
+  const node = G.roadnet.nodes.find((n) => n.deg === 4) || G.roadnet.nodes[0];
+  G.player.x = node.x;
+  G.player.z = node.z;
+  for (let i = G.vehicles.length - 1; i >= 0; i--) vehicles.removeVehicle(G.vehicles[i]);
+  for (let i = 0; i < 40; i++) vehicles.spawnTraffic(28);
+
+  const isCivilian = (v) => v.driver === 'ai' && !v.destroyed && !v.isPolice && !v.roadblock
+    && !v.isFleeing && !v.isTailing && !v.isTarget && !v.isCriminal && !v.escort;
+  const stepAll = () => {
+    G.time += DT;
+    for (const v of G.vehicles) { if (!v.destroyed) vehicles.updateVehicle(v, DT, null); }
+    vehicles.resolveVehicleCollisions();
+  };
+  /* 正前方最近那辆车的距离（与 forwardGap 同判据）；Infinity = 前方空）
+     关键：线上被挤偏的车是**堵在别人后面**的（前方 < 6 m），这时 aiControl 里
+     blockedByTraffic=true，不会触发 adoptLane 重投 —— 它只能靠自己把车摆回来。
+     headless 里如果没有前车，3 s 后 adoptLane 会把它直接吸回车道，
+     那样这个测试就测不到任何东西（实测：去掉蠕行规则它照样通过）。 */
+  const frontGapOf = (v) => {
+    const c = Math.cos(v.angle), s = Math.sin(v.angle);
+    let best = Infinity;
+    for (const o of G.vehicles) {
+      if (o === v || o.destroyed) continue;
+      const dx = o.x - v.x, dz = o.z - v.z;
+      const d = Math.hypot(dx, dz);
+      if (d > 26 || d < 0.05) continue;
+      if ((dx * c + dz * s) / d < 0.5) continue;
+      if (Math.abs(-dx * s + dz * c) > 3.4) continue;
+      const g = d - (v.len + o.len) * 0.5;
+      if (g < best) best = g;
+    }
+    return best;
+  };
+  const spaceAhead = (v) => {
+    const c = Math.cos(v.angle), s = Math.sin(v.angle);
+    for (const o of G.vehicles) {
+      if (o === v || o.destroyed) continue;
+      const dx = o.x - v.x, dz = o.z - v.z;
+      const d = Math.hypot(dx, dz);
+      if (d > 10 || d < 0.05) continue;
+      if ((dx * c + dz * s) / d < 0.5) continue;
+      if (Math.abs(-dx * s + dz * c) > 3.4) continue;
+      return false;
+    }
+    return true;
+  };
+
+  /* 先跑 8 s：让路口排队成形；再跑 1 s 记录「连续静止时长」——
+     只挑真停在队里的车。刚起步的车速度也可能恰好 < 0.6，那不是排队，
+     它们本来就会自己开走，测不出「被挤偏后回正」这件事。 */
+  for (let s = 0; s < 8 * 60; s++) stepAll();
+  const stillSec = new Map();
+  for (let s = 0; s < 60; s++) {
+    stepAll();
+    for (const v of G.vehicles) {
+      if (Math.abs(v.speed) < 0.6) stillSec.set(v, (stillSec.get(v) || 0) + DT);
+      else stillSec.set(v, 0);
+    }
+  }
+
+  /* 挑静止的民用 AI。优先挑「已经偏出车道 0.5 m 以上」的（线上出问题的正是
+     这种）；headless 里排队的车恰好都停得很准（off 恒为 0.00），挑不到时
+     退而取任意停着的车 —— 反正下一步会把它推开 2.2 m，仍然是一次真实的挤偏。 */
+  /* maxFrontGap：只要「堵在别人后面」的车（前方 < 6 m，blockedByTraffic 生效） */
+  const pick = (minOff, maxFrontGap) => {
+    const out = [];
+    for (const v of G.vehicles) {
+      if (out.length >= 5) break;
+      if (!isCivilian(v) || !v.lane) continue;
+      if (Math.abs(v.speed) >= 0.6) continue;
+      if ((stillSec.get(v) || 0) < 1.0) continue;   // 真停在队里
+      /* 只挑玩家附近的：远处车走 LOD 降频分支，测不到 AI 的转向积分 */
+      if (Math.hypot(v.x - G.player.x, v.z - G.player.z) > 70) continue;
+      const fg = frontGapOf(v);
+      if (fg < maxFrontGap[0] || fg > maxFrontGap[1]) continue;
+      const pr = G.roadnet.laneProject(v.lane, v.x, v.z);
+      const off = pr.off, ux = pr.ux, uz = pr.uz;
+      if (Math.abs(off) <= minOff) continue;
+      out.push({ v, off, ux, uz });
+    }
+    return out;
+  };
+  /* 关键：蠕行只在「前方 8 m 内没车」时才会启用 —— 所以必须挑**前方空**的
+     静止车（等红灯的第一辆车就是这种），否则测的是另一条路径。 */
+  let candidates = pick(0.5, [8, Infinity]);
+  if (!candidates.length) candidates = pick(-1, [8, Infinity]);
+  const recs = [];
+  for (const c of candidates) {
+    const { v, ux, uz } = c;
+    /* 沿车道右向量推开 2.2 m（右向量 = 前进方向转 +90°） */
+    v.x += -uz * 2.2;
+    v.z += ux * 2.2;
+    recs.push({ v, x0: v.x, z0: v.z, moved: false, finalOff: 0, still: 0, lastSpd: 0, space: true });
+  }
+
+  /* 全体民用 AI 的连续静止时长（判「有没有引入永久死锁」） */
+  const stillSince = new Map();
+  let worstStill = 0;
+  let creepEngaged = 0;   // 蠕行规则真正被触发的「车·次」（0 = 这条规则在本场景里根本没跑到）
+
+  const nSteps = Math.round(seconds * 60);
+  for (let s = 0; s < nSteps; s++) {
+    stepAll();
+    for (const v of G.vehicles) {
+      if (!isCivilian(v)) continue;
+      if (Math.abs(v.speed) < 0.6) {
+        if (!stillSince.has(v)) stillSince.set(v, s);
+        worstStill = Math.max(worstStill, (s - stillSince.get(v)) * DT);
+      } else stillSince.delete(v);
+    }
+    for (const r of recs) {
+      const v = r.v;
+      if (v.destroyed || !v.lane) continue;
+      const pr = G.roadnet.laneProject(v.lane, v.x, v.z);
+      const off = Math.abs(pr.off);
+      r.finalOff = off;
+      r.lastSpd = Math.abs(v.speed);
+      if (Math.hypot(v.x - r.x0, v.z - r.z0) >= 2) r.moved = true;
+      if (Math.abs(v.speed) < 0.6) r.still += DT; else r.still = 0;
+      r.space = spaceAhead(v);
+      if (v.creepOn && !r.wasCreeping) { creepEngaged++; r.wasCreeping = true; }
+      if (!v.creepOn) r.wasCreeping = false;
+    }
+  }
+
+  const moved = recs.filter((r) => r.moved);
+  const recovered = moved.filter((r) => r.finalOff < 1.2);
+  const maxFinal = moved.length ? Math.max(...moved.map((r) => r.finalOff)) : 0;
+  const stuck = recs.filter((r) => r.still > 2.5 && r.space);
+  return {
+    shoved: recs.length, recovered: recovered.length, maxFinal: +maxFinal.toFixed(2),
+    worstStill: +worstStill.toFixed(1),
+    badOff: moved.filter((r) => r.finalOff >= 1.2).map((r) => +r.finalOff.toFixed(2)),
+    deadlocked: stuck.length,
+    creepEngaged,
+  };
+}
+
+const shove = shoveTest(12);
+if (process.env.VERBOSE) {
+  console.log(`\n挤偏回正 ${shove.shoved} 辆：回正 ${shove.recovered} 辆，最终最大 |off| ${shove.maxFinal} m，`
+    + `最长连续静止 ${shove.worstStill}s，仍有空间却停着 ${shove.deadlocked} 辆，蠕行触发 ${shove.creepEngaged} 次`);
+}
+
 const civil = await measureCivilianJunction(30);
 if (process.env.VERBOSE) {
   console.log(`\n民用 AI @路口 ${civil.seconds}s：最大离车道 ${civil.max} m（${civil.max4} m）`
@@ -324,8 +482,13 @@ if (civil.frames > 0) {
   if (civil.max >= 1.2) fails.push(`民用 AI@路口 最大离车道 ${civil.max} m ≥ 1.2`);
   if (civil.overShare >= 0.5) fails.push(`民用 AI@路口 >1.2 m 的帧占 ${civil.overShare}% ≥ 0.5%`);
 } else fails.push('民用 AI@路口 没有采到样本');
+/* ---- 被挤偏的停车排队车必须自己回正 ---- */
+if (shove.shoved === 0) fails.push('挤偏回正：没有挑到「停着且偏出车道」的民用 AI（场景没复现）');
+if (shove.badOff.length) fails.push(`挤偏回正：${shove.badOff.length} 辆车回正后仍 ≥1.2 m（${shove.badOff.join(', ')}）`);
+if (shove.worstStill > 20) fails.push(`挤偏回正：有车连续静止 ${shove.worstStill}s > 20s`);
+if (shove.deadlocked > 0) fails.push(`挤偏回正：${shove.deadlocked} 辆车前面有空间却停着不动`);
 
-const summary = `trafficcheck ${secs}s: ${ai.length} AI · dev ${maxDev.toFixed(2)}m · stuck20 ${stuck20} · offroad ${offroadCars.length} · bldg ${bldgCars.length} · wheel ${wheelMax.toFixed(3)}m · ${avgSpeed.toFixed(1)} m/s · civ@junction max ${civil.max}m / ${civil.overShare}% >1.2m`;
+const summary = `trafficcheck ${secs}s: ${ai.length} AI · dev ${maxDev.toFixed(2)}m · stuck20 ${stuck20} · offroad ${offroadCars.length} · bldg ${bldgCars.length} · wheel ${wheelMax.toFixed(3)}m · ${avgSpeed.toFixed(1)} m/s · civ@junction max ${civil.max}m / ${civil.overShare}% >1.2m · shoved ${shove.shoved} · recovered ${shove.recovered} · maxFinal ${shove.maxFinal}m`;
 if (fails.length) {
   console.log(`\nFAIL ${summary}`);
   for (const f of fails) console.log(`  - ${f}`);

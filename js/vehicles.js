@@ -2428,9 +2428,13 @@ function aiControl(v, dt, ctx) {
   /* ---- 路口：红灯停，转弯限速 ---- */
   // 连接段在路口里，路口的停止线已经开过了，不再看灯
   const endNode = lane.isLink ? null : net.nodes[lane.to];
+  /* 到红灯停止线还剩多少米（Infinity = 前方没有红灯，不受限制）。
+     下面「蠕行回正」要用它：红灯前 6 m 内绝不许蠕行进路口。 */
+  let redStopGap = Infinity;
   if (endNode && endNode.deg >= 3 && !net.isGreen(endNode, lane.seg.axis, G.time)) {
     // 车道已经缩到路口边线，停止线就是车道尽头，再留出车身半长
     const stopGap = remain - 1.2 - v.len * 0.5;
+    redStopGap = stopGap;
     /* 已经越过停止线就不要再刹了 —— 车头已经在路口里，停下来会挡住
        横向车流，也会把「车停路口中央」的样子做出来。让它先过去。 */
     if (stopGap > -1.0) {
@@ -2473,6 +2477,41 @@ function aiControl(v, dt, ctx) {
   if (gap < 14) target = Math.min(target, Math.max(0, (gap - 4) * 2.2));
 
   const cur = Math.abs(v.speed);
+
+  /* ---- 被挤偏的停车排队车：蠕行回正 ----
+     排队时 target≈0 → 没有轮速 → 转向项积分不动。被 resolveVehicleCollisions
+     顶偏 2 m 的车就会一直歪在车道外，直到队伍偶然动起来（线上实测 2.4 m）。
+     GTA 里被蹭歪的车会一边慢慢往前蹭一边把车头摆回来，这里照做：
+     满足条件的静止车以 1.6 m/s 蠕行，走同一套转向 + 横向回正。
+     进入条件：几乎停住、偏出 0.9 m 以上、前方 8 m 内没车（蠕行不会把跟车
+     距离压到 6 m 以内）、不在路口连接段里、红灯停止线前至少 6 m。
+     退出：回到 0.35 m 内、或任一条件不成立。每段最多连蹭 4 s，之后冷却 2 s。 */
+  const offAbs = Math.abs(proj.off);
+  const creepWant = offAbs > (v.creepOn ? 0.35 : 0.9);
+  const creepClear = gap > 8 && !lane.isLink
+    && (redStopGap === Infinity || redStopGap >= 6);
+  /* 「几乎停住」只是**进入**条件：一旦开始蠕行，车速自然会超过 0.6 m/s，
+     若把它当成持续条件，规则会在「刚起步就取消 → 刹停 → 再起步」之间抖动，
+     一米都挪不动（实测）。所以进入时要求 cur < 0.6，之后只看是否回正。 */
+  if (v.creepOn && (!creepWant || !creepClear)) {
+    v.creepOn = false;
+    v.creepT = 0;
+  } else if (!v.creepOn && creepWant && creepClear && cur < 0.6 && !(v.creepCool > 0)) {
+    v.creepOn = true;
+    v.creepT = 0;
+  }
+  if (v.creepOn) {
+    v.creepT = (v.creepT || 0) + dt;
+    if (v.creepT > 4) { v.creepOn = false; v.creepT = 0; v.creepCool = 2; }
+  } else if (v.creepCool > 0) {
+    v.creepCool = Math.max(0, v.creepCool - dt);
+  }
+  if (v.creepOn) {
+    target = Math.max(target, 1.6);
+    /* 蠕行回正必须全速仿真：降频（0.25 s 一步）时转向积分会把回正打成绕圈。 */
+    v.hot = true;
+  }
+
   if (target <= 0.25) {
     v.throttle = 0;
     v.brake = cur > 0.2 ? 0.9 : 0.6;
@@ -2489,7 +2528,8 @@ function aiControl(v, dt, ctx) {
      真卡住的判据是 3 s 内想走却一步没动，而且跟车距离还很大
      （几何卡死 / 贴着墙 / 路口互相顶住）。 */
   const blockedByTraffic = gap < 6;
-  if (cur < 0.4 && v.throttle > 0.5 && !blockedByTraffic) {
+  /* 正在蠕行回正的车不算「卡住」：它是有意慢慢挪，别触发 adoptLane 重投。 */
+  if (cur < 0.4 && v.throttle > 0.5 && !blockedByTraffic && !v.creepOn) {
     v.stuckTimer = (v.stuckTimer || 0) + dt;
     if (v.stuckTimer > 3) {
       v.stuckTimer = 0;

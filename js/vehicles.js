@@ -1336,7 +1336,10 @@ export function updateVehicle(v, dt, ctx) {
       if (d > FAR_LOD) {
         v.lodAcc += dt;
         if (v.lodAcc < 0.25) return;
-        dt = v.lodAcc;
+        /* 远处车攒够 0.25 s 才更新一次。但转向 / 转向速率是按 dt 积分的，
+           0.25 s 一步会把车甩出车道（实测远处车会漂到 14 m 外），
+           所以物理最多按 0.1 s 一步算，多出来的时间只用来推进状态机。 */
+        dt = Math.min(v.lodAcc, 0.1);
         v.lodAcc = 0;
       }
     }
@@ -1757,6 +1760,11 @@ function forwardGap(v) {
     if (dot < 0.5) continue;                    // 不在正前方
     const lateral = Math.abs(-dx * s + dz * c);
     if (lateral > 3.4) continue;                // 不同车道
+    /* 横穿 / 对向的车不当「前车」：它们在路口里挡住去路是暂时的，
+       按前车减速会让两个方向的队列互相刹死（实测会在路口永久锁死）。
+       只有同向行驶（车头夹角 < 60°）的才算前车。 */
+    const ocos = Math.cos(o.angle), osin = Math.sin(o.angle);
+    if (ocos * c + osin * s < 0.5) continue;
     const g = d - (v.len + o.len) * 0.5;
     if (g < gap) gap = g;
   }
@@ -1777,8 +1785,14 @@ function laneParam(lane, x, z) {
  * 给 AI 车重新选一条「起步车道」。
  * 车可能停在路口里、也可能刚生成，所以取最近车道并允许中途接入。
  */
-function adoptLane(v, net) {
-  const hit = net.laneFor(v.x, v.z);
+/**
+ * 重新把车接到车道上。
+ * excludeSelf=true 时禁止投回当前车道：车已经开过车道尽头（或被挤出去）
+ * 时，最近的车道往往就是那条已经开完的来路，投回去会「走完 → 重投 → 还是
+ * 它」无限循环，队列在路口原地堵死。
+ */
+function adoptLane(v, net, excludeSelf = false) {
+  const hit = net.laneFor(v.x, v.z, v.angle, excludeSelf && v.lane ? v.lane.id : null, true);
   if (!hit.lane) { v.lane = null; v.trip = null; return false; }
   v.lane = hit.lane;
   v.laneT = hit.t;
@@ -1794,6 +1808,18 @@ function adoptLane(v, net) {
 function planTrip(v, net) {
   const from = v.lane;
   if (!from) { v.trip = null; return; }
+  /* 断头路：进车道通往 1 度节点，没有别的出口 —— 只能掉头。
+     掉头不是瞬移：roadnet 给这一段生成了 U 形连接线，行程里走的是它，
+     否则两条反向车道中线相差 2×LANE_OFFSET，车会横着平移过去。 */
+  const endDeg = (net.nodes[from.to] || {}).deg || 0;
+  if (endDeg <= 1) {
+    const uLink = (net.laneNext[from.id] || []).find((l) => l.isLink && l.uTurn);
+    const uLane = uLink ? uLink.next
+      : net.lanes.find((l) => l.seg === from.seg && l.dir !== from.dir);
+    if (!uLane) { v.trip = null; return; }
+    v.trip = { route: [uLane], idx: 0, firstLink: uLink || null };
+    return;
+  }
   const want = 3 + Math.floor(rng() * 4);       // 3..6 段
   const route = [];
   let cur = from;
@@ -1803,9 +1829,11 @@ function planTrip(v, net) {
     // 偏好直行（cos 越大越可能），再加一点随机
     let best = null, bestScore = -Infinity;
     for (const o of options) {
-      const straight = Math.cos(angleDiff(o.angle, cur.angle));
+      const target = o.isLink ? o.next : o;
+      if (!target || target.isLink) continue;
+      const straight = Math.cos(angleDiff(target.angle, cur.angle));
       const score = straight * 1.6 + rng() * 1.1;
-      if (score > bestScore) { bestScore = score; best = o; }
+      if (score > bestScore) { bestScore = score; best = target; }
     }
     if (!best) break;
     route.push(best);
@@ -1821,27 +1849,81 @@ function planTrip(v, net) {
 function advanceTrip(v, net) {
   if (!v.lane) return adoptLane(v, net) ? v.lane : null;
   const p = laneParam(v.lane, v.x, v.z);
-  // 还没走完这条车道（留一点余量给路口内的投影越界）
-  if (p < 1.0) return v.lane;
-
-  if (!v.trip || v.trip.idx >= v.trip.route.length) planTrip(v, net);
-
-  if (v.trip && v.trip.idx < v.trip.route.length) {
-    const nextLane = v.trip.route[v.trip.idx++];
-    v.lane = nextLane;
-    // 新车道可能离车有几百米（行程是提前规划的），接管时要重新投影
-    if (laneParam(nextLane, v.x, v.z) < -0.02 || laneParam(nextLane, v.x, v.z) > 1.02) {
-      return adoptLane(v, net) ? v.lane : null;
+  /* 走到车道终点前 2%（30 m 车道上是 0.6 m；远处 AI 车按 0.25 s 降频更新，
+     一步能走好几米，必须提前换段，否则会冲过出口再回来找路），
+     或（被撞 / 堵车推到）退到起点之前 —— 两种情况都说明车已经不在自己的
+     车道上，必须重新接管，否则它会一直照着一条过期的中线开车。 */
+  if (p < -0.02 || p > 0.98) {
+    if (!v.trip || v.trip.idx >= v.trip.route.length) planTrip(v, net);
+    const nextLane = v.trip && v.trip.idx < v.trip.route.length ? v.trip.route[v.trip.idx] : null;
+    if (nextLane) {
+      /* 过路口要走连接段，不能从「A 车道的终点」直接跳到「B 车道的起点」：
+         两条互相垂直的车道中线在路口内相差 2.5 m 甚至 3.5 m，直接跳过去
+         就是切角（实测瞬时偏离 2.7 m）。连接段本身就是那条过渡线。 */
+      const link = (v.trip.firstLink && v.trip.firstLink.next === nextLane)
+        ? v.trip.firstLink
+        : (net.laneNext[v.lane.id] || []).find((l) => l.isLink && l.next === nextLane);
+      if (link) {
+        /* 连接段的起点就是本条车道的终点，车现在还没开到那里 ——
+           所以不要拿「投影参数」去卡它（卡不过就会退到 adoptLane，
+           被横向挪到 1.5 m 外的另一条车道）。直接接管这条过渡线。 */
+        v.trip.route[v.trip.idx] = link.next;
+        if (v.trip.firstLink === link) v.trip.firstLink = null;
+        v.lane = link;
+        return link;
+      }
+      const tp = laneParam(nextLane, v.x, v.z);
+      /* 没有连接段（直行）时两条车道首尾重合，横向偏差应当接近 0。
+         如果偏了 1 m 以上，说明车其实还没走到该换的位置 —— 这时候硬切
+         只会把它横着挪过去，先在本车道继续开，下一次再试。 */
+      const ndx = nextLane.bx - nextLane.ax, ndz = nextLane.bz - nextLane.az;
+      const nl = Math.hypot(ndx, ndz) || 1;
+      const lateral = Math.abs(-(v.x - nextLane.ax) * (ndz / nl) + (v.z - nextLane.az) * (ndx / nl));
+      if (tp >= -0.05 && tp <= 1.05 && lateral <= 1.0) {
+        v.trip.idx++;
+        v.lane = nextLane;
+        return nextLane;
+      }
     }
-    return nextLane;
+    /* 换不过去也不要把车横着挪到邻居车道上：只要还在本车道附近，
+       就继续沿它开到出口，下一次再换。真走丢了（>3.5 m）才重投。 */
+    if (p <= 1.15 && Math.abs(offOfLane(v)) <= 3.5) return v.lane;
+    return adoptLane(v, net, true) ? v.lane : null;
   }
-  return adoptLane(v, net) ? v.lane : null;
+  /* 偏离车道中线太远（被挤出去 / 卡在路口）：只有「确实有更近的车道」才重投。
+     无条件按位置重投会把车甩到更远的车道上去（实测来回跳、越开越偏），
+     所以要求新车道至少近 1 m。 */
+  const dx = v.lane.bx - v.lane.ax, dz = v.lane.bz - v.lane.az;
+  const len = Math.hypot(dx, dz) || 1;
+  const off = Math.abs(-(v.x - v.lane.ax) * (dz / len) + (v.z - v.lane.az) * (dx / len));
+  if (off > 3.5) {
+    const near = net.laneFor(v.x, v.z, v.angle, null, true);
+    if (near.lane && near.lane !== v.lane && near.dist < off - 1) {
+      return adoptLane(v, net, true) ? v.lane : null;
+    }
+  }
+  return v.lane;
 }
 
-/** 车道出口在车前方多远（米） */
+/** 车到所在车道中线的垂直距离（米） */
+function offOfLane(v) {
+  const lane = v.lane;
+  if (!lane) return 0;
+  const dx = lane.bx - lane.ax, dz = lane.bz - lane.az;
+  const len = Math.hypot(dx, dz) || 1;
+  return -(v.x - lane.ax) * (dz / len) + (v.z - lane.az) * (dx / len);
+}
+
+/**
+ * 车道出口在车前方多远（米）。
+ * laneParam 是「沿线已走的距离 / 车道长度」的归一化值；车已经越过出口时
+ * 它是 > 1，这里必须夹到 0 —— 否则「前方剩余」会算成负数，
+ * 红灯距离变成 0，车会在每个路口前无限点刹（实测把整条路堵死）。
+ */
 function distToLaneEnd(v) {
   if (!v.lane) return Infinity;
-  return Math.max(0, (1 - clamp(laneParam(v.lane, v.x, v.z), 0, 1)) * v.lane.length);
+  const p = laneParam(v.lane, v.x, v.z);
+  return Math.max(0, 1 - (p < 0 ? 0 : p > 1 ? 1 : p)) * v.lane.length;
 }
 
 /** AI 驾驶控制 */
@@ -1886,20 +1968,48 @@ function aiControl(v, dt, ctx) {
   const laneLen = Math.hypot(dxL, dzL) || 1;
   const ux = dxL / laneLen, uz = dzL / laneLen;       // 车道行进方向
   const relX = v.x - lane.ax, relZ = v.z - lane.az;
-  const along = relX * ux + relZ * uz;                // 沿线已走的距离
+  const alongRaw = relX * ux + relZ * uz;             // 沿线已走的距离
+  // 上下夹住：冲过出口的车不要把前视点算到自己身后去
+  const along = clamp(alongRaw, 0, laneLen);
   const across = -relX * uz + relZ * ux;              // 右正左负（车道右向量 = (-uz, ux)）
   const headDiff = angleDiff(lane.angle, v.angle);
 
-  /* ---- 转向：前视点 + 横向纠偏 ---- */
+  /* ---- 转向：前视点 + 横向纠偏 ----
+     前视点走出本车道时，改用「下一条车道」上的点：这样进弯是顺着弧线切进去的，
+     而不是先开到车道尽头再一把打死（那是切角的根源）。 */
   const look = clamp(6 + Math.abs(v.speed) * 0.55, 7, 18);
-  const targetAlong = Math.min(laneLen, along + look);
-  const aimX = lane.ax + ux * targetAlong;
-  const aimZ = lane.az + uz * targetAlong;
-  const want = Math.atan2(aimZ - v.z, aimX - v.x);
+  const remain = Math.max(0, (1 - clamp(along / laneLen, 0, 1)) * laneLen);
+  const nextRaw = v.trip && v.trip.idx < v.trip.route.length ? v.trip.route[v.trip.idx] : null;
+  const nextLane = nextRaw && nextRaw.isLink ? (nextRaw.next || null) : nextRaw;
+  let aimX, aimZ;
+  if (lane.isLink && remain < look) {
+    // 连接段上：直接瞄准它的出口点
+    aimX = lane.bx; aimZ = lane.bz;
+  } else if (nextLane && remain < look) {
+    const ndx = nextLane.bx - nextLane.ax, ndz = nextLane.bz - nextLane.az;
+    const nlen = Math.hypot(ndx, ndz) || 1;
+    // 沿下一条车道往前补足「前视减去剩余」的那一段
+    const ahead = clamp(look - remain, 0, nlen);
+    aimX = nextLane.ax + (ndx / nlen) * ahead;
+    aimZ = nextLane.az + (ndz / nlen) * ahead;
+  } else {
+    const targetAlong = Math.min(laneLen, along + look);
+    aimX = lane.ax + ux * targetAlong;
+    aimZ = lane.az + uz * targetAlong;
+  }
+  /* 在路段中间就把车头拉回车道的行进方向：横向偏差大时，朝「前视点」的
+     方位角在近距离上会被横向误差主导（车在车道右边时前视点几乎在正侧方），
+     结果方向盘打死、车原地打转。用车道方向的加权平均来抑制这一项。 */
+  const aimAngle = Math.atan2(aimZ - v.z, aimX - v.x);
+  const headingMix = clamp(Math.abs(across) / 4, 0, 0.8);
+  const want = aimAngle + angleDiff(lane.angle, aimAngle) * headingMix;
   const diff = angleDiff(want, v.angle);
   // 靠右行驶会被推回车道；偏差大时用航向差补偿，别一把打死
   const correction = clamp(-across * 0.06, -0.35, 0.35);
-  v.steer = clamp(diff * 2.6 + correction, -1, 1);
+  /* 倒车时物理侧会把转向取反（dirSign = -1），所以 AI 也要跟着取反，
+     否则它会朝错误的方向修正，一路打着方向盘原地画圈。 */
+  const steerSign = v.speed < -0.15 ? -1 : 1;
+  v.steer = clamp((diff * 2.6 + correction) * steerSign, -1, 1);
 
   /* ---- 目标速度 ---- */
   let target = v.spec.maxSpeed * 0.62;
@@ -1909,14 +2019,16 @@ function aiControl(v, dt, ctx) {
   if (v.escort) target = v.spec.maxSpeed * 0.5;
 
   /* ---- 路口：红灯停，转弯限速 ---- */
-  const remain = distToLaneEnd(v);
   const endNode = net.nodes[lane.to];
-  const nextLane = v.trip && v.trip.idx < v.trip.route.length ? v.trip.route[v.trip.idx] : null;
   if (endNode && endNode.deg >= 3 && !net.isGreen(endNode, lane.seg.axis, G.time)) {
-    // 停止线在路口中心前 8 m：留出车身半长
-    const stopLine = Math.max(0, remain - 8 - v.len * 0.5);
-    const allow = Math.sqrt(2 * v.spec.brake * 0.6 * stopLine);
-    target = Math.min(target, allow);
+    // 停止线 = 路口中心前 8 m，再留出车身半长
+    const stopGap = remain - 8 - v.len * 0.5;
+    /* 已经越过停止线就不要再刹了 —— 车头已经在路口里，停下来会挡住
+       横向车流，也会把「车停路口中央」的样子做出来。让它先过去。 */
+    if (stopGap > -1.0) {
+      const allow = Math.sqrt(2 * v.spec.brake * 0.6 * Math.max(0, stopGap));
+      target = Math.min(target, allow);
+    }
   }
   if (nextLane) {
     const turn = Math.abs(angleDiff(nextLane.angle, lane.angle));
@@ -1930,6 +2042,9 @@ function aiControl(v, dt, ctx) {
     }
   }
   if (Math.abs(headDiff) > 0.9) target = Math.min(target, 6);   // 车头还没对准：慢点
+  /* 路口连接段只有 3–5 m 长，速度再高就来不及把车头转过去 ——
+     会切到弯内（实测瞬时偏离 1.5 m）。路口里一律低速通过。 */
+  if (lane.isLink) target = Math.min(target, 6);
 
   /* ---- 前车避让 ---- */
   const gap = forwardGap(v);
@@ -1943,16 +2058,31 @@ function aiControl(v, dt, ctx) {
   else if (cur > target + 1.6) { v.throttle = 0; v.brake = 0.7; }
   else { v.throttle = 0.3; v.brake = 0; }
 
-  /* ---- 卡住自救：堵死超过 3 秒就把车挪回最近车道并重排行程 ---- */
-  if (cur < 0.4 && v.throttle > 0.5) {
+  /* ---- 卡住自救 ----
+     只在「前面确实没车」时才算卡住：排队等灯、等前车是天经地义的，
+     真卡住的判据是 3 s 内想走却一步没动，而且跟车距离还很大
+     （几何卡死 / 贴着墙 / 路口互相顶住）。 */
+  const blockedByTraffic = gap < 6;
+  if (cur < 0.4 && v.throttle > 0.5 && !blockedByTraffic) {
     v.stuckTimer = (v.stuckTimer || 0) + dt;
     if (v.stuckTimer > 3) {
       v.stuckTimer = 0;
       adoptLane(v, net);
-      v.steer = -v.steer || 0.5;
+      v.unstick = 1.0;
     }
   } else {
     v.stuckTimer = 0;
+  }
+  /* 倒车脱困：先沿自己的车道退半步再走，比原地重投更容易挣脱车堆。
+     倒车时方向盘要反打，而且必须贴着车道退 —— 否则车会被倒出路面。 */
+  v.unstick = Math.max(0, (v.unstick || 0) - dt);
+  if (v.unstick > 0) {
+    v.throttle = -0.55;
+    v.brake = 0;
+    // 目标：沿车道往回走（航向 = 车道方向 + π），倒车时转向取反
+    const backWant = normAngle(lane.angle + Math.PI);
+    const backDiff = angleDiff(backWant, v.angle);
+    v.steer = clamp(-backDiff * 1.8 - correction, -1, 1);
   }
 }
 /** 警车追玩家（2★ 起主动撞击，1★ 只是跟随） */

@@ -132,8 +132,13 @@ export function buildRoadNetwork(map) {
     }
   }
 
-  /* ---------- 车道邻接：从这条车道开进路口后，能接下哪些车道 ---------- */
+  /* ---------- 路口连接段：把进口车道接到出口车道 ----------
+     正交路网里两条垂直车道在路口内不相交（端点各差 2.5 m），
+     车如果直接从一条车道的中线跳到另一条，必然切角（实测峰值 2.5 m）。
+     这里给每一对「能接上的进口 / 出口」生成一段路口内的连接线 ——
+     它就是车在路口里真正该走的那条弧弦，既用来转向，也计入车道距离。 */
   const laneNext = lanes.map(() => []);
+  const links = [];
   {
     const byFromNode = new Map();          // 节点 id → 从该节点出发的车道
     for (const lane of lanes) {
@@ -142,11 +147,37 @@ export function buildRoadNetwork(map) {
       list.push(lane);
     }
     for (const lane of lanes) {
+      const node = nodes[lane.to];
       const outs = byFromNode.get(lane.to) || [];
       for (const out of outs) {
-        // 不立刻掉头：同一条路段反方向不算
-        if (out.seg === lane.seg) continue;
-        laneNext[lane.id].push(out);
+        /* 同一条路段的反方向 = 掉头：只在断头 / 端点路口才允许，
+           而且必须给一条连接线 —— 两条反向车道的中线在路的两侧，
+           相差 2×LANE_OFFSET，没有连接线时车会横着「平移」过去。 */
+        const uTurn = out.seg === lane.seg;
+        if (uTurn && node.deg > 1) continue;
+        const dx = out.bx - out.ax, dz = out.bz - out.az;
+        const len = Math.hypot(dx, dz) || 1;
+        /* 连接段：从进口车道终点到出口车道起点。
+           直行时两点几乎重合（<0.2 m）→ 不需要连接段，直接接出口车道。 */
+        const gapX = out.ax - lane.bx, gapZ = out.az - lane.bz;
+        const gap = Math.hypot(gapX, gapZ);
+        const link = {
+          id: lanes.length + links.length,
+          isLink: true,
+          seg: out.seg,                    // 信号灯按出口所在路段判
+          dir: out.dir,
+          ax: lane.bx, az: lane.bz,
+          bx: out.ax, bz: out.az,
+          angle: Math.atan2(out.bz - out.az, out.bx - out.ax) || Math.atan2(dz, dx),
+          length: gap,
+          from: lane.to,
+          to: out.to,
+          node,
+          gap,
+          uTurn,
+        };
+        if (gap > 0.2) { links.push(link); laneNext[lane.id].push(link); link.next = out; }
+        else laneNext[lane.id].push(out);
       }
     }
   }
@@ -194,13 +225,83 @@ export function buildRoadNetwork(map) {
     return best;
   }
 
+  // 车道 + 路口连接段都在里面：车在路口里走的也是「车道」
+  const allLanes = lanes.concat(links);
+  const LANE_STRIDE = 5;
+  const laneData = new Float32Array(allLanes.length * LANE_STRIDE);
+  for (let i = 0; i < allLanes.length; i++) {
+    const l = allLanes[i];
+    const o = i * LANE_STRIDE;
+    laneData[o] = l.ax; laneData[o + 1] = l.az;
+    laneData[o + 2] = l.bx; laneData[o + 3] = l.bz;
+    laneData[o + 4] = l.angle;
+  }
+
+  /** 点到最近车道中线的距离（米）。热路径专用：零分配。 */
+  function laneDistance(x, z) {
+    let best = Infinity;
+    for (let o = 0; o < laneData.length; o += LANE_STRIDE) {
+      const ax = laneData[o], az = laneData[o + 1];
+      const dx = laneData[o + 2] - ax, dz = laneData[o + 3] - az;
+      const l2 = dx * dx + dz * dz;
+      let t = l2 > 1e-9 ? ((x - ax) * dx + (z - az) * dz) / l2 : 0;
+      t = t < 0 ? 0 : t > 1 ? 1 : t;
+      const px = x - (ax + dx * t), pz = z - (az + dz * t);
+      const d = px * px + pz * pz;
+      if (d < best) best = d;
+    }
+    return best === Infinity ? Infinity : Math.sqrt(best);
+  }
+
+  // laneFor() 的复用结果（避免每帧为采样分配对象）
+  const laneHit = { lane: null, t: 0, dist: Infinity, x: 0, z: 0 };
+  /**
+   * 最近车道 + 投影参数；结果对象复用，调用方用完即可丢弃。
+   * heading 给出时只考虑「朝向差 < 90°」的车道：否则右侧被挤开的车会认领
+   * 反向车道，然后对着自己的路掉头（实测会甩到 6 m 外）。
+   * exclude 是车道 id：用于「别把车投回它刚开完的那条车道」。
+   */
+  function laneFor(x, z, heading, exclude, lanesOnly) {
+    const hasHeading = typeof heading === 'number';
+    const hx = hasHeading ? Math.cos(heading) : 0;
+    const hz = hasHeading ? Math.sin(heading) : 0;
+    let best = Infinity, bi = -1, bt = 0;
+    for (let i = 0, o = 0; o < laneData.length; i++, o += LANE_STRIDE) {
+      const ax = laneData[o], az = laneData[o + 1];
+      const dx = laneData[o + 2] - ax, dz = laneData[o + 3] - az;
+      const l2 = dx * dx + dz * dz;
+      let t = l2 > 1e-9 ? ((x - ax) * dx + (z - az) * dz) / l2 : 0;
+      t = t < 0 ? 0 : t > 1 ? 1 : t;
+      const px = x - (ax + dx * t), pz = z - (az + dz * t);
+      let d = px * px + pz * pz;
+      if (i === exclude) d = Infinity;      // allLanes[i].id === i，直接比下标
+      // lanesOnly：只考虑真正的车道（不含路口连接段）。上车 / 重投用这个，
+      // 否则车会认领一条连接段，而连接段在 laneNext 里没有出口，直接卡死。
+      if (lanesOnly && i >= lanes.length) d = Infinity;
+      if (hasHeading) {
+        const len = Math.sqrt(l2) || 1;
+        if ((dx * hx + dz * hz) / len < 0.2) d *= 9;      // 反向车道：重罚而不是直接排除
+      }
+      if (d < best) { best = d; bi = i; bt = t; }
+    }
+    if (bi < 0) { laneHit.lane = null; laneHit.dist = Infinity; return laneHit; }
+    const lane = allLanes[bi];
+    const o = bi * LANE_STRIDE;
+    laneHit.lane = lane;
+    laneHit.t = bt;
+    laneHit.dist = Math.sqrt(best);
+    laneHit.x = laneData[o] + (laneData[o + 2] - laneData[o]) * bt;
+    laneHit.z = laneData[o + 1] + (laneData[o + 3] - laneData[o + 1]) * bt;
+    return laneHit;
+  }
+
   /**
    * 最近的车道：给「生成 / 卡住自救 / 上车道」用。
    * 返回 { lane, t }，t 是车在车道上的投影参数 —— 由调用方决定从哪一段开始开。
    */
   function nearestLane(x, z) {
     let best = null, bestD = Infinity, bestT = 0;
-    for (const lane of lanes) {
+    for (const lane of allLanes) {
       const dx = lane.bx - lane.ax, dz = lane.bz - lane.az;
       const l2 = dx * dx + dz * dz;
       if (l2 < 1e-6) continue;
@@ -295,60 +396,8 @@ export function buildRoadNetwork(map) {
   /* ---------- 车道查询：扁平 Float32Array，无逐帧分配 ---------- */
   // 车道中线端点烘进一个 Float32Array（每条车道 5 个数：ax, az, bx, bz, angle）。
   // laneDistance() 只读它，返回距离；laneFor() 额外写回模块级结果对象。
-  const LANE_STRIDE = 5;
-  const laneData = new Float32Array(lanes.length * LANE_STRIDE);
-  for (let i = 0; i < lanes.length; i++) {
-    const l = lanes[i];
-    const o = i * LANE_STRIDE;
-    laneData[o] = l.ax; laneData[o + 1] = l.az;
-    laneData[o + 2] = l.bx; laneData[o + 3] = l.bz;
-    laneData[o + 4] = l.angle;
-  }
-
-  /** 点到最近车道中线的距离（米）。热路径专用：零分配。 */
-  function laneDistance(x, z) {
-    let best = Infinity;
-    for (let o = 0; o < laneData.length; o += LANE_STRIDE) {
-      const ax = laneData[o], az = laneData[o + 1];
-      const dx = laneData[o + 2] - ax, dz = laneData[o + 3] - az;
-      const l2 = dx * dx + dz * dz;
-      let t = l2 > 1e-9 ? ((x - ax) * dx + (z - az) * dz) / l2 : 0;
-      t = t < 0 ? 0 : t > 1 ? 1 : t;
-      const px = x - (ax + dx * t), pz = z - (az + dz * t);
-      const d = px * px + pz * pz;
-      if (d < best) best = d;
-    }
-    return best === Infinity ? Infinity : Math.sqrt(best);
-  }
-
-  // laneFor() 的复用结果（避免每帧为采样分配对象）
-  const laneHit = { lane: null, t: 0, dist: Infinity, x: 0, z: 0 };
-  /** 最近车道 + 投影参数；结果对象复用，调用方用完即可丢弃。 */
-  function laneFor(x, z) {
-    let best = Infinity, bi = -1, bt = 0;
-    for (let i = 0, o = 0; o < laneData.length; i++, o += LANE_STRIDE) {
-      const ax = laneData[o], az = laneData[o + 1];
-      const dx = laneData[o + 2] - ax, dz = laneData[o + 3] - az;
-      const l2 = dx * dx + dz * dz;
-      let t = l2 > 1e-9 ? ((x - ax) * dx + (z - az) * dz) / l2 : 0;
-      t = t < 0 ? 0 : t > 1 ? 1 : t;
-      const px = x - (ax + dx * t), pz = z - (az + dz * t);
-      const d = px * px + pz * pz;
-      if (d < best) { best = d; bi = i; bt = t; }
-    }
-    if (bi < 0) { laneHit.lane = null; laneHit.dist = Infinity; return laneHit; }
-    const lane = lanes[bi];
-    const o = bi * LANE_STRIDE;
-    laneHit.lane = lane;
-    laneHit.t = bt;
-    laneHit.dist = Math.sqrt(best);
-    laneHit.x = laneData[o] + (laneData[o + 2] - laneData[o]) * bt;
-    laneHit.z = laneData[o + 1] + (laneData[o + 3] - laneData[o + 1]) * bt;
-    return laneHit;
-  }
-
   return {
-    nodes, segments, lanes, laneNext, adj,
+    nodes, segments, lanes, links, laneNext, adj,
     nearestNode, nearestLane, laneFor, laneDistance,
     route, randomTrip, randomLane, isGreen,
     halfW, halfH,

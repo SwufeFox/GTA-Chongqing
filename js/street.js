@@ -230,14 +230,14 @@ function blockedAt(x, z, r) {
 function ejectDriver(v) {
   const a = v.angle;
   const side = (v.wid || 2) * 0.5 + 1.0;
-  // 世界前向 = (cos, sin)；局部 +z 映射到世界右侧 (-sin, cos)，
-  // 所以驾驶位（局部 -z，车的左侧）在世界里是 (sin, -cos)。
-  let px = v.x + Math.sin(a) * side;
-  let pz = v.z - Math.cos(a) * side;
+  // 世界前向 = (cos, sin)；左舵驾驶位在局部 +z（车左侧），
+  // 该侧映射到世界 (-sin, cos)。旧代码多了一个负号，司机总从副驾侧下车。
+  let px = v.x - Math.sin(a) * side;
+  let pz = v.z + Math.cos(a) * side;
 
   if (blockedAt(px, pz, 0.8)) {
-    px = v.x - Math.sin(a) * side;
-    pz = v.z + Math.cos(a) * side;
+    px = v.x + Math.sin(a) * side;
+    pz = v.z - Math.cos(a) * side;
     if (blockedAt(px, pz, 0.8)) {
       const back = (v.len || 4.4) * 0.5 + 1.1;
       px = v.x - Math.cos(a) * back;

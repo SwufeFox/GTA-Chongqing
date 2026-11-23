@@ -7,7 +7,7 @@ import { loftY, roundedBox } from './shapes.js';
 import { G, resolveCollisions, worldToCell, isDrivable, lineOfSight, terrainHeightAt } from './state.js';
 import { clamp, damp, dampAngle, angleDiff, randRange, randInt, pick, makeRng } from './core.js';
 import { circleVsOBB } from './physics.js';
-import { nearestSidewalkPoint, walkTarget } from './world/sidewalks.js';
+import { nearestSidewalkPoint, walkTarget, isSidewalkPoint } from './world/sidewalks.js';
 import { updateUmbrellas, hashPed } from './world/pedprops.js';
 import { getLastKnownPos } from './wanted.js';
 
@@ -121,6 +121,10 @@ function resetCrossState(ped) {
   ped.waitT = 0;
   ped.waitCheck = 0;
   ped.waitClear = true;
+  ped.waitX = null;
+  ped.waitZ = null;
+  ped.waitHomeX = null;
+  ped.waitHomeZ = null;
   ped.crossCommit = false;
   ped.crossBoost = 1;
   ped.hurry = false;
@@ -669,6 +673,7 @@ export function spawnPed(x, z, opts = {}) {
     crossing: false,
     /* 路缘等车 / 过街加速 */
     waitingCross: false, waitT: 0, waitCheck: 0, waitClear: true,
+    waitX: null, waitZ: null, waitHomeX: null, waitHomeZ: null,
     crossCommit: false, crossBoost: 1, hurry: false, hurryCheck: 0,
     /* 玩家撞人：踉跄 + 反应冷却 */
     bumpT: 0, bumpCd: 0, bumpVx: 0, bumpVz: 0,
@@ -1028,6 +1033,69 @@ function avoidVehicles(ped, dt) {
 
 /* ---------------- 路缘等车 / 撞人反应 ---------------- */
 
+/** 该等待点是否已被别的等车路人占用（0.9 米内） */
+function waitSpotTaken(ped, x, z) {
+  const list = G.npcs;
+  if (!list) return false;
+  for (let i = 0; i < list.length; i++) {
+    const o = list[i];
+    if (!o || o === ped || !o.waitingCross || o.waitX == null) continue;
+    const dx = o.waitX - x, dz = o.waitZ - z;
+    if (dx * dx + dz * dz < 0.81) return true;
+  }
+  return false;
+}
+
+/** 等待点不能压进楼体 / 花坛（与 sidewalk 的 blockedAt 同义） */
+function waitSpotBlocked(x, z) {
+  if (!G.colliders) return false;
+  const list = G.colliders.query(x, z, 0.45);
+  for (let i = 0; i < list.length; i++) {
+    const b = list[i];
+    const nx = Math.max(b.x - b.hw, Math.min(x, b.x + b.hw));
+    const nz = Math.max(b.z - b.hd, Math.min(z, b.z + b.hd));
+    const dx = x - nx, dz = z - nz;
+    if (dx * dx + dz * dz < 0.2025) return true;   // 0.45²
+  }
+  return false;
+}
+
+/**
+ * 给等车的行人一个个人站位：沿路缘方向错开 0.8~3.2 米、
+ * 再向远离马路的一侧退 0.4~1.0 米。用 ped.id 哈希保证方向确定性；
+ * 站位被占就继续沿路缘外推，最多试 4 次，仍不空就原地等。
+ * 只在开始等待时算一次，不进入每帧热路径。
+ */
+function assignWaitSpot(ped) {
+  const t = ped.nextNode;
+  const ax = ped.x, az = ped.z;
+  ped.waitHomeX = ax;
+  ped.waitHomeZ = az;
+  if (!t) { ped.waitX = ax; ped.waitZ = az; return; }
+  const cdx = t.x - ax, cdz = t.z - az;
+  const cd = Math.hypot(cdx, cdz) || 1;
+  const cx = cdx / cd, cz = cdz / cd;          // 过街方向
+  const px = -cz, pz = cx;                     // 垂直于过街方向 = 沿路缘
+  const h = hashPed(ped.id || 0);
+  const sign = h < 0.5 ? -1 : 1;
+  let along = (0.8 + h * 2.4) * sign;          // 0.8~3.2 米
+  const back = 0.4 + ((h * 7) % 1) * 0.6;      // 0.4~1.0 米
+  for (let i = 0; i < 4; i++) {
+    const x = ax + px * along - cx * back;
+    const z = az + pz * along - cz * back;
+    if (isSidewalkPoint(x, z) && !waitSpotTaken(ped, x, z) && !waitSpotBlocked(x, z)) {
+      ped.waitX = x;
+      ped.waitZ = z;
+      return;
+    }
+    along += sign * 1.2;
+    if (Math.abs(along) > 6) break;
+  }
+  /* 四处都挤：不硬挤，按当前点等 */
+  ped.waitX = ax;
+  ped.waitZ = az;
+}
+
 /**
  * 路缘等车：过街边中点 26 米内是否有「朝过街点开过来」的车。
  * 只认速度 > 3.5 m/s、与行人同高层的车；平方距离先早退，不分配对象。
@@ -1109,6 +1177,8 @@ function triggerBump(ped, fromX, fromZ) {
   ped.bumpFlee = rng() < 0.3;
   ped.speed = 0;
   ped.waitingCross = false;                    // 被撞了就别再干等
+  ped.waitX = null;
+  ped.waitZ = null;
   ped.crossCommit = false;
   ped.chatTarget = null;
   ped.idleTimer = 0;
@@ -1332,7 +1402,15 @@ export function updatePeds(dt, ctx) {
           planWalk(ped, { away: { x: fromX, z: fromZ }, steps: 3 });
         }
         if (ped.nextNode) {
-          stepOnPath(ped, FLEE_SPEED, dt);
+          /* 被车流推离图节点后，先跑回这条边的起点再迈步：
+             否则会把非路口的半路位置当成「已开始过街」。 */
+          const bdx = ped.node ? ped.node.x - ped.x : 0;
+          const bdz = ped.node ? ped.node.z - ped.z : 0;
+          if (ped.node && ped.pathCross[0] && bdx * bdx + bdz * bdz > 1.44) {
+            moveDirect(ped, ped.node.x, ped.node.z, FLEE_SPEED, dt, 8);
+          } else {
+            stepOnPath(ped, FLEE_SPEED, dt);
+          }
         } else {
           // 图外（水里 / 地图边缘）：直接远离
           const dx = ped.x - fromX, dz = ped.z - fromZ;
@@ -1444,6 +1522,16 @@ export function updatePeds(dt, ctx) {
         ped.waitT += dt;
         if (!ped.waitClear && ped.waitT < CROSS_WAIT_MAX) {
           ped.waitingCross = true;
+          /* 个人站位只算一次；约 1 秒内横移到路缘旁的空位 */
+          if (ped.waitX == null) assignWaitSpot(ped);
+          const wdx = ped.waitX - ped.x, wdz = ped.waitZ - ped.z;
+          const wd = Math.hypot(wdx, wdz);
+          if (wd > 0.04) {
+            const step = Math.min(3.2 * dt, wd);
+            ped.x += (wdx / wd) * step;
+            ped.z += (wdz / wd) * step;
+            resolveCollisions(ped, ped.radius);
+          }
           ped.speed = damp(ped.speed, 0, 10, dt);
           ped.angle = dampAngle(ped.angle,
             Math.atan2(t.x - ped.x, t.z - ped.z), 4, dt);
@@ -1454,9 +1542,33 @@ export function updatePeds(dt, ctx) {
           continue;
         }
         ped.crossCommit = true;
+        /* 个人站位可能沿路缘错开几米：先横移回过街锚点，再下沥青，
+           否则会从错位点斜穿马路，既难看又离开过街走廊。 */
+        ped.waitX = ped.waitHomeX ?? ped.x;
+        ped.waitZ = ped.waitHomeZ ?? ped.z;
         if (ped.waitT >= CROSS_WAIT_MAX) ped.crossBoost = 1.5;
       }
       ped.waitingCross = false;
+      if (ped.crossCommit && ped.waitX != null) {
+        const hx = ped.waitX - ped.x, hz = ped.waitZ - ped.z;
+        const hd = Math.hypot(hx, hz);
+        if (hd > 0.12) {
+          const st = Math.min(3.4 * dt, hd);
+          ped.x += (hx / hd) * st;
+          ped.z += (hz / hd) * st;
+          ped.speed = damp(ped.speed, 0, 10, dt);
+          ped.angle = dampAngle(ped.angle,
+            Math.atan2(t.x - ped.x, t.z - ped.z), 6, dt);
+          resolveCollisions(ped, ped.radius);
+          avoidVehicles(ped, dt);
+          postMove(ped, dt);
+          applyAnimation(ped, dt);
+          syncMesh(ped, dt);
+          continue;
+        }
+        ped.waitX = null;                 // 回到锚点，释放个人站位
+        ped.waitZ = null;
+      }
       /* 已经在马路中间：14 米内有车快速逼近就加速穿过 */
       if (ped.crossing) {
         ped.hurryCheck -= dt;

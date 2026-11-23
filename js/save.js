@@ -87,7 +87,7 @@ export function saveGame() {
     heat: G.heat,
     wanted: G.wanted,
     weapon: G.player?.weapon ?? G.weapon ?? 'fists',
-    ammo: { pistol: 0, smg: 0, shotgun: 0, rifle: 0, ...(G.ammo || {}) },
+    ammo: { pistol: 0, smg: 0, shotgun: 0, rifle: 0, sniper: 0, ...(G.ammo || {}) },
     health: G.player?.health ?? 100,
     armor: G.player?.armor ?? 0,
     x: G.player?.x ?? 0,
@@ -130,7 +130,7 @@ function applySave(d) {
   G.money = d.money ?? 300;
   G.heat = d.heat ?? 0;
   G.wanted = d.wanted ?? 0;
-  G.ammo = { pistol: 0, smg: 0, shotgun: 0, rifle: 0, ...(d.ammo ?? {}) };
+  G.ammo = { pistol: 0, smg: 0, shotgun: 0, rifle: 0, sniper: 0, ...(d.ammo ?? {}) };
   G.radioIndex = d.radioIndex ?? 0;
   G.time = d.time ?? 0;
   G.timeOfDay = d.timeOfDay ?? 17.6;

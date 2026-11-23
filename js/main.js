@@ -551,6 +551,7 @@ function buildWorld() {
   G.ammo.smg = 60;
   G.ammo.shotgun = 12;
   G.ammo.rifle = 0;
+  G.ammo.sniper = 0;
   G.money = 300;
   G.stats = { pedsHit: 0, carsStolen: 0, jobs: 0 };
 }
@@ -1314,6 +1315,7 @@ function resetRun() {
   G.ammo.smg = 60;
   G.ammo.shotgun = 12;
   G.ammo.rifle = 0;
+  G.ammo.sniper = 0;
   player.weapon = 'fists';
   setWeapon(player, 'fists');
 

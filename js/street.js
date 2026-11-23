@@ -11,7 +11,7 @@ import * as THREE from '../vendor/three.module.js';
 import { G, resolveCollisions, worldToCell, isDrivable, terrainHeightAt } from './state.js';
 import { clamp, randRange, randInt, pick, makeRng } from './core.js';
 import { reportCrime } from './wanted.js';
-import { spawnPed, spawnPedCar, panicPedsAround } from './npc.js';
+import { spawnPed, spawnPedCar, flinchPedsAround } from './npc.js';
 import { damageNpc } from './combat.js';
 
 const rng = makeRng(4711);
@@ -248,8 +248,6 @@ function ejectDriver(v) {
   const ped = spawnPed(px, pz);
   if (!ped) return null;
   ped.angle = a + Math.PI;      // 下车先面朝车头反方向
-  ped.targetX = px;
-  ped.targetZ = pz;
   spawnPedCar(ped);             // 被抢车的车主：恐慌、跑开
   return ped;
 }
@@ -313,9 +311,9 @@ export function tryStealVehicle(player, vehicles) {
   return best ? boardVehicle(player, best) : false;
 }
 
-/** 鸣笛惊扰：吓开附近行人并让周边车流小幅避让加速 */
+/** 鸣笛惊扰：18 米内路人吓一跳（面向车、朝人行道外挪半步），并让周边车流避让加速 */
 export function reactToHorn(x, z) {
-  panicPedsAround(x, z, 18, 3.2);
+  flinchPedsAround(x, z, 18);
   for (const v of G.vehicles) {
     if (v.driver !== 'ai' || v.destroyed || v.parked) continue;
     const d = Math.hypot(v.x - x, v.z - z);

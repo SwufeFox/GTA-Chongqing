@@ -2141,6 +2141,77 @@ window.NBGame = {
       });
     },
 
+    /**
+     * 60 帧 rAF 采样（比 perf() 的 120 帧快一半，避免低帧率机器上超时）。
+     * 返回 fps / draw call / 三角形 / pixelRatio / 画布尺寸。
+     */
+    frameStats(frames = 60) {
+      return new Promise((resolve) => {
+        const info = renderer.info;
+        info.autoReset = false;
+        info.reset();
+        let n = 0, calls = 0, tris = 0;
+        const t0 = performance.now();
+        const tick = () => {
+          calls += info.render.calls;
+          tris += info.render.triangles;
+          info.reset();
+          if (++n < frames) { requestAnimationFrame(tick); return; }
+          const ms = performance.now() - t0;
+          info.autoReset = true;
+          const gl = renderer.getContext();
+          resolve({
+            fps: ms > 0 ? Math.round((n * 1000) / ms) : 0,
+            calls: Math.round(calls / n),
+            triangles: Math.round(tris / n),
+            pixelRatio: Math.round(renderer.getPixelRatio() * 100) / 100,
+            canvas: `${gl.drawingBufferWidth}x${gl.drawingBufferHeight}`,
+            css: `${window.innerWidth}x${window.innerHeight}`,
+            quality: settings.quality,
+          });
+        };
+        requestAnimationFrame(tick);
+      });
+    },
+
+    /**
+     * 同步帧成本探测：直接连续渲染 N 帧并用 readPixels 强制 GPU 同步。
+     * 后台标签页的 rAF 会被 Chrome 限流到 1 Hz，rAF 帧率在那里没有意义；
+     * 这里量的是单帧真实的 GPU + 提交成本（fps = 1000 / 平均帧耗时）。
+     */
+    frameCost(frames = 24) {
+      const gl = renderer.getContext();
+      const px = new Uint8Array(4);
+      const info = renderer.info;
+      info.autoReset = false;
+      info.reset();
+      const times = [];
+      let calls = 0, tris = 0;
+      for (let i = 0; i < frames; i++) {
+        const t0 = performance.now();
+        composer.render();
+        gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+        times.push(performance.now() - t0);
+        calls += info.render.calls;
+        tris += info.render.triangles;
+        info.reset();
+      }
+      info.autoReset = true;
+      const sorted = times.slice().sort((a, b) => a - b);
+      const avg = times.reduce((s, v) => s + v, 0) / times.length;
+      return {
+        fps: Math.round(1000 / avg),
+        frameMs: Math.round(avg * 100) / 100,
+        medianMs: Math.round(sorted[Math.floor(sorted.length / 2)] * 100) / 100,
+        p95Ms: Math.round(sorted[Math.floor(sorted.length * 0.95)] * 100) / 100,
+        calls: Math.round(calls / frames),
+        triangles: Math.round(tris / frames),
+        pixelRatio: Math.round(renderer.getPixelRatio() * 100) / 100,
+        canvas: `${gl.drawingBufferWidth}x${gl.drawingBufferHeight}`,
+        quality: settings.quality,
+      };
+    },
+
     /** 采样一段时间内每帧的垂直位移（楼梯/台阶手感） */
     maxStepY(ms = 4000) {
       return new Promise((resolve) => {

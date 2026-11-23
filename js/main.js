@@ -2609,15 +2609,18 @@ window.NBGame = {
           steps++;
           if (net) {
             for (const v of G.vehicles) {
-              if (v.driver !== 'ai') continue;
-              // 任务车（逃跑 / 护送 / 尾行 / 目标 / 罪犯）可以合法离开车道
+              if (v.driver !== 'ai' || v.destroyed) continue;
+              if (v.isPolice || v.roadblock) continue;
               if (v.isFleeing || v.isTailing || v.isTarget || v.isCriminal || v.escort) continue;
               const dev = nearestSegmentDist(net, v.x, v.z);
+              samples++;
+              if (dev > 1.2) overFrames++;
               if (dev > max) max = dev;
             }
           }
-          if (performance.now() - t0 < seconds * 1000) { requestAnimationFrame(tick); return; }
-          resolve({ max: Math.round(max * 100) / 100 });
+          if (steps >= simSteps) { finish(false); return; }
+          // 墙钟兜底：标签页被节流时也能带着部分样本返回
+          if (performance.now() - t0 >= wallLimitMs) finish(true);
         };
         G.onSimStep = onStep;
       });

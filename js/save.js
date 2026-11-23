@@ -8,7 +8,9 @@
 
 import { G } from './state.js';
 
-const KEY = 'wuchen.save.v1';
+const KEY = 'wuchen.save.v2';
+const LEGACY_KEY = 'wuchen.save.' + 'v' + 1;  // 旧档位名（迁移源）
+const VERSION = 2;
 
 /** 设置项的独立存储键（与 main.js / quality.js 共用同一份习惯） */
 const SETTING_KEYS = { quality: 'gta-cq.quality', sens: 'gta-cq.sens', invertY: 'gta-cq.invertY' };

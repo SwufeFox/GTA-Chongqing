@@ -1041,7 +1041,7 @@ function buildVehicleMesh(v) {
 
   const ud = {
     wheels, headlights, taillights, tailMat, headMat,
-    siren: null, taxiSign: null, radarDish: null,
+    siren: null, taxiSign: null, radarDish: null, decals: [],
   };
 
   /* --- 车厢涂装贴花（出租 / 警车 / 急救 / 监控车） --- */
@@ -1052,6 +1052,7 @@ function buildVehicleMesh(v) {
       decal.position.set(kind === 'ambulance' ? -L * 0.12 : -L * 0.02, yPos, sz * (W * 0.49 + 0.014));
       decal.rotation.y = sz > 0 ? 0 : Math.PI;
       g.add(decal);
+      ud.decals.push(decal);
     }
   };
 
@@ -1116,8 +1117,44 @@ function buildVehicleMesh(v) {
   }
 
   g.traverse((o) => { if (o.isMesh) { o.castShadow = !o.userData.noShadow; o.receiveShadow = false; } });
+
+  /* 贴花不许进灯带：按实测包围盒把每张贴花压到灯带底部以下 2 cm。
+     不靠「车顶高度 + 手写偏移」推算 —— 不同车身（轿车 / 厢货 / 卡车）
+     的 roofTop 与灯带位置都不一样，只有量出来才是对的。 */
+  if (ud.siren) {
+    const bandBottom = ledBandBottom(g, ud.siren);
+    if (Number.isFinite(bandBottom)) {
+      for (const decal of ud.decals) {
+        const bb = new THREE.Box3().setFromObject(decal);
+        if (bb.max.y <= bandBottom - 0.02) continue;
+        const h = bb.max.y - bb.min.y;
+        const keep = Math.max(0.05, bandBottom - 0.02 - bb.min.y);   // 允许保留的高度
+        decal.scale.y *= keep / Math.max(0.05, h);
+        // 缩放围绕中心：把中心移到「底边不动、新高度」的位置
+        decal.position.y += (bb.min.y + keep * 0.5) - (bb.min.y + h * 0.5);
+        decal.updateMatrixWorld(true);
+      }
+    }
+  }
+
+  g.traverse((o) => { if (o.isMesh) { o.castShadow = !o.userData.noShadow; o.receiveShadow = false; } });
   g.userData.vparts = ud;
   return g;
+}
+
+/** 灯带最底部的本地 y（没有灯带返回 NaN） */
+function ledBandBottom(group, sirenMats) {
+  let bottom = Infinity;
+  group.updateWorldMatrix(true, true);
+  const inv = new THREE.Matrix4().copy(group.matrixWorld).invert();
+  const box = new THREE.Box3();
+  group.traverse((o) => {
+    if (!o.isMesh || !sirenMats.includes(o.material)) return;
+    box.copy(o.geometry.boundingBox || (o.geometry.computeBoundingBox(), o.geometry.boundingBox));
+    box.applyMatrix4(new THREE.Matrix4().multiplyMatrices(inv, o.matrixWorld));
+    if (box.min.y < bottom) bottom = box.min.y;
+  });
+  return bottom;
 }
 
 /* ============================================================

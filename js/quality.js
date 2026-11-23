@@ -17,6 +17,7 @@ import { BLOOM, EXPOSURE } from './art/palette.js';
 export const QUALITY_PRESETS = {
   low: {
     pixelRatio: 1.0,
+    scale: { min: 0.60, max: 1.0 },
     bloom: { strength: 0, radius: BLOOM.radius, threshold: 1.15 },
     shadow: 0,
     detail: false,
@@ -24,6 +25,7 @@ export const QUALITY_PRESETS = {
   },
   medium: {
     pixelRatio: 1.0,
+    scale: { min: 0.70, max: 1.0 },
     bloom: { strength: 0.18, radius: BLOOM.radius, threshold: 1.05 },
     shadow: 1024,
     detail: true,
@@ -31,6 +33,7 @@ export const QUALITY_PRESETS = {
   },
   high: {
     pixelRatio: 1.25,
+    scale: { min: 0.75, max: 1.0 },
     bloom: { strength: 0.22, radius: BLOOM.radius, threshold: 1.05 },
     shadow: 2048,
     detail: true,

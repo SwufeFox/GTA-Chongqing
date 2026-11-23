@@ -311,6 +311,116 @@ function loadSettings() {
 }
 loadSettings();
 
+/* ============================================================
+   自适应渲染分辨率
+   ------------------------------------------------------------
+   集显/移动端的真实瓶颈是像素填充：降低内部渲染分辨率比砍几何更有效，
+   而且画布 CSS 尺寸不变、HUD 是 DOM，不会糊字。
+   - 采样渲染循环里 clock.getDelta() 的真实帧时长（不是 frameCost 探针）
+   - 45 帧滚动中位数，避免单帧卡顿误判
+   - 预算 30 fps（33.3 ms）：>1.15× 降 0.05，<0.85× 升 0.05
+   - 每 0.5 s 最多一步；反向调整前必须有 4 次连续的反向样本（防抖）
+   - 上下限来自 quality.js 的 preset.scale（low 0.60、high 0.75）
+   ============================================================ */
+const FRAME_BUDGET_MS = 1000 / 30;
+const SCALE_STEP = 0.05;
+const SCALE_SAMPLES = 45;
+const frameSamples = new Float64Array(SCALE_SAMPLES);
+const frameSorted = new Float64Array(SCALE_SAMPLES);
+let frameSampleCount = 0;
+let frameSampleAt = 0;
+let renderScale = 1;          // 当前缩放（1 = 档位允许的原始像素比）
+let basePixelRatio = 1;       // 档位允许的像素比上限
+let lastScaleDir = 0;         // 上一次调整方向：-1 降、+1 升
+let reverseRun = 0;           // 反向样本计数
+let lastScaleStepAt = 0;
+
+function pushFrameTime(ms) {
+  frameSamples[frameSampleAt] = ms;
+  frameSampleAt = (frameSampleAt + 1) % SCALE_SAMPLES;
+  if (frameSampleCount < SCALE_SAMPLES) frameSampleCount++;
+}
+
+/** 45 帧中位数：复用缓冲 + 插入排序（45 个元素，无分配） */
+function frameMedian() {
+  const n = frameSampleCount;
+  if (!n) return 0;
+  const a = frameSorted;
+  for (let i = 0; i < n; i++) a[i] = frameSamples[i];
+  for (let i = 1; i < n; i++) {
+    const v = a[i];
+    let j = i - 1;
+    while (j >= 0 && a[j] > v) { a[j + 1] = a[j]; j--; }
+    a[j + 1] = v;
+  }
+  return a[n >> 1];
+}
+
+function updateScaleLabel() {
+  const el = document.getElementById('set-scale');
+  if (!el) return;
+  const pct = Math.round(renderScale * 100);
+  const dpr = Math.round(basePixelRatio * renderScale * 100) / 100;
+  el.textContent = `${pct}% · DPR ${dpr}`;
+}
+
+/** 把当前缩放应用到渲染器与后处理链（画布 CSS 尺寸保持不变） */
+function applyRenderScale() {
+  const preset = QUALITY_PRESETS[settings.quality] || QUALITY_PRESETS.low;
+  basePixelRatio = Math.min(window.devicePixelRatio || 1, preset.pixelRatio);
+  const dpr = basePixelRatio * renderScale;
+  renderer.setPixelRatio(dpr);
+  // EffectComposer 自己缓存 pixelRatio：必须同步，否则降分辨率只对主渲染生效
+  composer.setPixelRatio(dpr);
+  composer.setSize(window.innerWidth || 1280, window.innerHeight || 720);
+  updateScaleLabel();
+}
+
+/** 暂停面板的画质行里显示当前渲染缩放（DOM 由这里注入，不改 index.html） */
+function ensureScaleLabel() {
+  if (document.getElementById('set-scale')) { updateScaleLabel(); return; }
+  const group = document.getElementById('set-quality');
+  if (!group || !group.parentElement) return;
+  const el = document.createElement('span');
+  el.className = 'set-val';
+  el.id = 'set-scale';
+  group.parentElement.appendChild(el);
+  updateScaleLabel();
+}
+
+/** 每帧调用：维护 45 帧中位数并按预算调整渲染缩放 */
+function adaptResolution(frameDtMs) {
+  // 后台标签页的 rAF 节流（~1 s/帧）和切回页面时的长帧不代表 GPU 能力
+  if (document.hidden || !(frameDtMs > 0) || frameDtMs > 200) return;
+  pushFrameTime(frameDtMs);
+  if (frameSampleCount < SCALE_SAMPLES) return;
+
+  const preset = QUALITY_PRESETS[settings.quality] || QUALITY_PRESETS.low;
+  const minScale = preset.scale ? preset.scale.min : 0.60;
+  const med = frameMedian();
+  let want = 0;
+  if (med > FRAME_BUDGET_MS * 1.15) want = -1;
+  else if (med < FRAME_BUDGET_MS * 0.85) want = 1;
+  if (want === 0) { reverseRun = 0; return; }
+
+  // 同向继续；反向必须先攒够 4 个反向样本，杜绝在阈值附近来回抖
+  if (lastScaleDir !== 0 && want !== lastScaleDir) {
+    if (++reverseRun < 4) return;
+  } else {
+    reverseRun = 0;
+  }
+
+  const nowMs = performance.now();
+  if (nowMs - lastScaleStepAt < 500) return;
+  const next = clamp(Math.round((renderScale + want * SCALE_STEP) * 100) / 100, minScale, 1);
+  if (next === renderScale) { lastScaleDir = want; return; }
+  renderScale = next;
+  lastScaleDir = want;
+  lastScaleStepAt = nowMs;
+  reverseRun = 0;
+  applyRenderScale();
+}
+
 function cycleCamPreset() {
   settings.camPreset = (settings.camPreset + 1) % CAM_PRESETS.length;
   try { localStorage.setItem('gta-cq.campreset', String(settings.camPreset)); } catch { /* 忽略 */ }
@@ -337,6 +447,7 @@ function syncSettingsUI() {
   if (sensVal) sensVal.textContent = settings.sens.toFixed(2);
   const inv = document.getElementById('set-invert');
   if (inv) inv.checked = settings.invertY;
+  ensureScaleLabel();
 }
 
 /** 存档里的设置（画质 / 灵敏度 / Y 轴反转）灌回内存与面板 */
@@ -1887,6 +1998,8 @@ function render(dtReal, simSteps) {
 function loop() {
   requestAnimationFrame(loop);
   const frameDt = Math.min(clock.getDelta(), MAX_FRAME_DT);
+  // 真实帧时长 → 自适应渲染分辨率（后台节流帧在函数内部过滤）
+  adaptResolution(frameDt * 1000);
 
   acc += frameDt;
   let steps = 0;
@@ -1960,8 +2073,14 @@ function applyQualityTier(level) {
   if (preset.bloom.radius != null) bloomPass.radius = preset.bloom.radius;
   renderer.toneMappingExposure = preset.exposure;
 
-  renderer.setPixelRatio(Math.min(devicePixelRatio, preset.pixelRatio));
-  composer.setSize(window.innerWidth, window.innerHeight);
+  /* 换档重置自适应缩放：新档位的分辨率上限/下限可能不同 */
+  renderScale = 1;
+  lastScaleDir = 0;
+  reverseRun = 0;
+  frameSampleCount = 0;
+  frameSampleAt = 0;
+  applyRenderScale();
+  ensureScaleLabel();
 
   /* 阴影贴图边长：city.js 已按档位调太阳阴影，这里兜住渲染器的全局开关 */
   renderer.shadowMap.enabled = preset.shadow > 0;
@@ -2208,6 +2327,31 @@ window.NBGame = {
         triangles: Math.round(tris / frames),
         pixelRatio: Math.round(renderer.getPixelRatio() * 100) / 100,
         canvas: `${gl.drawingBufferWidth}x${gl.drawingBufferHeight}`,
+        quality: settings.quality,
+      };
+    },
+
+    /**
+     * 自适应渲染分辨率状态（调试 / 验证）。
+     * 传一个数字可临时设定缩放（验证分辨率对帧成本的影响），无参只读。
+     */
+    renderScale(scale) {
+      if (typeof scale === 'number' && Number.isFinite(scale)) {
+        const preset = QUALITY_PRESETS[settings.quality] || QUALITY_PRESETS.low;
+        const minScale = preset.scale ? preset.scale.min : 0.6;
+        renderScale = clamp(Math.round(scale * 100) / 100, minScale, 1);
+        lastScaleDir = 0;
+        reverseRun = 0;
+        applyRenderScale();
+      }
+      return {
+        scale: Math.round(renderScale * 100) / 100,
+        baseDpr: Math.round(basePixelRatio * 100) / 100,
+        effectiveDpr: Math.round(renderer.getPixelRatio() * 100) / 100,
+        budgetMs: Math.round(FRAME_BUDGET_MS * 10) / 10,
+        medianMs: frameSampleCount ? Math.round(frameMedian() * 10) / 10 : null,
+        samples: frameSampleCount,
+        bloom: bloomPass.enabled,
         quality: settings.quality,
       };
     },

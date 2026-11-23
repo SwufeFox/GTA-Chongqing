@@ -27,10 +27,6 @@ export const WEAPONS = {
   rifle:   { name: '步枪',     dmg: 22, rate: 0.11, range: 70,  spread: 0.045, auto: true, ammo: 'rifle', sfx: 'shot_smg' },
 };
 
-/* state.js 的 ammo 字面量还没有 rifle 键（不归本文件改），
-   这里补上默认值：存档 / 读档漏掉它也永远是 0 而不是 undefined。 */
-if (G.ammo && G.ammo.rifle === undefined) G.ammo.rifle = 0;
-
 export function createPlayer() {
   const group = new THREE.Group();
 

@@ -45,8 +45,8 @@ export const G = {
   money: 0,
   wanted: 0,            // 0..5 通缉星
   heat: 0,              // 通缉累积强度（浮点）
-  weapon: 'fists',      // 'fists' | 'pistol' | 'smg' | 'shotgun'
-  ammo: { pistol: 0, smg: 0, shotgun: 0 },
+  weapon: 'fists',      // 'fists' | 'pistol' | 'smg' | 'shotgun' | 'rifle'
+  ammo: { pistol: 0, smg: 0, shotgun: 0, rifle: 0 },
   health: 100,
   armor: 0,
   radioIndex: 0,

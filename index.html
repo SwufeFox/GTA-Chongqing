@@ -32,6 +32,7 @@
       <span id="money-pop"></span>
       <span id="money">$0</span>
     </div>
+    <div id="daily-income" class="hidden">资产 <b>$0</b>/日</div>
     <div id="weapon">
       <div class="wp-name">拳头</div>
       <div class="wp-ammo"></div>
@@ -41,6 +42,7 @@
       <div class="obj-title"></div>
       <div class="obj-text"></div>
     </div>
+    <div id="econ-hint" class="hidden"></div>
 
     <div id="drive-hud" class="hidden">
       <div class="spd-wrap"><span id="spd-num">0</span><em>KM/H</em></div>
@@ -157,6 +159,25 @@
       </div>
 
       <p class="fineprint">进度会自动保存在浏览器本地 (localStorage)。</p>
+      <div class="pause-wallet">
+        <div class="pw-row"><span>现金</span><b id="pause-cash">$0</b></div>
+        <div class="pw-row"><span>日进</span><b id="pause-daily">$0</b></div>
+        <div class="pw-row"><span>净资产</span><b id="pause-net">$0</b></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===================== 枪店 ===================== -->
+  <div id="shop" class="screen hidden">
+    <div class="panel">
+      <h2>雾都军械</h2>
+      <div class="shop-head">
+        <span class="shop-wallet">$0</span>
+        <span class="shop-note">现金</span>
+      </div>
+      <div class="shop-rows"></div>
+      <p class="fineprint">买枪需自带弹药；弹药与护甲按上限补。</p>
+      <button class="btn" data-shop-close>关闭 (Esc)</button>
     </div>
   </div>
 

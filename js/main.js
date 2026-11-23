@@ -38,6 +38,10 @@ import { setWeather } from './world/weather.js';
 import { QUALITY_PRESETS, loadTier, saveTier, stepTier } from './quality.js';
 import { buildMinimapBase, drawMinimap, drawBigMap } from './minimap.js';
 import { saveGame, loadGame, hasSave } from './save.js';
+import {
+  initEconomy, openShop, closeShop, tryEconomyInteract, nearbyEconomyHint,
+  dailyIncome, netWorth, accrueAssets,
+} from './economy.js';
 import { loadManifest, assetStatus, model, tex, withFallback } from './assets.js';
 import { CHAPTERS, FIRST_CHAPTER, CHAPTER_LABELS } from './missions.js';
 import { captureCheckpoint, restoreCheckpoint, clearCheckpoint } from './mission/checkpoint.js';
@@ -208,10 +212,12 @@ const UI = {
   wanted: document.getElementById('wanted'),
   money: document.getElementById('money'),
   moneyPop: document.getElementById('money-pop'),
+  dailyIncome: document.getElementById('daily-income'),
   health: document.querySelector('#bars .health i'),
   armor: document.querySelector('#bars .armor i'),
   objTitle: document.querySelector('#objective .obj-title'),
   objText: document.querySelector('#objective .obj-text'),
+  econHint: document.getElementById('econ-hint'),
   wpName: document.querySelector('#weapon .wp-name'),
   wpAmmo: document.querySelector('#weapon .wp-ammo'),
   driveHud: document.getElementById('drive-hud'),
@@ -232,6 +238,10 @@ const UI = {
   title: document.getElementById('title'),
   controls: document.getElementById('controls'),
   pause: document.getElementById('pause'),
+  shop: document.getElementById('shop'),
+  pauseCash: document.getElementById('pause-cash'),
+  pauseDaily: document.getElementById('pause-daily'),
+  pauseNet: document.getElementById('pause-net'),
   mapview: document.getElementById('mapview'),
   bigmap: document.getElementById('bigmap'),
   brief: document.getElementById('brief'),
@@ -328,6 +338,18 @@ function syncSettingsUI() {
   if (inv) inv.checked = settings.invertY;
 }
 
+/** 存档里的设置（画质 / 灵敏度 / Y 轴反转）灌回内存与面板 */
+function restoreSavedSettings() {
+  const s = G.savedSettings;
+  if (!s) return;
+  if (s.quality && QUALITY_PRESETS[s.quality] && s.quality !== settings.quality) {
+    applyQualityTier(s.quality);
+  }
+  if (Number.isFinite(Number(s.sens))) settings.sens = clamp(Number(s.sens), 0.5, 2.0);
+  settings.invertY = !!s.invertY;
+  syncSettingsUI();
+}
+
 function buildWorld() {
   const map = initMap();
   /* 资产清单：异步读取，绝不阻塞建城；缺失时只有一条警告，全部走程序生成几何 */
@@ -355,6 +377,7 @@ function buildWorld() {
   initStreet(scene);
   initJobs(scene);
   initPickups(scene, map);
+  initEconomy(saveGame);
   scene.add(player.obj);
 
   // 出生点：渝中母城平坦街道 (57,58) 人行道旁（面朝北向主干道，身旁停着可抢跑车）
@@ -665,6 +688,7 @@ function respawnAfter(title, line, kind, fee, placeKind) {
     const w = lm ? cellToWorld(lm.cx, lm.cy) : cellToWorld(60, 58);
     revivePlayer(player, w.x + 4, w.z + 4);
     G.mode = 'play';
+    saveGame();
     // 丢掉的进度：任务中断，回简报重接
     if (G.mission && !G.mission.done) {
       G.mission = null;
@@ -844,6 +868,7 @@ function startChapter(index) {
   // 不自动开始：在街上放一个黄圈，开车进去才接活
   setMissionMarker(ch);
   G.mode = 'play';
+  saveGame();
   showToast(`第 ${CHAPTER_LABELS[index] ?? index + 1} 单 · ${ch.title}`, '开车进黄圈接活');
 }
 
@@ -969,6 +994,7 @@ function completeChapter() {
   G.currentObjective = null;
   clearCheckpoint();
   G.mode = 'result';
+  saveGame();
   Audio?.sfx('mission_pass');
 
   showResult('活儿干完了', `<p><b>${ch.title}</b></p>
@@ -1215,16 +1241,26 @@ function togglePause() {
     G.mode = 'paused';
     UI.pause.classList.remove('hidden');
     Audio?.setEngine(false);
+    refreshPauseWallet();
   } else if (G.mode === 'paused') {
     G.mode = 'play';
     UI.pause.classList.add('hidden');
   }
 }
 
+/** 暂停面板的钱包：现金 / 日进 / 净资产（打开时结算一次产业待收） */
+function refreshPauseWallet() {
+  accrueAssets();
+  if (UI.pauseCash) UI.pauseCash.textContent = formatMoney(G.money);
+  if (UI.pauseDaily) UI.pauseDaily.textContent = formatMoney(dailyIncome());
+  if (UI.pauseNet) UI.pauseNet.textContent = formatMoney(netWorth());
+}
+
 /* ============================================================
    HUD
    ============================================================ */
 let lastHudMoney = null;
+let lastHudDaily = -1;
 let moneyPopTimer = 0;
 
 function updateHUD(dt) {
@@ -1244,6 +1280,15 @@ function updateHUD(dt) {
   }
 
   UI.money.textContent = formatMoney(G.money);
+  // 产业日进：有产业才显示（文案只在数字变化时重写）
+  const daily = dailyIncome();
+  if (UI.dailyIncome) {
+    UI.dailyIncome.classList.toggle('hidden', daily <= 0);
+    if (daily !== lastHudDaily && daily > 0) {
+      lastHudDaily = daily;
+      UI.dailyIncome.innerHTML = `资产 <b>${formatMoney(daily)}</b>/日`;
+    }
+  }
   UI.health.style.width = `${clamp(player.health, 0, 100)}%`;
   UI.armor.style.width = `${clamp(player.armor, 0, 100)}%`;
 
@@ -1333,6 +1378,13 @@ function updateHUD(dt) {
       : '';
   }
 
+  /* 店门口 / 产业门口：一行交互提示（不在任务里也显示） */
+  if (UI.econHint) {
+    const hint = G.mode === 'play' ? nearbyEconomyHint() : null;
+    UI.econHint.classList.toggle('hidden', !hint);
+    if (hint) UI.econHint.textContent = hint;
+  }
+
   /* 通缉闪屏：只有警察确实看得见才闪（street.js 的 wantedFlash 只判星级）。
      被搜索但没被看见时，改由雷达边框的 searched 状态表达，屏幕不闪。 */
   const seen = G.wanted > 0 && isPlayerSeen();
@@ -1354,7 +1406,7 @@ function bindUI() {
       case 'start': startGame(true); break;
       case 'continue':
         if (!hasSave()) { showToast('没有存档', '先开一局'); break; }
-        loadGame();
+        if (loadGame()) restoreSavedSettings();
         startGame(false);
         break;
       case 'controls': UI.controls.classList.remove('hidden'); break;
@@ -1484,10 +1536,14 @@ function bindUI() {
     }
 
     if (e.code === 'Escape') {
+      if (G.mode === 'shop') { closeShop(); e.preventDefault(); return; }
       if (!UI.controls.classList.contains('hidden')) { UI.controls.classList.add('hidden'); return; }
       if (!UI.mapview.classList.contains('hidden')) { UI.mapview.classList.add('hidden'); return; }
       if (G.mode === 'play' || G.mode === 'paused') togglePause();
     }
+
+    // 枪店开着时：不吃其它快捷键（避免在地图上蹦出暂停面板之类）
+    if (G.mode === 'shop') return;
 
     if (e.code === 'KeyV' && (G.mode === 'play' || G.mode === 'paused')) {
       cycleCamPreset();
@@ -1569,6 +1625,8 @@ function bindUI() {
     }
 
     if (e.code === 'KeyE' && G.mode === 'play') {
+      // 枪店 / 产业：门口按 E 优先（买枪、买店、收钱）
+      if (tryEconomyInteract()) return;
       // 副业：按 E 接活 / 收工
       if (G.activity) {
         stopActivity({ title: '收工', sub: '' });

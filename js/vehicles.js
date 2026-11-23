@@ -2084,28 +2084,6 @@ const _aim = { x: 0, z: 0 };
  * 车道上「沿线 s 米」处的点。直车道直接插值；连接段沿折线走。
  * 结果写进 _aim —— 调用方当下用掉，不要跨调用保存。
  */
-  }
-
-  }
-}
-
-/**
- * 圆弧连接段能稳住的速度：v ≤ R × ω_max。
- * ω_max 取 spec.turn 的 55%（不是 75%）：物理侧的转向是 damp 到目标值的，
- * 留 25% 余量时车会切进弯内 2 m 以上（实测救护车出弯时 off=2.25 m）。
- * 掉头半径只有 2.5 m，再压到 3.0 m/s —— 断头路掉头本来就该是龟速。
- */
-function arcSpeed(spec, r, uTurn) {
-  const v = r * spec.turn * 0.55;
-  return uTurn ? Math.min(v, 3.0) : Math.max(2.4, v);
-}
-
-/* 前视点复用的结果（零分配） */
-const _aim = { x: 0, z: 0 };
-/**
- * 车道上「沿线 s 米」处的点。直车道直接插值；连接段沿折线走。
- * 结果写进 _aim —— 调用方当下用掉，不要跨调用保存。
- */
 function lanePointAt(lane, s) {
   const pts = lane.pts;
   if (!pts) {
@@ -2246,7 +2224,6 @@ function aiControl(v, dt, ctx) {
   const headingMix = lane.isLink ? 0 : clamp(Math.abs(proj.off) / 5, 0, 0.7);
   const want = aimAngle + angleDiff(Math.atan2(uz, ux), aimAngle) * headingMix;
   const diff = angleDiff(want, v.angle);
-  const correction = clamp(-across * 0.06, -0.35, 0.35);
   const correction = clamp(-proj.off * 0.09, -0.45, 0.45);
   /* 倒车时物理侧会把转向取反（dirSign = -1），所以 AI 也要跟着取反，
      否则它会朝错误的方向修正，一路打着方向盘原地画圈。 */

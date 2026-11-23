@@ -340,9 +340,46 @@ ok('玩家开枪仍会升星', G.wanted >= 1 && G.heat > 0, `wanted=${G.wanted} 
 G.wanted = 0;
 G.heat = 0;
 
-/* ============================================================
-   4) 爆炸连锁
-   ============================================================ */
+/* (a) 警员子弹打爆民车 + 连锁炸死路人 → 玩家不通缉 */
+G.wanted = 0;
+G.heat = 0;
+const carA = veh.createVehicle('sedan', 0, 0, 0, { hp: 10 });
+carA.x = 0; carA.z = 0; carA.y = 400;
+const copA = {
+  x: 4, z: 0, y: 400, hp: 1000, dead: false, state: 'walk', civilian: false,
+  isGuard: false, isCop: true, angle: Math.atan2(-1, 0), radius: 0.34,
+  knockVx: 0, knockVz: 0, hitStun: 0,
+};
+const civA = {
+  x: 2, z: 0, y: 400, hp: 20, dead: false, state: 'walk', civilian: true,
+  isGuard: false, isCop: false, angle: 0, radius: 0.34, knockVx: 0, knockVz: 0, hitStun: 0,
+};
+G.vehicles = [carA];
+G.npcs = [copA, civA];
+combat.spawnBullet(0, 401, -10, 0, 0, 1, 100, 60, false, copA);
+for (let s = 0; s < 20; s++) combat.updateBullets(1 / 60);
+ok('警员子弹打爆民车', carA.destroyed === true, `hp=${carA.hp}`);
+ok('连锁爆炸炸死路人', civA.dead === true, `hp=${civA.hp}`);
+ok('非玩家打爆车辆不记通缉', G.wanted === 0 && G.heat === 0, `wanted=${G.wanted} heat=${G.heat}`);
+
+/* (c) 玩家子弹打爆同一类车 → 通缉照常上升 */
+G.wanted = 0;
+G.heat = 0;
+const carB = veh.createVehicle('police', 0, 0, 0, { hp: 10 });  // carDestroy 只对警车报案
+carB.x = 0; carB.z = 0; carB.y = 400;
+const copB = {
+  x: 4, z: 0, y: 400, hp: 1000, dead: false, state: 'walk', civilian: false,
+  isGuard: false, isCop: true, angle: Math.atan2(-1, 0), radius: 0.34,
+  knockVx: 0, knockVz: 0, hitStun: 0,
+};
+G.vehicles = [carB];
+G.npcs = [copB];
+combat.spawnBullet(0, 401, -10, 0, 0, 1, 100, 60, true, G.player);
+for (let s = 0; s < 20; s++) combat.updateBullets(1 / 60);
+ok('玩家打爆警车', carB.destroyed === true, `hp=${carB.hp}`);
+ok('玩家打爆车辆会升星', G.wanted >= 1 && G.heat > 0, `wanted=${G.wanted} heat=${G.heat}`);
+G.wanted = 0;
+G.heat = 0;
 console.log('\n== 爆炸连锁 ==');
 G.npcs = [];
 G.vehicles = [];

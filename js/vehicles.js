@@ -235,6 +235,7 @@ function detonateVehicle(v) {
   v.destroyed = true;
   v.fireFuse = 0;
   v.chainDepth = 0;
+  v.chainNoCrime = false;
   v.boomCount = (v.boomCount || 0) + 1;
   if (v.driver === 'player') G.onPlayerDamaged?.(68);
   G.explode?.(v.x, (v.y ?? 0) + 0.85, v.z, 7.5, 95);
@@ -1280,7 +1281,7 @@ export function createVehicle(type, x, z, angle = 0, opts = {}) {
     trim: opts.trim != null ? opts.trim : (type === 'police' ? 0x1b1f28 : pick(rng, TRIM_ACCENTS)),
     hp: opts.hp != null ? opts.hp : maxHp, maxHp,
     onFire: false, destroyed: false,
-    fireFuse: 0, chainDepth: 0, boomCount: 0,
+    fireFuse: 0, chainDepth: 0, boomCount: 0, chainNoCrime: false,
     driver: opts.driver || null,      // null | 'player' | 'ai'
     aiTimer: 0,
     lane: null, laneT: 0, trip: null,        // 交通 AI：当前车道 + 行程（车道序列）
@@ -1394,9 +1395,11 @@ export function updateVehicle(v, dt, ctx) {
       if (v.fireFuse <= 0) {
         v.fireFuse = 0;
         const depth = v.chainDepth || 0;
+        const noCrime = !!v.chainNoCrime;
         v.chainDepth = 0;
+        v.chainNoCrime = false;
         v.boomCount = (v.boomCount || 0) + 1;
-        G.explode?.(v.x, (v.y ?? 0) + 0.8, v.z, 7.5, 95, depth);
+        G.explode?.(v.x, (v.y ?? 0) + 0.8, v.z, 7.5, 95, depth, noCrime);
       }
     }
     v.burnTimer += dt;

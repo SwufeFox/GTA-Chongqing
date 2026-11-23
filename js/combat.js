@@ -255,7 +255,7 @@ export function updateBullets(dt) {
             const reach = v.spec.len * 0.6 + 0.5;
             if (dx * dx + dz * dz > reach * reach) continue;
             if (circleVsOBB(b.x, b.z, 0.22, v.x, v.z, v.spec.len * 0.5, v.spec.wid * 0.5, v.angle)) {
-              damageVehicle(v, b.dmg * 0.25);
+              damageVehicle(v, b.dmg * 0.25, 0, 0, true);
               makeSpark(b.x, b.y, b.z);
               hit = true;
               break;
@@ -366,8 +366,9 @@ export function damageNpc(npc, dmg, kx = 0, kz = 0, opts = {}) {
  * @param {number} dmg
  * @param {number} [fuseDelay] 爆炸连锁用：>0 时先点 0.12 秒引信，不立刻炸
  * @param {number} [chainDepth] 这辆车属于第几层连锁
+ * @param {boolean} [noCrime] true = 非玩家来源（警员误伤），不记玩家通缉
  */
-export function damageVehicle(v, dmg, fuseDelay = 0, chainDepth = 0) {
+export function damageVehicle(v, dmg, fuseDelay = 0, chainDepth = 0, noCrime = false) {
   v.hp -= dmg;
   if (v.hp <= 0 && !v.destroyed) {
     v.destroyed = true;
@@ -377,11 +378,12 @@ export function damageVehicle(v, dmg, fuseDelay = 0, chainDepth = 0) {
     if (fuseDelay > 0) {
       v.fireFuse = fuseDelay;
       v.chainDepth = chainDepth;
+      v.chainNoCrime = !!noCrime;
     } else {
       v.boomCount = (v.boomCount || 0) + 1;
-      explode(v.x, (v.y ?? 0) + 0.8, v.z, 7.5, 95);
+      explode(v.x, (v.y ?? 0) + 0.8, v.z, 7.5, 95, 0, noCrime);
     }
-    if (v.isPolice) reportCrime('carDestroy', v.x, v.z);
+    if (v.isPolice && !noCrime) reportCrime('carDestroy', v.x, v.z);
   }
 }
 
@@ -390,7 +392,7 @@ export function damageVehicle(v, dmg, fuseDelay = 0, chainDepth = 0) {
  * 连锁：被爆炸摧毁的车先点 0.12 秒引信，由 updateVehicle 引爆；
  * depth 每传一层 +1，超过 3 层不再伤害车辆（防无限连锁）。
  */
-export function explode(x, y, z, radius, dmg, depth = 0) {
+export function explode(x, y, z, radius, dmg, depth = 0, noCrime = false) {
   G.explosionCount = ++explosionSerial;
   if (G.scene) {
     // 内层白热火核
@@ -429,7 +431,7 @@ export function explode(x, y, z, radius, dmg, depth = 0) {
     const dist = Math.hypot(dx, dz);
     if (dist < radius) {
       const inv = 1 / (dist || 1);
-      damageNpc(npc, dmg, dx * inv, dz * inv);
+      damageNpc(npc, dmg, dx * inv, dz * inv, { noCrime });
     }
   }
 
@@ -449,7 +451,7 @@ export function explode(x, y, z, radius, dmg, depth = 0) {
       v.z += nz * falloff * 0.45;
     }
     if (depth <= 3 && !v.destroyed && dist < hurtR) {
-      damageVehicle(v, dmg * 0.7, 0.12, depth + 1);
+      damageVehicle(v, dmg * 0.7, 0.12, depth + 1, noCrime);
     }
   }
 }

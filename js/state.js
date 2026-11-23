@@ -96,8 +96,8 @@ export function groundHeight(cx, cy) {
   return G.map.height[cy * MAP_W + cx] ?? 0;
 }
 
-/** 地形细分：city.js 的 groundPatch 每格 4×4 子格（TERRAIN_SUBDIV） */
-const TERRAIN_SUBDIV = 4;
+/** 地形细分：city.js 的 groundPatch 每格 2×2 子格（TERRAIN_SUBDIV，两边必须一致） */
+const TERRAIN_SUBDIV = 2;
 
 /** 双线性采样（格中心高度场），u/v 为格内归一化坐标 */
 function bilinearCell(cx, cz, u, v) {
@@ -113,7 +113,7 @@ function bilinearCell(cx, cz, u, v) {
 /**
  * 世界坐标处的地面海拔（米）。
  *
- * 与 city.js 的 groundPatch 渲染网格逐三角形一致：每格细分 4×4 子格，
+ * 与 city.js 的 groundPatch 渲染网格逐三角形一致：每格细分 2×2 子格，
  * 每个子四边形切成 (a,c,b) 与 (b,c,d) 两个三角形，
  * a=(i,j), b=(i+1,j), c=(i,j+1), d=(i+1,j+1)（子格索引）。
  * 因此查询结果与看到的坡面零误差（误差只来自浮点）。

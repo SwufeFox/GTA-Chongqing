@@ -1191,6 +1191,7 @@ function resetRun() {
   G.ammo.pistol = 24;
   G.ammo.smg = 60;
   G.ammo.shotgun = 12;
+  G.ammo.rifle = 0;
   player.weapon = 'fists';
   setWeapon(player, 'fists');
 
@@ -1297,7 +1298,7 @@ function updateHUD(dt) {
   const w = WEAPONS[player.weapon];
   UI.wpName.textContent = w.name;
   UI.wpAmmo.textContent = w.ammo
-    ? `${G.ammo[w.ammo]} / ${w.ammo === 'pistol' ? 24 : w.ammo === 'smg' ? 120 : 20}`
+    ? `${G.ammo[w.ammo] ?? 0} / ${w.ammo === 'pistol' ? 24 : w.ammo === 'smg' ? 120 : w.ammo === 'rifle' ? 30 : 20}`
     : '—';
 
   // 通缉星与雷达脉冲边框

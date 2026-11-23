@@ -87,7 +87,7 @@ export function saveGame() {
     heat: G.heat,
     wanted: G.wanted,
     weapon: G.player?.weapon ?? G.weapon ?? 'fists',
-    ammo: { pistol: 0, smg: 0, shotgun: 0, ...(G.ammo || {}) },
+    ammo: { pistol: 0, smg: 0, shotgun: 0, rifle: 0, ...(G.ammo || {}) },
     health: G.player?.health ?? 100,
     armor: G.player?.armor ?? 0,
     x: G.player?.x ?? 0,

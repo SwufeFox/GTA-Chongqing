@@ -1158,15 +1158,17 @@ function paletteRow(t, pal, { sun, neon, amb, stars }) {
 }
 
 const DAY_KEYS = [
-    paletteRow(0, NIGHT, { sun: 0.06, neon: 0.55, amb: 0.72, stars: 0.95 }),   // 深夜
-    paletteRow(5, NIGHT, { sun: 0.10, neon: 0.50, amb: 0.74, stars: 0.88 }),   // 拂晓前
-    paletteRow(6.6, DAY, { sun: 0.90, neon: 0.30, amb: 0.92, stars: 0.10 }),   // 日出（玩家起始时刻）
+    // 路面自发光已归零，夜的亮度全部来自半球光 + 月光。ACES 的 toe 会把
+    // 低照度压掉约 4 倍，所以夜里的 amb 必须比白天高才落到「看得清但仍是夜」。
+    paletteRow(0, NIGHT, { sun: 0.80, neon: 0.55, amb: 7.60, stars: 0.95 }),   // 深夜
+    paletteRow(5, NIGHT, { sun: 0.85, neon: 0.50, amb: 7.70, stars: 0.88 }),   // 拂晓前
+    paletteRow(6.6, DAY, { sun: 0.95, neon: 0.30, amb: 2.60, stars: 0.10 }),   // 日出（玩家起始时刻）
     paletteRow(9, DAY, { sun: 2.30, neon: 0.06, amb: 1.05, stars: 0.0 }),      // 上午
     paletteRow(15, DAY, { sun: 2.35, neon: 0.05, amb: 1.06, stars: 0.0 }),     // 下午
-    paletteRow(18.2, DUSK, { sun: 1.10, neon: 0.28, amb: 0.88, stars: 0.0 }),  // 日落
-    paletteRow(19.6, DUSK, { sun: 0.30, neon: 0.45, amb: 0.78, stars: 0.35 }), // 蓝调
-    paletteRow(21, NIGHT, { sun: 0.08, neon: 0.55, amb: 0.72, stars: 0.92 }),  // 入夜
-    paletteRow(24, NIGHT, { sun: 0.06, neon: 0.55, amb: 0.72, stars: 0.95 }),  // 回到深夜
+    paletteRow(18.2, DUSK, { sun: 1.10, neon: 0.28, amb: 1.60, stars: 0.0 }),  // 日落
+    paletteRow(19.6, DUSK, { sun: 0.90, neon: 0.45, amb: 4.40, stars: 0.35 }), // 蓝调
+    paletteRow(21, NIGHT, { sun: 0.80, neon: 0.55, amb: 7.40, stars: 0.92 }),  // 入夜
+    paletteRow(24, NIGHT, { sun: 0.80, neon: 0.55, amb: 7.60, stars: 0.95 }),  // 回到深夜
 ];
 
 const _colA = new THREE.Color();
@@ -3824,15 +3826,12 @@ export function buildCity(scene, map, opts = {}) {
         matShop.emissiveIntensity = Math.min(winK, (0.25 + winK * 1.15) * gridPow);
         matGlass.emissiveIntensity = Math.min(winK, winK * 0.95 * gridPow);
 
-        // 路面 / 地面 / 人行道：白天完全归零，夜里也压在 k.neon 以下。
-        // 之前这里的 0.08~0.16 常量项让白天的沥青泛灰光、雨夜泛光糊在路面上。
-        const groundDay = k.neon < 0.2;
-        matGround.emissive.setHex(0x242432);
-        matGround.emissiveIntensity = groundDay ? 0 : Math.min(k.neon, k.neon * 0.28 * (1 - blackoutMix * 0.78));
-        matRoad.emissive.setHex(0x161826);
-        matRoad.emissiveIntensity = groundDay ? 0 : Math.min(k.neon, k.neon * 0.14 * (1 - blackoutMix * 0.85));
-        matSidewalk.emissive.setHex(0x262634);
-        matSidewalk.emissiveIntensity = groundDay ? 0 : Math.min(k.neon, k.neon * 0.24 * (1 - blackoutMix * 0.80));
+        // 路面 / 地面 / 人行道：自发光恒为 0（B7）。
+        // 原先的 0.08~0.16 常量项既让白天沥青泛灰光，又是夜里唯一的"路面亮度来源"——
+        // 现在改成完全靠 NIGHT 的半球光 + 0.20 月光，光是真的光，不是自发光。
+        matGround.emissiveIntensity = 0;
+        matRoad.emissiveIntensity = 0;
+        matSidewalk.emissiveIntensity = 0;
         // 江面自发光也只跟霓虹系数走，白天为 0（否则江面在正午泛紫）
         seaMat.emissiveIntensity = Math.min(k.neon, k.neon * 0.55 * (1 - blackoutMix * 0.7));
 

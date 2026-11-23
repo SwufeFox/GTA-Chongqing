@@ -36,8 +36,10 @@ export const NIGHT = {
   skyHor: '#2b3546',
   fog: '#1d2532',
   fogD: 0.0016,
-  hemiSky: '#2a3444',
-  hemiGnd: '#181a1e',
+  // 地面/路面自发光已归零，夜里的可读性完全靠半球光 + 微弱月光：
+  // 这两个色值配合 DAY_KEYS 里 NIGHT 行的 amb≈1.15 才够亮又不发灰。
+  hemiSky: '#3d4a5e',
+  hemiGnd: '#23262c',
   sun: '#7f93b8',
 };
 

@@ -803,6 +803,16 @@ function respawnAfter(title, line, kind, fee, placeKind) {
     revivePlayer(player, w.x + 4, w.z + 4);
     G.mode = 'play';
     saveGame();
+    /* 任务中阵亡 / 被捕：不静默回简报，直接落「搞砸了」面板
+       （从检查点重试 / 重新开始本单 / 放弃），G.mission 与检查点都还留着。 */
+    if (G.pendingRetry === 'checkpoint') {
+      G.pendingRetry = null;
+      if (G.mission && !G.mission.done) {
+        G.lastFailReason = kind === 'busted' ? '你被带进了分局。这单黄了。' : '你被放倒了。这单黄了。';
+        missionFailed();
+        return;
+      }
+    }
     // 丢掉的进度：任务中断，回简报重接
     if (G.mission && !G.mission.done) {
       G.mission = null;

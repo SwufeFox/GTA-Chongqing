@@ -41,6 +41,8 @@
     var radio = null;            // 当前电台（包含生成代数、模式、调度游标）
     var radioRafId = 0;
     var radioTimerId = 0;
+    /* 电台信号强度 0..1：隧道 / 桥下掉到 0.6，不进用户音乐音量 */
+    var radioSignal = 1;
 
     var gestureBound = false;
 
@@ -398,6 +400,19 @@
         horn: function (t, v) {
             tone(t, { type: 'sawtooth', freq: 380, dur: 0.16, gain: 0.18 * v });
             tone(t, { type: 'sawtooth', freq: 475, dur: 0.16, gain: 0.14 * v });
+        },
+
+        /* 中弹闷哼：短带通气声 + 80→120 Hz 三角波喉音 */
+        grunt: function (t, v) {
+            noise(t, { type: 'bandpass', freq: 430, freqEnd: 250, q: 1.8, dur: 0.15, gain: 0.30 * v });
+            tone(t, { type: 'triangle', freq: 80, freqEnd: 120, dur: 0.18, gain: 0.26 * v, attack: 0.012 });
+        },
+
+        /* 惊恐尖叫：0.5 秒上扬滑音 + 一层气声 */
+        scream: function (t, v) {
+            tone(t, { type: 'triangle', freq: 420, freqEnd: 980, dur: 0.5, gain: 0.22 * v, attack: 0.02 });
+            tone(t + 0.02, { type: 'sawtooth', freq: 520, freqEnd: 1240, dur: 0.46, gain: 0.07 * v, attack: 0.03 });
+            noise(t, { type: 'bandpass', freq: 900, freqEnd: 1700, q: 2.2, dur: 0.44, gain: 0.10 * v });
         }
     };
 
@@ -1472,6 +1487,7 @@
         }
         global.setTimeout(function () {
             try { r.gen.gain.disconnect(); } catch (e) { /* 已断开 */ }
+            try { if (r.gen.signal) { r.gen.signal.disconnect(); } } catch (e) { /* 已断开 */ }
         }, (fade + 400) | 0);
     }
 
@@ -1509,8 +1525,11 @@
 
         var station = STATIONS[index];
         var gen = { gain: ctx.createGain(), voices: [] };
+        gen.signal = ctx.createGain();
+        gen.signal.gain.value = radioSignal;
         gen.gain.gain.value = 0.0001;
-        gen.gain.connect(musicBus);
+        gen.gain.connect(gen.signal);
+        gen.signal.connect(musicBus);
 
         var stepDur = 60 / station.bpm / 4;
         var pattern = buildPattern(station);
@@ -1861,6 +1880,19 @@
         }
     }
 
+    /**
+     * 电台信号强度 0..1（桥下 / 隧道里衰减）。
+     * 只压电台实例自己的 signal 增益，不动 musicBus（玩家的音乐音量）。
+     * 时间常数 0.33 s ≈ 每秒 3 次到达目标，切格不会爆音。
+     */
+    function setRadioSignal(s) {
+        radioSignal = clamp01(s);
+        if (!ctx || !radio || !radio.gen.signal) { return; }
+        try {
+            radio.gen.signal.gain.setTargetAtTime(radioSignal, ctx.currentTime, 0.33);
+        } catch (e) { /* 忽略 */ }
+    }
+
     function now() {
         return ctx ? ctx.currentTime : 0;
     }
@@ -1894,6 +1926,7 @@
         stopRadio: stopRadio,
         setMusicVolume: setMusicVolume,
         setSfxVolume: setSfxVolume,
+        setRadioSignal: setRadioSignal,
         now: now,
         suspend: suspend,
         resume: resume,
@@ -1912,6 +1945,8 @@
                 ambienceGain: ambienceGain(),
                 ambienceDuck: ambDuck,
                 radioPlaying: !!radio,
+                radioSignal: radioSignal,
+                radioSignalGain: radio && radio.gen.signal ? radio.gen.signal.gain.value : radioSignal,
                 chatter: {
                     dispatch: chatterCounts.dispatch,
                     spotted: chatterCounts.spotted,

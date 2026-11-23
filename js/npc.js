@@ -32,6 +32,24 @@ const PED_HIP_Y = 0.90;
 
 /* 模块内时钟：恐慌计时不依赖 G.time（Node 里也能跑） */
 let pedClock = 0;
+
+/* 语音：全局 0.4 秒限流 + 25 米距离门限，避免一群人同时尖叫糊成一片 */
+let lastVoiceAt = -99;
+function pedVoice(ped, name, chance) {
+  if (!ped || ped.dead) return;
+  if (Math.random() >= chance) return;
+  const p = G.player;
+  if (!p) return;
+  const d = Math.hypot(ped.x - p.x, ped.z - p.z);
+  if (d > 25) return;
+  if (pedClock - lastVoiceAt < 0.4) return;
+  lastVoiceAt = pedClock;
+  const Audio = (typeof window !== 'undefined' && window.NB && window.NB.Audio) || null;
+  if (!Audio) return;
+  const vol = Math.max(0.15, 1 - d / 35);
+  if (typeof Audio.sfxAt === 'function') Audio.sfxAt(name, ped.x, ped.z, { volume: vol });
+  else if (typeof Audio.sfx === 'function') Audio.sfx(name, { volume: vol });
+}
 /* 行人距离 LOD 的节拍：0.25 s 一次，挂在 updatePeds 已有的遍历上，不额外扫一遍 */
 let pedLodAcc = 0;
 
@@ -189,6 +207,7 @@ function startPanic(ped, seconds, fromX, fromZ) {
   ped.idleTimer = 0;
   ped.chatTarget = null;
   ped.speed = Math.max(ped.speed || 0, FLEE_SPEED * 0.6);
+  pedVoice(ped, 'scream', 0.15);
 }
 
 /** 恐慌向 12 米内扩散；每个行人每轮恐慌只扫一遍 */
@@ -1061,6 +1080,7 @@ export function updatePeds(dt, ctx) {
     /* 中弹（hp 下降）→ 警员借墙 / 守卫压制；damageNpc 在 combat.js 改 hp */
     if (ped.hp < ped.hpLast) {
       ped.hpLast = ped.hp;
+      pedVoice(ped, 'grunt', 0.3);
       onNpcDamaged(ped, p);
     } else {
       ped.hpLast = ped.hp;
@@ -1320,7 +1340,7 @@ function fireAt(ped, player) {
   dir.x /= dl; dir.y /= dl; dir.z /= dl;
 
   import('./combat.js').then((m) => {
-    m.spawnBullet(fx, fy, fz, dir.x, dir.y, dir.z, 8, 50, false);
+    m.spawnBullet(fx, fy, fz, dir.x, dir.y, dir.z, 8, 50, false, ped);
   });
 }
 

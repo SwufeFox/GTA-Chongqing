@@ -37,7 +37,10 @@ export const NIGHT = {
   fog: '#1d2532',
   fogD: 0.0016,
   // 地面/路面自发光已归零，夜里的可读性完全靠半球光 + 微弱月光：
-  // 这两个色值配合 DAY_KEYS 里 NIGHT 行的 amb≈1.15 才够亮又不发灰。
+  // 这两个色值配合 DAY_KEYS 里 NIGHT 行的 amb≈7.6 才够亮又不发灰。
+  // 注意 amb 远高于白天（≈1.05）不是笔误：ACES 色调映射的 toe 会把低照度
+  // 压暗约 4 倍，而这里的 hemiSky/hemiGnd 本身比 DAY 暗约 8 倍，两者相抵
+  // 才落到「看得清但仍是夜」。把 NIGHT.amb 调回 1.x 会让街道重新变成黑的。
   hemiSky: '#3d4a5e',
   hemiGnd: '#23262c',
   sun: '#7f93b8',

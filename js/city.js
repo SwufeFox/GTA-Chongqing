@@ -523,16 +523,20 @@ function makeAsphaltTextures() {
         const mid = nMid(x, y);
         const crack = Math.abs(mid - 0.5) < 0.008 ? 0.72 : 1;
         const oil = nOil(x, y);
-        const oilK = oil > 0.60 ? 1 - (oil - 0.60) * 0.7 : 1;
-        const rawP = (nPuddle(x, y) - 0.57) / 0.14;
+        // 油渍与积水的**固定色压暗**必须很轻：贴图 9 米一循环、积水噪声只有 3 格，
+        // 压暗 26% 会在沥青上形成一块几米宽的深色椭圆，白天像污渍、夜里像黑洞。
+        // 湿感交给 roughness（镜面反射），不要交给 albedo。
+        const oilK = oil > 0.66 ? 1 - (oil - 0.66) * 0.42 : 1;
+        const rawP = (nPuddle(x, y) - 0.62) / 0.12;
         const puddle = rawP <= 0 ? 0 : (rawP >= 1 ? 1 : rawP * rawP * (3 - 2 * rawP));
-        const wetDark = 1 - puddle * 0.26;
+        const wetDark = 1 - puddle * 0.10;
         const v = (0.94 + (grain[y * S + x] - 0.5) * 0.28 + (mid - 0.5) * 0.48) * crack * oilK * wetDark;
         out.r = 0.255 * v;
         out.g = 0.265 * v;
         out.b = 0.298 * v;
         const dampRough = 0.64 + (mid - 0.5) * 0.16 + (oilK < 0.9 ? -0.10 : 0);
-        out.rough = dampRough + (0.14 - dampRough) * puddle;
+        // 0.14 太镜面：没有环境贴图时低粗糙度等于把这一片的天光反射走，反而更黑
+        out.rough = dampRough + (0.34 - dampRough) * puddle;
     });
 }
 

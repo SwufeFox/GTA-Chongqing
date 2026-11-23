@@ -43,7 +43,8 @@ function initGore(scene) {
   bloodMesh.receiveShadow = false;
   scene.add(bloodMesh);
 
-  const decalGeo = new THREE.PlaneGeometry(DECAL_SIZE, DECAL_SIZE);
+  /* 血迹贴片用圆面：方片会读成「一张牌」，圆形才像渗开的血渍 */
+  const decalGeo = new THREE.CircleGeometry(DECAL_SIZE * 0.5, 14);
   const decalMat = new THREE.MeshBasicMaterial({
     color: 0x3c0a0c, transparent: true, opacity: 0.62, depthWrite: false,
     polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
@@ -94,9 +95,12 @@ function addBloodDecal(x, z) {
   else G.decals[decalIdx] = entry;
 
   if (decalMesh) {
+    /* 轻微偏转 + 非等比缩放：叠在一起也不像盖印章（圆面没有角可露，纯为打散） */
+    const sx = 0.75 + Math.random() * 0.25;
+    const sy = sx * (0.8 + Math.random() * 0.4);
     _goreDummy.position.set(x, y, z);
-    _goreDummy.rotation.set(-Math.PI / 2, 0, (x * 7.13 + z * 3.71) % (Math.PI * 2));
-    _goreDummy.scale.set(1, 1, 1);
+    _goreDummy.rotation.set(-Math.PI / 2, 0, Math.random() * Math.PI * 2);
+    _goreDummy.scale.set(sx, sy, 1);
     _goreDummy.updateMatrix();
     decalMesh.setMatrixAt(decalIdx, _goreDummy.matrix);
     decalMesh.instanceMatrix.needsUpdate = true;

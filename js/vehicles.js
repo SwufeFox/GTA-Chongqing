@@ -319,6 +319,7 @@ function makeLabelTexture(text, fg, bg) {
   g.textBaseline = 'middle';
   g.fillText(text, 128, 52);
   const tex = new THREE.CanvasTexture(c);
+  tex.userData.shared = true;
   tex.needsUpdate = true;
   return tex;
 }
@@ -415,15 +416,70 @@ const chromeMat = new THREE.MeshStandardMaterial({
   emissive: 0x06080c, emissiveIntensity: 0.25,
 });
 
-/** 深色座舱内饰：中控台、方向盘、座椅靠背 */
-const interiorMat = new THREE.MeshStandardMaterial({
-  vertexColors: true, roughness: 0.92, metalness: 0.02,
-});
-
 /** 轮胎/轮毂：哑光，单独一份材质，别让车漆的清漆把橡胶也刷成塑料 */
 const wheelMat = new THREE.MeshStandardMaterial({
   vertexColors: true, roughness: 0.72, metalness: 0.28,
 });
+
+/* 玻璃 / 灯具 / 车牌 / 涂装全部共享材质：
+   以前每辆车都在 buildVehicleMesh 里 new 一套，28 辆车就是 100+ 个材质变体，
+   three 既不能合并状态，也要为每个材质单独排一次绘制。 */
+const glassMat = new THREE.MeshStandardMaterial({
+  color: 0x162636, roughness: 0.05, metalness: 0.14,
+  transparent: true, opacity: 0.64,
+  emissive: 0x08131d, emissiveIntensity: 0.45,
+});
+/** 灯组：基础材质（车灯自带亮度，不吃场景光），红/白/青靠顶点色区分 */
+const lampMat = new THREE.MeshBasicMaterial({ vertexColors: true, toneMapped: false });
+const lampBrakeMat = new THREE.MeshBasicMaterial({ vertexColors: true, toneMapped: false });
+lampBrakeMat.color.setRGB(1.55, 1.35, 1.25);
+const lampOffMat = new THREE.MeshBasicMaterial({ vertexColors: true, toneMapped: false });
+lampOffMat.color.setRGB(0.28, 0.28, 0.30);
+
+/* 这些材质/贴图被整条街的车共用：销毁一辆车（disposeMesh）时绝不能释放它们 */
+for (const m of [vcMat, trimMat, chromeMat, wheelMat, glassMat, lampMat, lampBrakeMat, lampOffMat]) {
+  m.userData.shared = true;
+}
+
+const plateMatCache = {};
+const decalMatCache = {};
+const wheelGeoCache = new Map();
+
+/** 车轮几何按车型缓存：同一车型的所有车共用一份轮胎/轮圈顶点 */
+function wheelGeometry(kind, wR, calCol) {
+  const key = `${kind}:${wR}:${calCol}`;
+  let geo = wheelGeoCache.get(key);
+  if (geo) return geo;
+  const parts = [];
+  parts.push({ geo: new THREE.TorusGeometry(wR - 0.07, 0.075, 7, 16), color: 0x121318 });
+  const barrelGeo = new THREE.CylinderGeometry(wR * 0.65, wR * 0.65, 0.14, 14, 1);
+  barrelGeo.rotateX(Math.PI / 2);
+  parts.push({ geo: barrelGeo, color: kind === 'moto' ? 0x1e9cb8 : 0x242934 });
+  const discGeo = new THREE.CylinderGeometry(wR * 0.50, wR * 0.50, 0.04, 12, 1);
+  discGeo.rotateX(Math.PI / 2);
+  parts.push({ geo: discGeo, color: 0xaab4c4 });
+  for (const face of [1, -1]) {
+    for (let k = 0; k < 5; k++) {
+      const a = (k / 5) * Math.PI * 2;
+      parts.push({
+        geo: new THREE.BoxGeometry(wR * 0.50, 0.042, 0.025),
+        rotZ: a,
+        x: Math.cos(a) * wR * 0.35,
+        y: Math.sin(a) * wR * 0.35,
+        z: face * 0.056,
+        color: kind === 'moto' ? 0x3df0ff : 0xc8d0de,
+      });
+    }
+    parts.push({ geo: new THREE.BoxGeometry(0.11, 0.14, 0.05), x: -wR * 0.32, y: 0.08, z: face * 0.02, color: calCol });
+  }
+  const hubGeo = new THREE.CylinderGeometry(0.075, 0.075, 0.15, 8, 1);
+  hubGeo.rotateX(Math.PI / 2);
+  parts.push({ geo: hubGeo, color: 0xe4e9f2 });
+  geo = mergeParts(parts);
+  geo.userData.shared = true;
+  wheelGeoCache.set(key, geo);
+  return geo;
+}
 
 const liveryCache = {};
 /** 生成并缓存车身涂装与顶灯贴图 */
@@ -617,6 +673,7 @@ function plateTexture(type) {
   g2.fillText(txt, 48, 15);
 
   const tex = new THREE.CanvasTexture(c);
+  tex.userData.shared = true;
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.needsUpdate = true;
   return tex;
@@ -628,18 +685,13 @@ function buildVehicleMesh(v) {
   const g = new THREE.Group();
   const kind = v.type;
 
-  const glassMat = new THREE.MeshStandardMaterial({
-    color: 0x162636, roughness: 0.05, metalness: 0.14,
-    transparent: true, opacity: 0.64,
-    emissive: 0x08131d, emissiveIntensity: 0.45,
-  });
-  const headMat = new THREE.MeshStandardMaterial({
-    color: 0xfff5d6, emissive: 0xffe8a8, emissiveIntensity: v.headlights ? 1.5 : 0, roughness: 0.16,
-  });
-  const tailMat = new THREE.MeshStandardMaterial({
-    color: 0x6d1414, emissive: 0xff2a18, emissiveIntensity: 0.5, roughness: 0.35,
-  });
-  const drlMat = new THREE.MeshBasicMaterial({ color: 0xdcf8ff, toneMapped: false });
+  /* 车辆零件的可视部件表：距离 LOD 与灯/轮动画都从这里取。
+     glass/lights/plate/wheels 各自一块网格，extras 只在近处显示。 */
+  const ud = {
+    glass: null, lights: null, plate: null, wheels: null, wheelSlots: null,
+    glowBar: null, siren: null, sirenGroup: null, taxiSign: null, radarDish: null,
+    decals: [], extras: [],
+  };
 
   const paint = [];
   const trim = [];
@@ -679,7 +731,9 @@ function buildVehicleMesh(v) {
     const shield = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.24, W * 0.42), glassMat);
     shield.position.set(L * 0.28, 0.96, 0);
     shield.rotation.z = 0.55;
+    shield.userData.noShadow = true;
     g.add(shield);
+    ud.glass = shield;
   } else {
     let lowerSec, cabinSec, roofSec;
 
@@ -924,94 +978,75 @@ function buildVehicleMesh(v) {
     trim.push({ geo: new THREE.BoxGeometry(0.16, 0.22, W * 0.98), x: L * 0.49, y: 0.50, color: 0x12141a });
     trim.push({ geo: new THREE.BoxGeometry(0.16, 0.22, W * 0.98), x: -L * 0.49, y: 0.50, color: 0x12141a });
 
-    g.add(new THREE.Mesh(loftX(cabin, 14, 3.2), glassMat));
+    const glassMesh = new THREE.Mesh(loftX(cabin, 14, 3.2), glassMat);
+    glassMesh.userData.noShadow = true;
+    g.add(glassMesh);
+    ud.glass = glassMesh;
   }
 
-  if (paint.length) g.add(new THREE.Mesh(mergeParts(paint), vcMat));
-  if (trim.length) g.add(new THREE.Mesh(mergeParts(trim), trimMat));
-  if (chrome.length) g.add(new THREE.Mesh(mergeParts(chrome), chromeMat));
-  if (interior.length) g.add(new THREE.Mesh(mergeParts(interior), interiorMat));
+  /* --- 车身：车漆/饰件/镀铬/内饰合成一块网格（顶点色区分材质感） ---
+     四块独立网格 = 每辆车 4 次绘制；合并后车漆的 clearcoat 稍微盖到饰件上，
+     但 28 辆车的绘制次数从 112 降到 28。 */
+  const bodyParts = paint.concat(trim, chrome, interior);
+  if (bodyParts.length) g.add(new THREE.Mesh(mergeParts(bodyParts), vcMat));
 
-  /* --- 车轮：轮胎环面 + 铝合金轮圈 + Y型辐条 + 内部刹车盘与卡钳 --- */
-  const wheels = [];
+  /* --- 车轮：4 个实例合成 1 次绘制（InstancedMesh），每帧只更新实例矩阵 --- */
   const wheelCoords = kind === 'moto'
     ? [[L * 0.34, 0, true], [-L * 0.34, 0, false]]
     : [[L * 0.32, W * 0.47, true], [L * 0.32, -W * 0.47, true], [-L * 0.32, W * 0.47, false], [-L * 0.32, -W * 0.47, false]];
   const wR = kind === 'moto' ? 0.36 : WHEEL_R;
   const calCol = (kind === 'sports' || kind === 'muscle') ? 0xd92638 : (kind === 'moto' ? 0x28c7d8 : 0x555c68);
-
-  for (const [xPos, zPos, isFront] of wheelCoords) {
-    const pivot = new THREE.Group();
-    pivot.position.set(xPos, wR, zPos);
-
-    const parts = [];
-    parts.push({ geo: new THREE.TorusGeometry(wR - 0.07, 0.075, 7, 16), color: 0x121318 });
-    const barrelGeo = new THREE.CylinderGeometry(wR * 0.65, wR * 0.65, 0.14, 14, 1);
-    barrelGeo.rotateX(Math.PI / 2);
-    parts.push({ geo: barrelGeo, color: kind === 'moto' ? 0x1e9cb8 : 0x242934 });
-    const discGeo = new THREE.CylinderGeometry(wR * 0.50, wR * 0.50, 0.04, 12, 1);
-    discGeo.rotateX(Math.PI / 2);
-    parts.push({ geo: discGeo, color: 0xaab4c4 });
-    for (const face of [1, -1]) {
-      for (let k = 0; k < 5; k++) {
-        const a = (k / 5) * Math.PI * 2;
-        parts.push({
-          geo: new THREE.BoxGeometry(wR * 0.50, 0.042, 0.025),
-          rotZ: a,
-          x: Math.cos(a) * wR * 0.35,
-          y: Math.sin(a) * wR * 0.35,
-          z: face * 0.056,
-          color: kind === 'moto' ? 0x3df0ff : 0xc8d0de,
-        });
-      }
-      parts.push({ geo: new THREE.BoxGeometry(0.11, 0.14, 0.05), x: -wR * 0.32, y: 0.08, z: face * 0.02, color: calCol });
+  const wheels = new THREE.InstancedMesh(wheelGeometry(kind, wR, calCol), wheelMat, wheelCoords.length);
+  wheels.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  wheels.userData.noShadow = false;
+  wheels.castShadow = true;
+  wheels.receiveShadow = false;
+  const wheelSlots = [];
+  {
+    const m = new THREE.Matrix4();
+    for (let i = 0; i < wheelCoords.length; i++) {
+      const [xPos, zPos, isFront] = wheelCoords[i];
+      wheelSlots.push({ x: xPos, y: wR, z: zPos, front: isFront });
+      m.makeTranslation(xPos, wR, zPos);
+      wheels.setMatrixAt(i, m);
     }
-    const hubGeo = new THREE.CylinderGeometry(0.075, 0.075, 0.15, 8, 1);
-    hubGeo.rotateX(Math.PI / 2);
-    parts.push({ geo: hubGeo, color: 0xe4e9f2 });
-
-    const wMesh = new THREE.Mesh(mergeParts(parts), wheelMat);
-    pivot.add(wMesh);
-    g.add(pivot);
-    wheels.push({ pivot, tire: wMesh, front: isFront, side: zPos >= 0 ? 1 : -1 });
+    wheels.instanceMatrix.needsUpdate = true;
+    // 轮子绕自身轴旋转是刚性旋转，初始包围球在转向/滚动后依然有效
+    wheels.computeBoundingSphere();
   }
+  g.add(wheels);
+  ud.wheels = wheels;
+  ud.wheelSlots = wheelSlots;
 
-  /* --- 多段车灯（投射主灯 + 独立发光日行眉灯 + 尾灯/高位刹车灯） --- */
-  const headGeo = kind === 'moto'
-    ? mergeParts([{ geo: new THREE.BoxGeometry(0.08, 0.14, 0.20), x: L * 0.44, y: 0.72, z: 0, color: 0xfff4d0 }])
-    : kind === 'muscle'
-      ? mergeParts([
-          { geo: new THREE.BoxGeometry(0.06, 0.12, 0.13), x: L * 0.486, y: 0.62, z: W * 0.32, color: 0xfff4d0 },
-          { geo: new THREE.BoxGeometry(0.06, 0.12, 0.13), x: L * 0.486, y: 0.62, z: W * 0.21, color: 0xfff4d0 },
-          { geo: new THREE.BoxGeometry(0.06, 0.12, 0.13), x: L * 0.486, y: 0.62, z: -W * 0.21, color: 0xfff4d0 },
-          { geo: new THREE.BoxGeometry(0.06, 0.12, 0.13), x: L * 0.486, y: 0.62, z: -W * 0.32, color: 0xfff4d0 },
-        ])
-      : mergeParts([
-          { geo: new THREE.BoxGeometry(0.06, 0.15, 0.30), x: L * 0.486, y: 0.62, z: W * 0.27, color: 0xfff4d0 },
-          { geo: new THREE.BoxGeometry(0.06, 0.15, 0.30), x: L * 0.486, y: 0.62, z: -W * 0.27, color: 0xfff4d0 },
-        ]);
-  const headlights = [new THREE.Mesh(headGeo, headMat)];
-  g.add(headlights[0]);
-  if (kind !== 'moto') {
-    const drl = new THREE.Mesh(mergeParts([
-      { geo: new THREE.BoxGeometry(0.04, 0.025, 0.32), x: L * 0.490, y: 0.70, z: W * 0.27, color: 0xdcf8ff },
-      { geo: new THREE.BoxGeometry(0.04, 0.025, 0.32), x: L * 0.490, y: 0.70, z: -W * 0.27, color: 0xdcf8ff },
-    ]), drlMat);
-    drl.userData.noShadow = true;
-    g.add(drl);
+  /* --- 车灯：主灯 + 日行眉灯 + 尾灯合成一块（顶点色），刹车/熄灭靠换材质 --- */
+  const lampParts = [];
+  if (kind === 'moto') {
+    lampParts.push({ geo: new THREE.BoxGeometry(0.08, 0.14, 0.20), x: L * 0.44, y: 0.72, z: 0, color: 0xfff4d0 });
+    lampParts.push({ geo: new THREE.BoxGeometry(0.06, 0.10, 0.20), x: -L * 0.46, y: 0.72, z: 0, color: 0xff2a18 });
+  } else {
+    if (kind === 'muscle') {
+      lampParts.push({ geo: new THREE.BoxGeometry(0.06, 0.12, 0.13), x: L * 0.486, y: 0.62, z: W * 0.32, color: 0xfff4d0 });
+      lampParts.push({ geo: new THREE.BoxGeometry(0.06, 0.12, 0.13), x: L * 0.486, y: 0.62, z: W * 0.21, color: 0xfff4d0 });
+      lampParts.push({ geo: new THREE.BoxGeometry(0.06, 0.12, 0.13), x: L * 0.486, y: 0.62, z: -W * 0.21, color: 0xfff4d0 });
+      lampParts.push({ geo: new THREE.BoxGeometry(0.06, 0.12, 0.13), x: L * 0.486, y: 0.62, z: -W * 0.32, color: 0xfff4d0 });
+    } else {
+      lampParts.push({ geo: new THREE.BoxGeometry(0.06, 0.15, 0.30), x: L * 0.486, y: 0.62, z: W * 0.27, color: 0xfff4d0 });
+      lampParts.push({ geo: new THREE.BoxGeometry(0.06, 0.15, 0.30), x: L * 0.486, y: 0.62, z: -W * 0.27, color: 0xfff4d0 });
+    }
+    lampParts.push({ geo: new THREE.BoxGeometry(0.04, 0.025, 0.32), x: L * 0.490, y: 0.70, z: W * 0.27, color: 0xdcf8ff });
+    lampParts.push({ geo: new THREE.BoxGeometry(0.04, 0.025, 0.32), x: L * 0.490, y: 0.70, z: -W * 0.27, color: 0xdcf8ff });
+    if (kind === 'sports') {
+      lampParts.push({ geo: new THREE.BoxGeometry(0.06, 0.11, W * 0.84), x: -L * 0.488, y: 0.64, z: 0, color: 0xff2a18 });
+    } else {
+      lampParts.push({ geo: new THREE.BoxGeometry(0.06, 0.15, 0.30), x: -L * 0.486, y: 0.64, z: W * 0.27, color: 0xff2a18 });
+      lampParts.push({ geo: new THREE.BoxGeometry(0.06, 0.15, 0.30), x: -L * 0.486, y: 0.64, z: -W * 0.27, color: 0xff2a18 });
+      lampParts.push({ geo: new THREE.BoxGeometry(0.04, 0.04, 0.42), x: -L * 0.30, y: roofY - 0.02, z: 0, color: 0xff2a18 });
+    }
   }
-
-  const tailGeo = kind === 'moto'
-    ? mergeParts([{ geo: new THREE.BoxGeometry(0.06, 0.10, 0.20), x: -L * 0.46, y: 0.72, z: 0, color: 0x6d1414 }])
-    : kind === 'sports'
-      ? mergeParts([{ geo: new THREE.BoxGeometry(0.06, 0.11, W * 0.84), x: -L * 0.488, y: 0.64, z: 0, color: 0x8f1020 }])
-      : mergeParts([
-          { geo: new THREE.BoxGeometry(0.06, 0.15, 0.30), x: -L * 0.486, y: 0.64, z: W * 0.27, color: 0x6d1414 },
-          { geo: new THREE.BoxGeometry(0.06, 0.15, 0.30), x: -L * 0.486, y: 0.64, z: -W * 0.27, color: 0x6d1414 },
-          { geo: new THREE.BoxGeometry(0.04, 0.04, 0.42), x: -L * 0.30, y: roofY - 0.02, z: 0, color: 0x6d1414 },
-        ]);
-  const taillights = [new THREE.Mesh(tailGeo, tailMat)];
-  g.add(taillights[0]);
+  const lights = new THREE.Mesh(mergeParts(lampParts), v.headlights ? lampMat : lampOffMat);
+  lights.userData.noShadow = true;
+  g.add(lights);
+  ud.lights = lights;
 
   if (kind === 'sports') {
     const glowBar = new THREE.Mesh(
@@ -1021,39 +1056,49 @@ function buildVehicleMesh(v) {
     glowBar.position.set(0, 0.23, 0);
     glowBar.userData.noShadow = true;
     g.add(glowBar);
+    ud.glowBar = glowBar;
+    ud.extras.push(glowBar);
   }
 
-  /* --- 前后重庆车牌 --- */
-  const plateMat = new THREE.MeshStandardMaterial({ map: plateTexture(kind), roughness: 0.72, metalness: 0.02 });
-  const plateRear = new THREE.Mesh(
-    new THREE.PlaneGeometry(kind === 'moto' ? 0.32 : 0.52, kind === 'moto' ? 0.12 : 0.16),
-    plateMat
-  );
-  plateRear.position.set(-L * 0.49 - (kind === 'moto' ? 0.02 : 0.09), kind === 'moto' ? 0.58 : 0.55, 0);
-  plateRear.rotation.y = -Math.PI / 2;
-  g.add(plateRear);
+  /* --- 前后重庆车牌：两块合并成一块；贴图按车型缓存 --- */
+  let plateMat = plateMatCache[kind];
+  if (!plateMat) {
+    plateMat = new THREE.MeshStandardMaterial({ map: plateTexture(kind), roughness: 0.72, metalness: 0.02 });
+    plateMat.userData.shared = true;
+    plateMatCache[kind] = plateMat;
+  }
+  const plateParts = [{
+    geo: new THREE.PlaneGeometry(kind === 'moto' ? 0.32 : 0.52, kind === 'moto' ? 0.12 : 0.16),
+    x: -L * 0.49 - (kind === 'moto' ? 0.02 : 0.09),
+    y: kind === 'moto' ? 0.58 : 0.55,
+    rotY: -Math.PI / 2,
+  }];
   if (kind !== 'moto') {
-    const plateFront = new THREE.Mesh(new THREE.PlaneGeometry(0.48, 0.14), plateMat);
-    plateFront.position.set(L * 0.49 + 0.085, 0.48, 0);
-    plateFront.rotation.y = Math.PI / 2;
-    g.add(plateFront);
+    plateParts.push({ geo: new THREE.PlaneGeometry(0.48, 0.14), x: L * 0.49 + 0.085, y: 0.48, rotY: Math.PI / 2 });
   }
+  const plate = new THREE.Mesh(mergeParts(plateParts), plateMat);
+  plate.userData.noShadow = true;
+  g.add(plate);
+  ud.plate = plate;
 
-  const ud = {
-    wheels, headlights, taillights, tailMat, headMat,
-    siren: null, taxiSign: null, radarDish: null, decals: [],
-  };
-
-  /* --- 车厢涂装贴花（出租 / 警车 / 急救 / 监控车） --- */
+  /* --- 车厢涂装贴花（出租 / 警车 / 急救 / 监控车）：两侧合并成一块，材质共享 --- */
   const addSideDecals = (texKey, lenRatio = 0.48, h = 0.38, yPos = 0.64) => {
-    const mat = new THREE.MeshBasicMaterial({ map: getLiveryTexture(texKey), transparent: true, depthWrite: false });
-    for (const sz of [1, -1]) {
-      const decal = new THREE.Mesh(new THREE.PlaneGeometry(L * lenRatio, h), mat);
-      decal.position.set(kind === 'ambulance' ? -L * 0.12 : -L * 0.02, yPos, sz * (W * 0.49 + 0.014));
-      decal.rotation.y = sz > 0 ? 0 : Math.PI;
-      g.add(decal);
-      ud.decals.push(decal);
+    let mat = decalMatCache[texKey];
+    if (!mat) {
+      mat = new THREE.MeshBasicMaterial({ map: getLiveryTexture(texKey), transparent: true, depthWrite: false });
+      mat.userData.shared = true;
+      decalMatCache[texKey] = mat;
     }
+    const zOff = W * 0.49 + 0.014;
+    const xPos = kind === 'ambulance' ? -L * 0.12 : -L * 0.02;
+    const decal = new THREE.Mesh(mergeParts([
+      { geo: new THREE.PlaneGeometry(L * lenRatio, h), x: xPos, y: yPos, z: zOff },
+      { geo: new THREE.PlaneGeometry(L * lenRatio, h), x: xPos, y: yPos, z: -zOff, rotY: Math.PI },
+    ]), mat);
+    decal.userData.noShadow = true;
+    g.add(decal);
+    ud.decals.push(decal);
+    ud.extras.push(decal);
   };
 
   if (kind === 'taxi') {
@@ -1065,6 +1110,7 @@ function buildVehicleMesh(v) {
     sign.position.set(-L * 0.04, roofTop + 0.13, 0);   // 0.12 = 灯箱半高，向下留 1 cm 压在车顶
     g.add(sign);
     ud.taxiSign = sign;
+    ud.extras.push(sign);
   }
 
   if (v.isPolice || kind === 'ambulance') {
@@ -1084,6 +1130,7 @@ function buildVehicleMesh(v) {
     bar.position.set(kind === 'ambulance' ? L * 0.16 : -L * 0.04, roofTop + 0.12, 0);
     g.add(bar);
     ud.siren = [redMat, blueMat];
+    ud.sirenGroup = bar;
 
     if (v.isPolice) addSideDecals('police', 0.48, 0.34, 0.62);
     if (kind === 'ambulance') addSideDecals('ambulance', 0.54, 0.46, 1.30);
@@ -1114,6 +1161,7 @@ function buildVehicleMesh(v) {
     radar.position.set(-L * 0.14, roofY + 0.18, 0);
     g.add(radar);
     ud.radarDish = radar;
+    ud.extras.push(radar);
   }
 
   g.traverse((o) => { if (o.isMesh) { o.castShadow = !o.userData.noShadow; o.receiveShadow = false; } });
@@ -1139,7 +1187,48 @@ function buildVehicleMesh(v) {
 
   g.traverse((o) => { if (o.isMesh) { o.castShadow = !o.userData.noShadow; o.receiveShadow = false; } });
   g.userData.vparts = ud;
+  applyVehicleLOD(v, ud);
   return g;
+}
+
+/** 车辆距离分档：近处全细节 / 中距离车身+轮 / 远处只有车身 */
+const VEHICLE_NEAR = 55;
+const VEHICLE_MID = 110;
+
+function vehicleDistance(v) {
+  const p = G.player;
+  return p ? Math.hypot(v.x - p.x, v.z - p.z) : 0;
+}
+
+/**
+ * 车辆距离 LOD（0.25 s 一次，不做逐帧判断）：
+ *  >110 m 只留车身（1 次绘制）；55–110 m 加回轮胎（InstancedMesh 1 次）；
+ *  近处才有玻璃 / 灯 / 贴花 / 顶灯。玩家自己的车永远全细节。
+ */
+function applyVehicleLOD(v, ud, dist) {
+  if (!ud) return;
+  const player = v.driver === 'player';
+  const d = dist === undefined ? vehicleDistance(v) : dist;
+  const near = player || d <= VEHICLE_NEAR;
+  const mid = player || d <= VEHICLE_MID;
+  if (ud.glass) ud.glass.visible = near;
+  if (ud.lights) ud.lights.visible = near;
+  if (ud.plate) ud.plate.visible = player;
+  if (ud.wheels) ud.wheels.visible = mid;
+  for (let i = 0; i < ud.extras.length; i++) ud.extras[i].visible = near;
+  // 警灯是玩法信息（远处也能看到闪烁），中距离保留
+  if (ud.sirenGroup) ud.sirenGroup.visible = mid;
+  v.lodTier = near ? 2 : mid ? 1 : 0;
+}
+
+/** 按 0.25 s 节拍刷新一辆车的距离 LOD（停放车 / 行驶车共用）。 */
+function tickVehicleLOD(v) {
+  const ud = v.mesh && v.mesh.userData.vparts;
+  if (!ud) return;
+  const nowT = G.time || 0;
+  if (nowT - (v.lodAt || -1) < 0.25) return;
+  v.lodAt = nowT;
+  applyVehicleLOD(v, ud);
 }
 
 /** 灯带最底部的本地 y（没有灯带返回 NaN） */
@@ -1295,8 +1384,10 @@ export function updateVehicle(v, dt, ctx) {
     if (v.mesh) {
       updateVehiclePose(v, dt, 0, 0);
       const ud = v.mesh.userData.vparts;
-      if (ud && ud.tailMat) ud.tailMat.emissiveIntensity = 0;
-      if (ud && ud.headMat) ud.headMat.emissiveIntensity = 0;
+      if (ud && ud.lights) {
+        ud.lights.material = lampOffMat;
+        ud.lampState = 0;
+      }
     }
     // 黑烟
     const c = Math.cos(v.angle), s = Math.sin(v.angle);
@@ -1320,7 +1411,10 @@ export function updateVehicle(v, dt, ctx) {
       v.speed = 0; v.vx = 0; v.vz = 0;
       v.throttle = 0; v.brake = 0; v.steer = 0;
       // 被别车撞开（resolveVehicleCollisions 推了位置）时，网格跟上即可
-      if (v.mesh) updateVehiclePose(v, dt, 0, 0);
+      if (v.mesh) {
+        updateVehiclePose(v, dt, 0, 0);
+        tickVehicleLOD(v);
+      }
       return;
     }
   }
@@ -1651,6 +1745,13 @@ function updateVehiclePose(v, dt, lat, longitudinalAccel) {
   v.mesh.rotation.x = (v.bodyRoll || 0) + (v.terrainRoll || 0);
 }
 
+/* 车轮实例矩阵的复用缓冲（避免每帧分配） */
+const _wheelM = new THREE.Matrix4();
+const _wheelQ = new THREE.Quaternion();
+const _wheelE = new THREE.Euler(0, 0, 0, 'YZX');
+const _wheelP = new THREE.Vector3();
+const _wheelS = new THREE.Vector3(1, 1, 1);
+
 /* ---------- 视觉：车轮正转、转向、刹车灯、警灯/雷达、排气管回火、刹车印 ---------- */
 function updateVehicleVisual(v, dt, lat, longitudinalAccel) {
   if (!v.mesh) return;
@@ -1660,16 +1761,35 @@ function updateVehicleVisual(v, dt, lat, longitudinalAccel) {
 
   // 修复车轮旋转方向：沿 +X 前进需负向绕 Z 轴转动 (-roll)
   const wR = v.type === 'moto' ? 0.36 : WHEEL_R;
-  const roll = (v.speed / wR) * dt;
   const steerAngle = (v.steerCur ?? v.steer) * 0.5;
   v.steerAngle = steerAngle;
-  for (const w of ud.wheels) {
-    w.tire.rotation.z -= roll;
-    if (w.front) w.pivot.rotation.y = -steerAngle;
+  // 车轮：4 个实例共 1 次绘制；只有近/中距离可见时才推进矩阵
+  const wheels = ud.wheels;
+  if (wheels && wheels.visible) {
+    v.wheelRoll = (v.wheelRoll || 0) - (v.speed / wR) * dt;
+    const slots = ud.wheelSlots;
+    for (let i = 0; i < slots.length; i++) {
+      const slot = slots[i];
+      _wheelE.set(0, slot.front ? -steerAngle : 0, v.wheelRoll);
+      _wheelQ.setFromEuler(_wheelE);
+      _wheelP.set(slot.x, slot.y, slot.z);
+      _wheelM.compose(_wheelP, _wheelQ, _wheelS);
+      wheels.setMatrixAt(i, _wheelM);
+    }
+    wheels.instanceMatrix.needsUpdate = true;
   }
 
-  if (ud.tailMat) ud.tailMat.emissiveIntensity = v.brakeLight ? 2.6 : 0.5;
-  if (ud.headMat) ud.headMat.emissiveIntensity = v.headlights ? 1.4 : 0;
+  // 车灯：单块网格，刹车/熄灭切换共享材质（不增加绘制次数）
+  if (ud.lights) {
+    const lampState = v.brakeLight ? 2 : (v.headlights ? 1 : 0);
+    if (ud.lampState !== lampState) {
+      ud.lampState = lampState;
+      ud.lights.material = lampState === 2 ? lampBrakeMat : lampState === 1 ? lampMat : lampOffMat;
+    }
+  }
+
+  // 距离 LOD：0.25 s 一次（与 AI 物理降频同一节拍）
+  tickVehicleLOD(v);
 
   // 警灯 / 急救灯闪烁
   if (ud.siren) {
@@ -2380,16 +2500,16 @@ function scorchVehicle(v) {
   }
 }
 
-/** 释放网格资源 */
+/** 释放网格资源（共享的材质/几何/贴图只跳过，不能跟着一辆车释放） */
 function disposeMesh(mesh) {
   mesh.traverse((o) => {
     if (!o.isMesh) return;
-    o.geometry.dispose();
+    if (!o.geometry.userData.shared) o.geometry.dispose();
     const mats = Array.isArray(o.material) ? o.material : [o.material];
     for (const m of mats) {
-      if (!m) continue;
+      if (!m || m.userData.shared) continue;
       // 车牌/顶灯/警徽都是每车一张贴图；头灯光斑那张是全局共用的，不能跟着释放
-      if (m.map && m.map !== poolTex) m.map.dispose();
+      if (m.map && !m.map.userData.shared && m.map !== poolTex) m.map.dispose();
       m.dispose();
     }
   });

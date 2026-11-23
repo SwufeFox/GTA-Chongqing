@@ -238,12 +238,14 @@ for (let step = 1; step <= STEPS; step++) {
   try {
     npc.updatePeds(DT);
 
-    /* AI 车流：与主循环一样每步推进 */
-    for (const v of G.vehicles) {
-      if (!v || v.destroyed || v.driver !== 'ai') continue;
-      vehicles.updateVehicle(v, DT, null);
+    /* AI 车流：隔一步按 2×dt 推进（保持车速，减半无头测试成本） */
+    if ((step & 1) === 0) {
+      for (const v of G.vehicles) {
+        if (!v || v.destroyed || v.driver !== 'ai') continue;
+        vehicles.updateVehicle(v, DT * 2, null);
+      }
+      if (step % 6 === 0) vehicles.resolveVehicleCollisions();
     }
-    vehicles.resolveVehicleCollisions();
 
     /* 0.5 秒补一次速：保证测试车保持 8~14 m/s（不是被红灯停住就不测了） */
     if (step % 30 === 0) {

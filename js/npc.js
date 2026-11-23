@@ -1569,6 +1569,19 @@ export function updatePeds(dt, ctx) {
         ped.waitX = null;                 // 回到锚点，释放个人站位
         ped.waitZ = null;
       }
+      /* 站回锚点后再确认一次近距离来车：别在最后一秒踩上沥青 */
+      if (ped.crossCommit && ped.waitX == null && !ped.crossing &&
+          ped.waitT < CROSS_WAIT_MAX && crossingClosingFast(ped)) {
+        ped.waitingCross = true;
+        ped.waitT += dt;
+        ped.speed = damp(ped.speed, 0, 10, dt);
+        resolveCollisions(ped, ped.radius);
+        avoidVehicles(ped, dt);
+        postMove(ped, dt);
+        applyAnimation(ped, dt);
+        syncMesh(ped, dt);
+        continue;
+      }
       /* 已经在马路中间：14 米内有车快速逼近就加速穿过 */
       if (ped.crossing) {
         ped.hurryCheck -= dt;

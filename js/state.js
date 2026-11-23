@@ -41,14 +41,11 @@ export const G = {
   weather: { kind: 'clear', since: 0, mix: 0 },
   decals: [],           // 弹孔 / 胎痕
 
-  /* 数值状态 */
+  /* 数值状态（玩家自身的数值只在 G.player 上，别在这里放镜像） */
   money: 0,
   wanted: 0,            // 0..5 通缉星
   heat: 0,              // 通缉累积强度（浮点）
-  weapon: 'fists',      // 'fists' | 'pistol' | 'smg' | 'shotgun' | 'rifle' | 'sniper'
   ammo: { pistol: 0, smg: 0, shotgun: 0, rifle: 0, sniper: 0 },
-  health: 100,
-  armor: 0,
   radioIndex: 0,
   time: 0,              // 累计秒
   timeOfDay: 6.6,       // 清晨，能见度最好

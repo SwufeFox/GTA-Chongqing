@@ -62,7 +62,7 @@ const { buildCity } = await import('./city.js');
 const { G, buildColliderIndex, worldToCell, isRoad, terrainHeightAt } = await import('./state.js');
 const npc = await import('./npc.js');
 const sw = await import('./world/sidewalks.js');
-const { makeRng, clamp } = await import('./core.js');
+const { makeRng } = await import('./core.js');
 
 const rng = makeRng(0x9c0ffee);
 
@@ -129,8 +129,7 @@ let guardMoved = 0;
 let guardLeftPost = 0;
 
 /* ---------- 采样工具 ---------- */
-const S = sw.BAND;
-const BAND_TOL = 1.5;
+const BAND_TOL = 1.5;           // 人行道带容差（与 sidewalks.js 一致）
 
 /** 世界点是否在沥青上（与 state.js surfaceHeightAt 的路面判定同源） */
 function onAsphalt(x, z) {

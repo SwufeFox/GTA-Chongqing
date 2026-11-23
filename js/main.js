@@ -1695,12 +1695,24 @@ function consumeFrameEdges() {
 
 let lastDispatchWanted = 0;
 
+/* ---- 低频维护累加器 ----
+   交通/停车 4 Hz、行人密度 2 Hz、喷漆 10 Hz、氛围 10 Hz。
+   这些函数每次都要扫全表（1053 段车道 / 全车 / 全行人），60 Hz 跑没有意义。 */
+const TRAFFIC_PERIOD = 0.25;
+const PED_PERIOD = 0.5;
+const PAINT_PERIOD = 0.1;
+const ATMOS_PERIOD = 0.1;
+let trafficAcc = TRAFFIC_PERIOD;
+let pedAcc = PED_PERIOD;
+let paintAcc = PAINT_PERIOD;
+let atmosAcc = ATMOS_PERIOD;
+
 /** 模拟：只有这里能改世界状态，dt 恒等于 STEP。 */
 function step(dt) {
   if (G.mode === 'wasted' && G.wasted) {
     const sdt = dt * 0.22;
     G.time += sdt;
-    G.timeOfDay = (G.timeOfDay + sdt / 180) % 24;
+    G.timeOfDay = (G.timeOfDay + sdt / 1440) % 24;
     city?.setBlackout?.(!!G.blackout);
     city?.update(sdt, G.timeOfDay);
     updateAtmosphere(sdt, G.timeOfDay);
@@ -1726,7 +1738,7 @@ function step(dt) {
   tickCutscene(dt);
 
   if (G.mode === 'play' || G.mode === 'cutscene' || G.mode === 'brief') {
-    G.timeOfDay = (G.timeOfDay + dt / 180) % 24;
+    G.timeOfDay = (G.timeOfDay + dt / 1440) % 24;
     city?.setBlackout?.(!!G.blackout);
     city?.update(dt, G.timeOfDay);
     updateAtmosphere(dt, G.timeOfDay);
@@ -1748,7 +1760,12 @@ function step(dt) {
     updateEffects(dt);
     updatePeds(dt);
     despawnFarPeds();
-    maintainPedDensity(20 + G.wanted);
+    pedAcc += dt;
+    if (pedAcc >= PED_PERIOD) {
+      // GTA 式人口：通缉等级越高，街上越空；0 星最热闹
+      maintainPedDensity(G.wanted >= 5 ? 10 : G.wanted >= 4 ? 14 : G.wanted >= 2 ? 24 : 42);
+      pedAcc = 0;
+    }
     updatePickups(dt);
 
     // 交通：星级越高，民用车辆越少（GTA 的 5★ 封锁感）；深夜车流减少到 60%

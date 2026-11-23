@@ -69,6 +69,7 @@ function snapshotCheckpoint() {
   if (!cp) return null;
   return {
     step: cp.step | 0,
+    hp: Number(cp.hp) || 100,
     armor: Number(cp.armor) || 0,
     ammo: { ...(cp.ammo || {}) },
     x: Number(cp.x) || 0,

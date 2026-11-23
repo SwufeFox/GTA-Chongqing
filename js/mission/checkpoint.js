@@ -30,6 +30,8 @@ export function captureCheckpoint(step) {
   const spot = snapToRoad(p.x, p.z);
   const cp = {
     step,
+    /* 检查点是「这个目标重新开始」：满血重来，不再带着上一轮的血量 */
+    hp: 100,
     armor: p.armor ?? 0,
     ammo: { ...G.ammo },
     x: spot.x,
@@ -64,6 +66,7 @@ export function restoreCheckpoint() {
   if (cp.ammo) G.ammo = { ...G.ammo, ...cp.ammo };
 
   placePlayer(p, cp.x, cp.z);
+  p.health = cp.hp ?? 100;
 
   if (cp.veh) {
     const v = createVehicle(cp.veh, cp.x, cp.z, p.angle ?? 0, { driver: null, speed: 0 });

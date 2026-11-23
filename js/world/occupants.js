@@ -279,13 +279,16 @@ export function occupantCounts() {
 
 /**
  * 这辆车该坐几个人（0–2）。
- * 注意：追捕警车的 driver 是 'pursuit'，路障警车则 driver 被清空但车里仍有两名警员。
+ * 注意：追捕警车的 driver 是 'pursuit'；警员下车后车辆仍保留 driver
+ * （追捕计数 / 残骸回收要用），由 police.js 打 crewOut 标记——此时车里是空的。
+ * 路障车同样把警员全部放在车外。
  */
 function seatCount(v, hash) {
   if (v.destroyed) return 0;
   if (v.driver === 'player') return 1;              // 玩家自己在开：只画玩家
-  if (v.type === 'moto') return v.driver != null || v.roadblock ? 1 : 0;
-  if (v.isPolice) return v.roadblock || v.driver != null ? 2 : 0;
+  if (v.isPolice && (v.crewOut || v.roadblock)) return 0;  // 警员已在车外，cruiser 空车
+  if (v.type === 'moto') return v.driver != null ? 1 : 0;
+  if (v.isPolice) return v.driver != null ? 2 : 0;
   if (v.driver == null) return 0;                   // 路边停放 / 熄火的车没人
   if (v.type === 'taxi' && ((hash >>> 4) % 100) < TAXI_PAX_PCT) return 2;
   return 1;

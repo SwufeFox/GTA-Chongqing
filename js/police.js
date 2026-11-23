@@ -494,6 +494,9 @@ function deployFootCops(car, count, postX, postZ, postR, out) {
     out?.push(ped);
     spawned++;
   }
+  /* 真的有人下车了：这辆车从此是空车（乘员系统据此不再画车内的人）。
+     用标记而不是清 driver —— 追捕计数 / 残骸回收都还认这个 driver。 */
+  if (spawned > 0) car.crewOut = true;
   return spawned;
 }
 

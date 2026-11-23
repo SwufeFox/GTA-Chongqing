@@ -1,15 +1,15 @@
 /* ============================================================
    _occupycheck.mjs — 车内乘员的无头验收
    ------------------------------------------------------------
-   建 12 辆载具（轿车 / 出租 / 警车 / 厢货 / 卡车 / 机车 / 越野 / 救护），
-   覆盖有司机、玩家驾驶、路边停放、被炸、路障警车五种状态，
+   建 13 辆载具（轿车 / 出租 / 警车 / 厢货 / 卡车 / 机车 / 越野 / 救护），
+   覆盖有司机、玩家驾驶、路边停放、被炸、路障警车、警员下车六种状态，
    然后断言：
      (i)   occupantCounts() 的司机 / 骑手 / 乘客数与规则一致；
      (ii)  每个实例矩阵不含 NaN，且落在对应车的车厢盒内
            （|x| < len/2、|z| < wid/2、座位高度 ≤ 车顶）；
      (iii) 头顶（实例 y + 皮肤包围盒顶 × 缩放）不穿出该车 roofY；
      (iv)  左舵：驾驶位在 +z（车左侧），副驾在 −z；
-     (v)   炸毁 / 停放车没有实例，玩家车只有 1 个；
+     (v)   炸毁 / 停放 / 路障 / crewOut 车没有实例，玩家车只有 1 个；
      (vi)  玩家离开 95 m 后全部隐藏，回来再出现。
    用法：node js/_occupycheck.mjs
    ============================================================ */
@@ -92,7 +92,8 @@ const DEFS = [
   { type: 'sedan',     driver: 'ai', destroyed: true },
   { type: 'sedan',     driver: null },                       // 路边停放
   { type: 'sedan',     driver: 'player' },                   // 玩家驾驶
-  { type: 'police',    driver: null, roadblock: true },      // 路障：司机在车外，车里仍有两名警员
+  { type: 'police',    driver: null, roadblock: true },      // 路障：警员全部在车外
+  { type: 'police',    driver: 'ai', crewOut: true },        // 已下车：cruiser 是空车
   { type: 'suv',       driver: 'ai' },
   { type: 'ambulance', driver: 'ai' },
 ];
@@ -102,6 +103,7 @@ DEFS.forEach((d, i) => {
   const v = createVehicle(d.type, (i - 5.5) * 8, -3, 0, { driver: d.driver });
   if (d.destroyed) v.destroyed = true;
   if (d.roadblock) { v.roadblock = true; v.driver = null; }
+  if (d.crewOut) v.crewOut = true;
   G.vehicles.push(v);
   list.push({ v, def: d });
 });
@@ -131,15 +133,15 @@ for (const [name, mesh] of Object.entries(layers)) {
 
 /* ---------- 期望值 ---------- */
 const expected = {
-  drivers: 9,        // 轿车 / 出租 / 警车 / 厢货 / 卡车 / 越野 / 救护 + 玩家车 + 路障警车
+  drivers: 8,        // 轿车 / 出租 / 警车 / 厢货 / 卡车 / 越野 / 救护 + 玩家车
   riders: 1,         // 机车
-  passengers: null,  // 2（两辆警车，其中一辆是路障）+ 出租车可能 0 或 1
+  passengers: null,  // 1（正常警车副驾）+ 出租车可能 0 或 1
 };
 const c0 = occupantCounts();
 console.log(`  info occupantCounts: ${JSON.stringify(c0)}`);
 check('司机数', c0.drivers === expected.drivers, `${c0.drivers} vs ${expected.drivers}`);
 check('骑手数', c0.riders === expected.riders, `${c0.riders} vs ${expected.riders}`);
-check('乘客数（两辆警车 + 出租车最多 1 名）', c0.passengers === 2 || c0.passengers === 3, `${c0.passengers}`);
+check('乘客数（正常警车 + 出租车最多 1 名）', c0.passengers === 1 || c0.passengers === 2, `${c0.passengers}`);
 const total = c0.drivers + c0.riders + c0.passengers;
 check('衣服 / 皮肤实例数 == 乘员总数', clothes.count === total && skin.count === total, `${clothes.count} / ${skin.count} vs ${total}`);
 check('骑手腿实例数 == 骑手数', legs.count === c0.riders, `${legs.count} vs ${c0.riders}`);
@@ -210,21 +212,30 @@ for (const m of mats) {
 check('每个乘员只归属一辆车', multiCar === 0, `异常 ${multiCar}`);
 
 /* ---------- 逐车席位规则 ---------- */
-const taxiPax = c0.passengers - 2;
+const taxiPax = c0.passengers - 1;
 for (const { v, def } of list) {
   const found = hit.get(v) || [];
   let want;
   if (def.destroyed) want = 0;
+  else if (def.crewOut) want = 0;                 // 警员已经下车：空 cruiser
   else if (def.type === 'moto') want = 1;
-  else if (def.roadblock) want = 2;
+  else if (def.roadblock) want = 0;               // 路障：警员全部站在车外
   else if (def.driver === 'player') want = 1;
   else if (def.driver == null) want = 0;
   else if (def.type === 'police') want = 2;
   else if (def.type === 'taxi') want = 1 + taxiPax;
   else want = 1;
-  check(`${def.type}${def.destroyed ? '(炸毁)' : def.driver == null ? '(停放)' : def.driver === 'player' ? '(玩家)' : ''} 席位 ${want}`,
+  check(`${def.type}${def.destroyed ? '(炸毁)' : def.crewOut ? '(警员下车)' : def.roadblock ? '(路障)' : def.driver == null ? '(停放)' : def.driver === 'player' ? '(玩家)' : ''} 席位 ${want}`,
     found.length === want, `实得 ${found.length}`);
 }
+
+/* 两条点名断言：正常警车 2 名乘员；警员下车的 cruiser 必须空车 */
+const copNormal = list.find((x) => x.def.type === 'police' && x.def.driver === 'ai' && !x.def.crewOut).v;
+const copCrewOut = list.find((x) => x.def.crewOut).v;
+check('正常警车 2 名乘员（司机 + 副驾）', (hit.get(copNormal) || []).length === 2,
+  `实得 ${(hit.get(copNormal) || []).length}`);
+check('crewOut 警车 0 名乘员（警员已在车外）', (hit.get(copCrewOut) || []).length === 0,
+  `实得 ${(hit.get(copCrewOut) || []).length}`);
 
 /* 出租车乘客：若存在，应坐在副驾（−z），且与司机同车 */
 const taxi = list.find((x) => x.def.type === 'taxi').v;

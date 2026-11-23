@@ -4,9 +4,11 @@
 
 import * as THREE from '../vendor/three.module.js';
 import { loftY, roundedBox } from './shapes.js';
-import { G, resolveCollisions, worldToCell, cellToWorld, isDrivable, isRoad, lineOfSight, terrainHeightAt, slopeAt } from './state.js';
+import { G, resolveCollisions, worldToCell, isDrivable, lineOfSight, terrainHeightAt } from './state.js';
 import { clamp, damp, dampAngle, angleDiff, randRange, randInt, pick, makeRng } from './core.js';
 import { circleVsOBB } from './physics.js';
+import { nearestSidewalkPoint, walkTarget } from './world/sidewalks.js';
+import { getLastKnownPos } from './wanted.js';
 
 const rng = makeRng(5150077);
 
@@ -23,90 +25,144 @@ const OUTFITS = [
 const PED_RADIUS = 0.34;
 const WALK_SPEED = 1.9;
 const FLEE_SPEED = 5.6;
+/* 过街时按 1.3 倍步速走（不在马路中间磨蹭） */
+const CROSS_SPEED = WALK_SPEED * 1.3;
 /* 髋部高度：腿 mesh 的支点，也是走路时腿摆动的转轴 */
 const PED_HIP_Y = 0.90;
 
-/* 街道断面与 city.js 保持一致：12 米沥青居中，两侧各 9 米人行道 */
-const ROAD_HALF = 6;
 /* 模块内时钟：恐慌计时不依赖 G.time（Node 里也能跑） */
 let pedClock = 0;
 
-/* ---------------- 人行道 / 路口的判断 ---------------- */
+/* ---------------- 人行道图导航 ---------------- */
 
-/** 道路格走向：0 横向、1 纵向、2 交叉口、-1 不是道路格 */
-function roadKind(cx, cy) {
-  if (!isRoad(cx, cy)) return -1;
-  const h = isRoad(cx - 1, cy) || isRoad(cx + 1, cy);
-  const v = isRoad(cx, cy - 1) || isRoad(cx, cy + 1);
-  if (h && v) return 2;
-  if (h) return 0;
-  if (v) return 1;
-  return -1;
+/** 确保行人有图节点；没有就吸附到最近的人行道节点 */
+function ensurePedNode(ped) {
+  if (ped.node && !ped.node.blocked) return true;
+  const sp = nearestSidewalkPoint(ped.x, ped.z);
+  if (!sp) return false;
+  ped.node = sp.node;
+  return true;
 }
 
-/** 世界点是否落在沥青路面上（人行道不算） */
-function onAsphalt(x, z) {
-  const c = worldToCell(x, z);
-  const kind = roadKind(c.cx, c.cy);
-  if (kind < 0) return false;
-  const ctr = cellToWorld(c.cx, c.cy);
-  if (kind === 2) return Math.abs(x - ctr.x) < ROAD_HALF || Math.abs(z - ctr.z) < ROAD_HALF;
-  if (kind === 0) return Math.abs(z - ctr.z) < ROAD_HALF;
-  return Math.abs(x - ctr.x) < ROAD_HALF;
+/**
+ * 从当前节点规划 2~5 条边的路径。
+ * 恐慌时用 away 偏置，优先往远离威胁点的一侧走（仍然贴着人行道）。
+ */
+function planWalk(ped, opts = {}) {
+  if (!ensurePedNode(ped)) {
+    ped.path = [];
+    ped.pathCross = [];
+    ped.nextNode = null;
+    return false;
+  }
+  const steps = opts.steps ?? (ped.loiter ? 2 : undefined);
+  const raw = walkTarget(ped.node, {
+    allowCross: opts.allowCross !== false,
+    steps,
+    away: opts.away || null,
+  });
+  ped.path = new Array(raw.length);
+  ped.pathCross = new Array(raw.length);
+  for (let i = 0; i < raw.length; i++) {
+    ped.path[i] = raw[i].n;
+    ped.pathCross[i] = raw[i].cross;
+  }
+  ped.nextNode = ped.path[0] || null;
+  ped.crossing = false;
+  return ped.path.length > 0;
 }
 
-/** 附近 22 米内有路口 → 这里过街算「合理地点」 */
-function nearCrossing(x, z) {
-  const c = worldToCell(x, z);
-  for (let dy = -2; dy <= 2; dy++) {
-    for (let dx = -2; dx <= 2; dx++) {
-      if (roadKind(c.cx + dx, c.cy + dy) !== 2) continue;
-      const ctr = cellToWorld(c.cx + dx, c.cy + dy);
-      if (Math.hypot(x - ctr.x, z - ctr.z) < 22) return true;
+/** 到达节点：推进路径；路径空了就交给调用方重新规划 */
+function advancePath(ped) {
+  ped.node = ped.nextNode;
+  ped.path.shift();
+  ped.pathCross.shift();
+  ped.nextNode = ped.path[0] || null;
+  ped.crossing = false;
+}
+
+/** 卡住 → 吸附回最近人行道点并重新规划（每 10 秒最多一次） */
+function resnapPed(ped) {
+  const sp = nearestSidewalkPoint(ped.x, ped.z);
+  if (!sp) return false;
+  ped.x = sp.x;
+  ped.z = sp.z;
+  ped.y = terrainHeightAt(sp.x, sp.z);
+  ped.node = sp.node;
+  ped.resnapCd = 10;
+  ped.stuckX = ped.x;
+  ped.stuckZ = ped.z;
+  ped.stuckT = 0;
+  ped.crossing = false;
+  ped.panicThink = 0;          // 逃跑中重吸附后立刻重新选远离方向
+  planWalk(ped);
+  const g = G.sidewalks;
+  if (g) g.stats.resnaps++;
+  return true;
+}
+
+/**
+ * 沿 ped.nextNode 走一步。返回这一步是否在过街。
+ * 移动方向用精确朝向（视角朝向仍走 damp，避免绕着节点打转）。
+ */
+function stepOnPath(ped, speed, dt) {
+  const t = ped.nextNode;
+  if (!t) return false;
+  const dx = t.x - ped.x, dz = t.z - ped.z;
+  const d = Math.hypot(dx, dz);
+  const cross = !!ped.pathCross[0];
+  ped.crossing = cross;
+  if (d < 0.9) {
+    advancePath(ped);
+    return cross;
+  }
+  ped.angle = dampAngle(ped.angle, Math.atan2(dx, dz), 7, dt);
+  ped.speed = damp(ped.speed, speed, 8, dt);
+  const step = Math.min(ped.speed * dt, d);
+  ped.x += (dx / d) * step;
+  ped.z += (dz / d) * step;
+  return cross;
+}
+
+/** 朝目标点直线移动（守卫 / 警员用；不走图） */
+function moveDirect(ped, tx, tz, speed, dt, turn = 7) {
+  const dx = tx - ped.x, dz = tz - ped.z;
+  const d = Math.hypot(dx, dz);
+  if (d < 0.05) { ped.speed = damp(ped.speed, 0, 8, dt); return d; }
+  ped.angle = dampAngle(ped.angle, Math.atan2(dx, dz), turn, dt);
+  ped.speed = damp(ped.speed, speed, 5, dt);
+  const step = Math.min(ped.speed * dt, d);
+  ped.x += (dx / d) * step;
+  ped.z += (dz / d) * step;
+  return d;
+}
+
+/** 3 秒内位移 < 0.5 米 → 视为卡住并重吸附（每个行人 10 秒最多一次） */
+function trackStuck(ped, dt) {
+  ped.resnapCd = Math.max(0, ped.resnapCd - dt);
+  ped.stuckT += dt;
+  if (ped.stuckT < 3) return;
+  const moved = Math.hypot(ped.x - ped.stuckX, ped.z - ped.stuckZ);
+  ped.stuckT = 0;
+  ped.stuckX = ped.x;
+  ped.stuckZ = ped.z;
+  if (moved < 0.5 && ped.resnapCd <= 0) resnapPed(ped);
+}
+
+/** 让开快车 / 鸣笛时的小幅横向位移（不打断路径规划） */
+function postMove(ped, dt) {
+  if (ped.dodgeT > 0) {
+    ped.dodgeT -= dt;
+    const dx = ped.dodgeX - ped.x, dz = ped.dodgeZ - ped.z;
+    const d = Math.hypot(dx, dz);
+    if (d > 0.03) {
+      const step = Math.min(2.4 * dt, d);
+      ped.x += (dx / d) * step;
+      ped.z += (dz / d) * step;
     }
   }
-  return false;
 }
 
-/**
- * 这段路要不要横穿沥青？
- * 0 不用过街，1 在路口附近过街，2 半路横穿（尽量别选）。
- */
-function crossingCost(x0, z0, x1, z1) {
-  const dx = x1 - x0, dz = z1 - z0;
-  const len = Math.hypot(dx, dz);
-  if (len < 0.001) return 0;
-  const steps = Math.ceil(len / 3);
-  let hit = 0;
-  for (let i = 1; i < steps; i++) {
-    const t = i / steps;
-    // 起点就站在路面上时，走回人行道那几米不算「过街」
-    if (t * len < 4) continue;
-    const x = x0 + dx * t, z = z0 + dz * t;
-    if (!onAsphalt(x, z)) continue;
-    hit++;
-    if (nearCrossing(x, z)) return 1;
-  }
-  return hit ? 2 : 0;
-}
-
-/**
- * 在 (x,z) 周围 rMin~rMax 环带里找一个「可站立的人行道/空地」点。
- * 路面（沥青）上不站人，水里也不站人；找不到返回 null。
- */
-export function pickSidewalkPoint(x, z, rMin = 25, rMax = 85) {
-  for (let tries = 0; tries < 12; tries++) {
-    const a = rng() * Math.PI * 2;
-    const r = randRange(rng, rMin, rMax);
-    const px = x + Math.cos(a) * r;
-    const pz = z + Math.sin(a) * r;
-    const c = worldToCell(px, pz);
-    if (!isDrivable(c.cx, c.cy)) continue;
-    if (onAsphalt(px, pz)) continue;
-    return { x: px, z: pz };
-  }
-  return null;
-}
 
 /* ---------------- 恐慌 ---------------- */
 
@@ -166,6 +222,45 @@ export function panicPedsAround(x, z, radius = 25, seconds = 4.5) {
     const dx = ped.x - x, dz = ped.z - z;
     if (dx * dx + dz * dz > r2) continue;
     startPanic(ped, seconds, x, z);
+    n++;
+  }
+  return n;
+}
+
+/**
+ * 鸣笛：18 米内路人吓一跳 —— 面向来车、朝人行道外侧挪 0.8 米、僵 1.2 秒，
+ * 然后继续原来的路径。不升级成恐慌（GTA 里按喇叭只让人躲）。
+ * @returns 被吓到的人数
+ */
+export function flinchPedsAround(x, z, radius = 18) {
+  const list = G.npcs;
+  if (!list || !list.length) return 0;
+  const r2 = radius * radius;
+  let n = 0;
+  for (let i = 0; i < list.length; i++) {
+    const ped = list[i];
+    if (!ped || ped.dead || ped.isGuard) continue;
+    if (ped.state === 'flee' || ped.state === 'dead') continue;
+    const dx = ped.x - x, dz = ped.z - z;
+    if (dx * dx + dz * dz > r2) continue;
+    if (ped.flinch > 0) continue;
+    let ox = 0, oz = 0;
+    if (ped.node && !ped.node.blocked) {
+      ox = ped.node.ox; oz = ped.node.oz;
+    } else {
+      const sp = nearestSidewalkPoint(ped.x, ped.z);
+      if (sp) { ox = sp.node.ox; oz = sp.node.oz; }
+    }
+    if (!ox && !oz) {
+      // 没有图可依：沿远离来车的方向挪半步
+      const d = Math.hypot(dx, dz) || 1;
+      ox = dx / d; oz = dz / d;
+    }
+    ped.flinch = 1.2;
+    ped.flinchFaceX = x;
+    ped.flinchFaceZ = z;
+    ped.flinchX = ped.x + ox * 0.8;
+    ped.flinchZ = ped.z + oz * 0.8;
     n++;
   }
   return n;
@@ -485,6 +580,14 @@ export function spawnPed(x, z, opts = {}) {
   if (G.npcs.length > 140) despawnOldestPed();
 
   const role = opts.role || (opts.isCop ? 'cop' : opts.isGuard ? 'guard' : 'civilian');
+
+  /* 平民刷在人行道节点上；守卫 / 警员由任务或警方按指定位置放置 */
+  let node = null;
+  if (role === 'civilian') {
+    const sp = nearestSidewalkPoint(x, z, 3);
+    if (sp) { x = sp.x; z = sp.z; node = sp.node; }
+  }
+
   const mesh = makePedMesh(opts.tint, role);
   mesh.position.set(x, terrainHeightAt(x, z), z);
   G.scene.add(mesh);
@@ -499,20 +602,27 @@ export function spawnPed(x, z, opts = {}) {
     angle: rng() * Math.PI * 2,
     speed: 0,
     radius: PED_RADIUS,
-    targetX: x, targetZ: z,
     state: 'walk',
     hp: 30,
+    hpLast: 30,
     dead: false,
     civilian: true,
     isGuard: false,
     guardPost: null,
-    timer: 0,
     walkPhase: rng() * 6.28,
     tint: mesh.userData.shirt,   // 上衣颜色
     deathTimer: 0,
     shootTimer: 0,
-    /* 闲站：在出生点附近晃，走到就停 3~8 秒 */
-    homeX: x, homeZ: z,
+    /* 人行道图状态 */
+    node,
+    path: [], pathCross: [], nextNode: null,
+    crossing: false,
+    stuckX: x, stuckZ: z, stuckT: 0,
+    resnapCd: 0,
+    /* 让车 / 鸣笛 */
+    dodgeT: 0, dodgeX: 0, dodgeZ: 0, dodgeCd: 0,
+    flinch: 0, flinchX: 0, flinchZ: 0, flinchFaceX: 0, flinchFaceZ: 0,
+    /* 闲站：走到就停 3~8 秒 */
     loiter,
     idleTimer: 0,
     chatCd: 0,
@@ -525,10 +635,18 @@ export function spawnPed(x, z, opts = {}) {
     panicActive: false,
     panicSpread: false,
     panicWander: 0,
+    panicThink: 0,
     deathPanic: false,
+    /* 守卫 / 警员 */
+    aiming: false,
+    braceUntil: 0,
+    coverCheckAt: -9,
+    sideX: 0, sideZ: 0, sideT: 0,
+    patrol: null, patrolIdx: 0, patrolWait: 0,
+    cop: null,
   };
 
-  pickTarget(ped);
+  planWalk(ped);
   G.npcs.push(ped);
   return ped;
 }
@@ -548,43 +666,305 @@ export function spawnPedCar(ped) {
   ped.panicUntil = pedClock + ped.panicTimer;
 }
 
-/* ---------------- 目标选择 ---------------- */
+/* ---------------- 守卫 / 徒步警员 ---------------- */
 
 /**
- * 在附近找可走点。
- * 行人不用路网图：这里给候选点打分，优先人行道、避免站上沥青，
- * 半路横穿马路会加分（只有附近没有别的选择时才发生）。
- * 闲站的人以出生点为圆心，不会走远。
+ * 中弹但没死：
+ *  · 徒步警员：若 2.5 米内有碰撞体 → 原地铆住 1.5 秒（不后退，只借墙）
+ *  · 任务守卫：被压制 → 横向挪 2~4 米（一步），不离开岗位圈
+ * 碰撞查询每名警员最多 0.5 秒一次，且只在真的中弹时做。
  */
-function pickTarget(ped) {
-  const hx = ped.loiter ? (ped.homeX ?? ped.x) : ped.x;
-  const hz = ped.loiter ? (ped.homeZ ?? ped.z) : ped.z;
-  const rMin = ped.loiter ? 2.5 : 4;
-  const rMax = ped.loiter ? 9 : 16;
+function onNpcDamaged(ped, p) {
+  if (!ped.isGuard || ped.dead) return;
+  if (ped.isCop) {
+    if (pedClock - ped.coverCheckAt < 0.5) return;
+    ped.coverCheckAt = pedClock;
+    if (!G.colliders) return;
+    const list = G.colliders.query(ped.x, ped.z, 2.5);
+    for (let i = 0; i < list.length; i++) {
+      const b = list[i];
+      const nx = Math.max(b.x - b.hw, Math.min(ped.x, b.x + b.hw));
+      const nz = Math.max(b.z - b.hd, Math.min(ped.z, b.z + b.hd));
+      if (Math.hypot(ped.x - nx, ped.z - nz) < 2.5) {
+        ped.braceUntil = pedClock + 1.5;
+        break;
+      }
+    }
+    return;
+  }
+  if (!p) return;
+  const dx = p.x - ped.x, dz = p.z - ped.z;
+  const d = Math.hypot(dx, dz) || 1;
+  const sign = rng() < 0.5 ? 1 : -1;
+  const px = (-dz / d) * sign, pz = (dx / d) * sign;
+  let tx = ped.x + px * randRange(rng, 2, 4);
+  let tz = ped.z + pz * randRange(rng, 2, 4);
+  const gp = ped.guardPost;
+  if (gp) {
+    const ox = tx - gp.x, oz = tz - gp.z;
+    const od = Math.hypot(ox, oz);
+    if (od > gp.radius) {
+      tx = gp.x + (ox / od) * gp.radius;
+      tz = gp.z + (oz / od) * gp.radius;
+    }
+  }
+  ped.sideX = tx;
+  ped.sideZ = tz;
+  ped.sideT = 1.2;
+}
 
-  let bestX = ped.x, bestZ = ped.z, bestScore = Infinity;
-  for (let i = 0; i < 14; i++) {
-    const a = rng() * Math.PI * 2;
-    const r = randRange(rng, rMin, rMax);
-    const nx = hx + Math.cos(a) * r;
-    const nz = hz + Math.sin(a) * r;
-    const c = worldToCell(nx, nz);
-    if (!isDrivable(c.cx, c.cy)) continue;
+/** 从节点里挑一条离 target 最近、不立刻回头、过街略贵的边 */
+function chooseLink(node, target, last) {
+  let best = null, bestScore = Infinity;
+  for (let i = 0; i < node.links.length; i++) {
+    const l = node.links[i];
+    let score = Math.hypot(target.x - l.n.x, target.z - l.n.z);
+    if (l.n === last) score += 10;
+    if (l.cross) score += 4;
+    if (score < bestScore) { bestScore = score; best = l.n; }
+  }
+  return best;
+}
 
-    let score = r;
-    if (onAsphalt(nx, nz)) score += 120;              // 别站在马路中间
-    if (crossingCost(ped.x, ped.z, nx, nz) === 2) score += 45;  // 别半路横穿
-    if (score < bestScore) { bestScore = score; bestX = nx; bestZ = nz; }
+/** 徒步警员沿人行道图朝 LKP 走；没有图返回 false 让调用方直线走 */
+function copRouteStep(ped, target, dt) {
+  const c = ped.cop;
+  if (!G.colliders) return false;
+  if (!ped.node || ped.node.blocked) {
+    const sp = nearestSidewalkPoint(ped.x, ped.z);
+    if (!sp) return false;
+    ped.node = sp.node;
+    c.next = null;
+  }
+  if (Math.hypot(target.x - ped.node.x, target.z - ped.node.z) < 5) {
+    moveDirect(ped, target.x, target.z, 2.6, dt, 6);
+    return true;
+  }
+  c.routeT -= dt;
+  if (!c.next || c.routeT <= 0) {
+    c.routeT = 0.6;
+    c.next = chooseLink(ped.node, target, c.last);
+  }
+  if (!c.next) { moveDirect(ped, target.x, target.z, 2.6, dt, 6); return true; }
+  const nd = Math.hypot(c.next.x - ped.x, c.next.z - ped.z);
+  if (nd < 1.0) {
+    c.last = ped.node;
+    ped.node = c.next;
+    c.next = chooseLink(ped.node, target, c.last);
+    c.routeT = 0.6;
+  }
+  if (c.next) moveDirect(ped, c.next.x, c.next.z, 2.6, dt, 6);
+  else moveDirect(ped, target.x, target.z, 2.6, dt, 6);
+  return true;
+}
+
+/** 警员点射：0.35 秒抬枪 → 2~4 发（0.13 秒间隔）→ 1.2~2.4 秒间隔 */
+function copFire(ped, p, dt, canFire) {
+  const c = ped.cop;
+  if (!canFire) {
+    if (c.phase === 'windup') { c.phase = 'idle'; c.timer = 0; }
+    return;
+  }
+  switch (c.phase) {
+    case 'idle':
+      c.phase = 'windup';
+      c.timer = 0.35;
+      break;
+    case 'windup':
+      c.timer -= dt;
+      if (c.timer <= 0) {
+        c.phase = 'burst';
+        c.burst = randInt(rng, 2, 4);
+        c.timer = 0;
+      }
+      break;
+    case 'burst':
+      c.timer -= dt;
+      if (c.timer <= 0) {
+        fireAt(ped, p);
+        c.burst--;
+        c.timer = 0.13;
+        if (c.burst <= 0) {
+          c.phase = 'gap';
+          c.timer = randRange(rng, 1.2, 2.4);
+        }
+      }
+      break;
+    default:                       // gap
+      c.timer -= dt;
+      if (c.timer <= 0) { c.phase = 'windup'; c.timer = 0.35; }
+      break;
+  }
+}
+
+/**
+ * 徒步警员：站位环 7~11 米；有视线就压上去/拉开距离，没视线就沿人行道
+ * 去最后已知位置；站定才开火。
+ */
+function updateFootCop(ped, p, dt) {
+  const c = ped.cop || (ped.cop = {
+    think: randRange(rng, 0.05, 0.4),
+    los: false,
+    phase: 'idle', timer: 0, burst: 0,
+    routeT: 0, next: null, last: null,
+  });
+  const dx = p.x - ped.x, dz = p.z - ped.z;
+  const dist = Math.hypot(dx, dz) || 0.001;
+
+  c.think -= dt;
+  if (c.think <= 0) {
+    c.think = randRange(rng, 0.35, 0.5);
+    const eye = (ped.y ?? terrainHeightAt(ped.x, ped.z)) + 1.3;
+    const peye = (p.y ?? terrainHeightAt(p.x, p.z)) + 1.2;
+    c.los = dist < 45 && lineOfSight(ped.x, eye, ped.z, p.x, peye, p.z);
   }
 
-  if (bestScore === Infinity) {
-    // 一个候选都不合格：就在脚边挪一小步，等下一轮再挑
-    const a = rng() * Math.PI * 2;
-    bestX = ped.x + Math.cos(a) * 2.5;
-    bestZ = ped.z + Math.sin(a) * 2.5;
+  if (pedClock < ped.braceUntil) {
+    // 借墙铆住：站定 1.5 秒，仍然可以还击
+    ped.speed = damp(ped.speed, 0, 10, dt);
+    ped.angle = dampAngle(ped.angle, Math.atan2(dx, dz), 8, dt);
+  } else if (c.los) {
+    if (dist > 11) {
+      moveDirect(ped, p.x, p.z, 3.4, dt, 7);
+    } else if (dist < 7) {
+      moveDirect(ped, ped.x - (dx / dist) * 2.5, ped.z - (dz / dist) * 2.5, 2.0, dt, 7);
+    } else {
+      ped.speed = damp(ped.speed, 0, 8, dt);
+      ped.angle = dampAngle(ped.angle, Math.atan2(dx, dz), 9, dt);
+    }
+  } else {
+    const lkp = getLastKnownPos() || p;
+    const ld = Math.hypot(lkp.x - ped.x, lkp.z - ped.z);
+    if (ld > 4) {
+      if (!copRouteStep(ped, lkp, dt)) moveDirect(ped, lkp.x, lkp.z, 2.6, dt, 6);
+    } else {
+      ped.speed = damp(ped.speed, 0, 8, dt);
+    }
   }
-  ped.targetX = bestX;
-  ped.targetZ = bestZ;
+
+  ped.aiming = c.los && dist < 32;
+  copFire(ped, p, dt, c.los && dist < 32 && ped.speed <= WALK_SPEED * 1.05);
+}
+
+/**
+ * 任务守卫：
+ *  · 玩家 > 25 米：在岗位半径 9 米内绕 2~3 个路点巡逻
+ *  · 玩家 < 25 米：停下举枪、面向玩家（保持 guardPost.radius 的开火语义）
+ *  · 中弹存活：横向一步 2~4 米（在岗位圈内），然后恢复
+ */
+function updateMissionGuard(ped, p, dt) {
+  const gp = ped.guardPost;
+  const dx = p.x - ped.x, dz = p.z - ped.z;
+  const pd = Math.hypot(dx, dz);
+  /* 开火语义沿用旧版：玩家离岗位（不是离守卫）小于 guardPost.radius 才开火 */
+  const playerToPost = Math.hypot(p.x - gp.x, p.z - gp.z);
+  /* 巡逻绳长：守卫自己离岗位的距离 */
+  const guardToPost = Math.hypot(ped.x - gp.x, ped.z - gp.z);
+
+  if (!ped.patrol) {
+    const n = rng() < 0.5 ? 2 : 3;
+    ped.patrol = [];
+    for (let i = 0; i < n; i++) {
+      const a = (i / n) * Math.PI * 2 + rng() * 0.7;
+      const r = randRange(rng, 2.5, Math.max(3.5, gp.radius * 0.85));
+      ped.patrol.push({ x: gp.x + Math.cos(a) * r, z: gp.z + Math.sin(a) * r });
+    }
+    ped.patrolIdx = 0;
+    ped.patrolWait = randRange(rng, 0.4, 1.6);
+  }
+
+  if (ped.sideT > 0) {
+    // 被压制：横向挪一步，不还击
+    ped.sideT -= dt;
+    const sd = Math.hypot(ped.sideX - ped.x, ped.sideZ - ped.z);
+    if (sd > 0.2) moveDirect(ped, ped.sideX, ped.sideZ, 3.6, dt, 10);
+    else ped.sideT = 0;
+    ped.angle = dampAngle(ped.angle, Math.atan2(dx, dz), 8, dt);
+    ped.aiming = false;
+  } else if (pd < 25) {
+    // 举枪站位
+    ped.speed = damp(ped.speed, 0, 8, dt);
+    ped.angle = dampAngle(ped.angle, Math.atan2(dx, dz), 8, dt);
+    ped.aiming = playerToPost < gp.radius;
+    if (ped.aiming) {
+      ped.shootTimer -= dt;
+      if (ped.shootTimer <= 0) {
+        ped.shootTimer = randRange(rng, 1.1, 2.4);
+        fireAt(ped, p);
+      }
+    }
+  } else if (guardToPost > gp.radius * 1.15) {
+    // 被推离岗位 → 走回去
+    ped.aiming = false;
+    moveDirect(ped, gp.x, gp.z, WALK_SPEED * 1.2, dt, 6);
+  } else {
+    ped.aiming = false;
+    if (ped.patrolWait > 0) {
+      ped.patrolWait -= dt;
+      ped.speed = damp(ped.speed, 0, 8, dt);
+    } else {
+      const wp = ped.patrol[ped.patrolIdx];
+      if (Math.hypot(wp.x - ped.x, wp.z - ped.z) < 0.8) {
+        ped.patrolIdx = (ped.patrolIdx + 1) % ped.patrol.length;
+        ped.patrolWait = randRange(rng, 0.8, 2.2);
+        ped.speed = damp(ped.speed, 0, 8, dt);
+      } else {
+        moveDirect(ped, wp.x, wp.z, WALK_SPEED, dt, 6);
+      }
+    }
+  }
+}
+
+/** 鸣笛后的 1.2 秒：面向来车，朝人行道外侧挪 0.8 米 */
+function updateFlinch(ped, dt) {
+  ped.flinch -= dt;
+  ped.angle = dampAngle(ped.angle, Math.atan2(ped.flinchFaceX - ped.x, ped.flinchFaceZ - ped.z), 9, dt);
+  const dx = ped.flinchX - ped.x, dz = ped.flinchZ - ped.z;
+  const d = Math.hypot(dx, dz);
+  ped.speed = damp(ped.speed, 0.7, 10, dt);
+  if (d > 0.05) {
+    const step = Math.min(ped.speed * dt, d);
+    ped.x += (dx / d) * step;
+    ped.z += (dz / d) * step;
+  }
+  resolveCollisions(ped, ped.radius);
+  avoidVehicles(ped, dt);
+}
+
+/**
+ * 车流避让：
+ *  · 近身重叠仍然推出（原有行为）
+ *  · 8 米内、以 > 8 m/s 逼近的车 → 垂直于车道向远离车的一侧让 1.2 米
+ */
+function avoidVehicles(ped, dt) {
+  if (!G.vehicles) return;
+  for (let i = 0; i < G.vehicles.length; i++) {
+    const v = G.vehicles[i];
+    if (!v || v.destroyed) continue;
+    const dx = ped.x - v.x, dz = ped.z - v.z;
+    const d2 = dx * dx + dz * dz;
+    if (d2 > 64) continue;                       // 8 米
+    if (Math.abs((v.y ?? 0) - (ped.y ?? 0)) > 2.0) continue;
+    const d = Math.sqrt(d2) || 1;
+
+    if (ped.dodgeT <= 0 && ped.dodgeCd <= 0) {
+      const vx = v.vx || 0, vz = v.vz || 0;
+      const closing = (vx * dx + vz * dz) / d;   // 车朝人开为正
+      if (closing > 8) {
+        const sp = Math.hypot(vx, vz) || 1;
+        const fx = vx / sp, fz = vz / sp;
+        const side = fx * dz - fz * dx;          // 人在车的左/右
+        const sgn = side >= 0 ? 1 : -1;
+        ped.dodgeX = ped.x - fz * sgn * 1.2;
+        ped.dodgeZ = ped.z + fx * sgn * 1.2;
+        ped.dodgeT = 0.55;
+        ped.dodgeCd = 2.0;
+      }
+    }
+
+    const h = circleVsOBB(ped.x, ped.z, ped.radius, v.x, v.z, v.spec.len * 0.5, v.spec.wid * 0.5, v.angle);
+    if (h) { ped.x += h.nx * h.depth; ped.z += h.nz * h.depth; }
+  }
 }
 
 /* ---------------- 更新 ---------------- */
@@ -644,7 +1024,16 @@ export function updatePeds(dt, ctx) {
       continue;
     }
 
-    ped.timer -= dt;
+    /* 让车 / 闪避冷却 */
+    ped.dodgeCd = Math.max(0, ped.dodgeCd - dt);
+
+    /* 中弹（hp 下降）→ 警员借墙 / 守卫压制；damageNpc 在 combat.js 改 hp */
+    if (ped.hp < ped.hpLast) {
+      ped.hpLast = ped.hp;
+      onNpcDamaged(ped, p);
+    } else {
+      ped.hpLast = ped.hp;
+    }
 
     /* 玩家举枪瞄准（非驾车）→ 8 米内路人拔腿就跑；每人每 2 秒最多一次 */
     if (!p.inVehicle && p.ads === true && p.weapon && p.weapon !== 'fists' && !ped.isGuard) {
@@ -663,51 +1052,29 @@ export function updatePeds(dt, ctx) {
     }
     if (ped.state === 'flee' && ped.panicActive) spreadPanic(ped);
 
-function avoidVehicles(ped) {
   if (!G.vehicles) return;
   for (let i = 0; i < G.vehicles.length; i++) {
     const v = G.vehicles[i];
     if (!v || v.destroyed) continue;
-    const dx = v.x - ped.x, dz = v.z - ped.z;
-    if (dx * dx + dz * dz > 36) continue;
     if (Math.abs((v.y ?? 0) - (ped.y ?? 0)) > 2.0) continue;
     const h = circleVsOBB(ped.x, ped.z, ped.radius, v.x, v.z, v.spec.len * 0.5, v.spec.wid * 0.5, v.angle);
     if (h) { ped.x += h.nx * h.depth; ped.z += h.nz * h.depth; }
   }
 }
 
-    // 守卫：回到岗位并向玩家开火
+    // 守卫 / 徒步警员
     if (ped.isGuard && ped.guardPost) {
-      const gp = ped.guardPost;
-      const gd = Math.hypot(p.x - gp.x, p.z - gp.z);
-      ped.aiming = gd < gp.radius;
-      if (ped.aiming) {
-        // 在岗位范围内：面向玩家
-        ped.angle = dampAngle(ped.angle, Math.atan2(p.x - ped.x, p.z - ped.z), 8, dt);
-        ped.speed = damp(ped.speed, 0, 8, dt);
-
-        // 开火
-        ped.shootTimer -= dt;
-        if (ped.shootTimer <= 0) {
-          ped.shootTimer = randRange(rng, 1.1, 2.4);
-          fireAt(ped, p);
-        }
-      } else {
-        // 走回岗位
-        const dx = gp.x - ped.x, dz = gp.z - ped.z;
-        ped.angle = dampAngle(ped.angle, Math.atan2(dx, dz), 6, dt);
-        ped.speed = damp(ped.speed, WALK_SPEED * 1.2, 6, dt);
-        ped.x += Math.sin(ped.angle) * ped.speed * dt;
-        ped.z += Math.cos(ped.angle) * ped.speed * dt;
-        resolveCollisions(ped, ped.radius);
-        avoidVehicles(ped);
-      }
+      if (ped.isCop) updateFootCop(ped, p, dt);
+      else updateMissionGuard(ped, p, dt);
+      resolveCollisions(ped, ped.radius);
+      avoidVehicles(ped, dt);
+      postMove(ped, dt);
       applyAnimation(ped, dt);
       syncMesh(ped, dt);
       continue;
     }
 
-    // 恐慌状态
+    // 恐慌状态：沿人行道远离威胁点（不穿墙、不半路横穿）
     if (ped.state === 'flee') {
       // 外部回调可能把计时器拉到 7 秒；统一收在 3~6 秒的恐慌区间内
       if (ped.panicTimer > 6) ped.panicTimer = 6;
@@ -720,20 +1087,29 @@ function avoidVehicles(ped) {
         ped.panicActive = false;
         ped.panicFromX = undefined;
         ped.panicFromZ = undefined;
-        pickTarget(ped);
+        planWalk(ped);
       } else {
-        // 远离威胁点（枪声 / 爆炸 / 撞人处），而不是永远远离玩家
         const fromX = ped.panicFromX ?? p.x;
         const fromZ = ped.panicFromZ ?? p.z;
-        const dx = ped.x - fromX, dz = ped.z - fromZ;
-        // 加一点切向偏移，避免所有人踩同一条线
-        const away = Math.atan2(dx, dz) + ped.panicWander;
-        ped.angle = dampAngle(ped.angle, away, 9, dt);
-        ped.speed = damp(ped.speed, FLEE_SPEED, 9, dt);
-        ped.x += Math.sin(ped.angle) * ped.speed * dt;
-        ped.z += Math.cos(ped.angle) * ped.speed * dt;
+        ped.panicThink -= dt;
+        if (!ped.nextNode || ped.panicThink <= 0) {
+          ped.panicThink = randRange(rng, 0.9, 1.7);
+          planWalk(ped, { away: { x: fromX, z: fromZ }, steps: 3 });
+        }
+        if (ped.nextNode) {
+          stepOnPath(ped, FLEE_SPEED, dt);
+        } else {
+          // 图外（水里 / 地图边缘）：直接远离
+          const dx = ped.x - fromX, dz = ped.z - fromZ;
+          const away = Math.atan2(dx, dz) + ped.panicWander;
+          ped.angle = dampAngle(ped.angle, away, 9, dt);
+          ped.speed = damp(ped.speed, FLEE_SPEED, 9, dt);
+          ped.x += Math.sin(ped.angle) * ped.speed * dt;
+          ped.z += Math.cos(ped.angle) * ped.speed * dt;
+        }
         resolveCollisions(ped, ped.radius);
-        avoidVehicles(ped);
+        avoidVehicles(ped, dt);
+        postMove(ped, dt);
 
         // 跑进海里就停下
         const c = worldToCell(ped.x, ped.z);
@@ -742,10 +1118,19 @@ function avoidVehicles(ped) {
           ped.z -= Math.cos(ped.angle) * ped.speed * dt;
           ped.speed *= 0.6;
         }
+        trackStuck(ped, dt);
         applyAnimation(ped, dt);
         syncMesh(ped, dt);
         continue;
       }
+    }
+
+    // 鸣笛受惊：面向来车、朝人行道外挪半步，1.2 秒后继续原路
+    if (ped.flinch > 0) {
+      updateFlinch(ped, dt);
+      applyAnimation(ped, dt);
+      syncMesh(ped, dt);
+      continue;
     }
 
     // 玩家高速逼近 → 恐慌（与枪声同等对待）
@@ -780,48 +1165,47 @@ function avoidVehicles(ped) {
       if (ped.idleTimer <= 0) {
         ped.state = 'walk';
         ped.chatTarget = null;
-        ped.timer = randRange(rng, 2.5, 6.5);
-        pickTarget(ped);
+        planWalk(ped);
       }
+      avoidVehicles(ped, dt);
+      postMove(ped, dt);
       applyAnimation(ped, dt);
       syncMesh(ped, dt);
       continue;
     }
 
-    // 常态漫游
-    if (ped.timer <= 0) {
-      ped.timer = randRange(rng, 2.5, 6.5);
-      pickTarget(ped);
+    // 常态漫游：沿人行道图走
+    if (!ped.nextNode && !planWalk(ped)) {
+      // 图上找不到路（水里 / 图外）：原地等重吸附
+      ped.speed = damp(ped.speed, 0, 8, dt);
+      postMove(ped, dt);
+      applyAnimation(ped, dt);
+      syncMesh(ped, dt);
+      continue;
     }
 
-    const dx = ped.targetX - ped.x, dz = ped.targetZ - ped.z;
-    const d = Math.hypot(dx, dz);
-    if (d < 1.2) {
+    const cross = stepOnPath(ped, ped.pathCross[0] ? CROSS_SPEED : WALK_SPEED, dt);
+    if (cross) ped.idleTimer = 0;               // 过街途中不闲站
+    resolveCollisions(ped, ped.radius);
+    avoidVehicles(ped, dt);
+    postMove(ped, dt);
+
+    const cc = worldToCell(ped.x, ped.z);
+    if (!isDrivable(cc.cx, cc.cy)) {
+      resnapPed(ped);
+    } else if (!ped.nextNode) {
+      // 到路径终点
       ped.speed = damp(ped.speed, 0, 8, dt);
       if (ped.loiter && rng() < 0.7) {
-        // 闲站的人到位后停 3~8 秒，而不是立刻折返
         ped.state = 'idle';
         ped.idleTimer = randRange(rng, 3, 8);
         ped.chatCd = 0;
         ped.chatTarget = null;
       } else {
-        ped.timer = Math.min(ped.timer, randRange(rng, 0.6, 2.2));
-      }
-    } else {
-      ped.angle = dampAngle(ped.angle, Math.atan2(dx, dz), 5, dt);
-      ped.speed = damp(ped.speed, WALK_SPEED, 5, dt);
-      ped.x += Math.sin(ped.angle) * ped.speed * dt;
-      ped.z += Math.cos(ped.angle) * ped.speed * dt;
-      resolveCollisions(ped, ped.radius);
-      avoidVehicles(ped);
-
-      const c = worldToCell(ped.x, ped.z);
-      if (!isDrivable(c.cx, c.cy)) {
-        ped.x -= Math.sin(ped.angle) * ped.speed * dt;
-        ped.z -= Math.cos(ped.angle) * ped.speed * dt;
-        pickTarget(ped);
+        planWalk(ped);
       }
     }
+    trackStuck(ped, dt);
 
     applyAnimation(ped, dt);
     syncMesh(ped, dt);
@@ -966,7 +1350,7 @@ export function despawnFarPeds() {
   }
 }
 
-/** 在玩家周围补充行人到目标密度 */
+/** 在玩家周围补充行人到目标密度（刷新点吸附到最近的人行道节点） */
 export function maintainPedDensity(target = 30) {
   const p = G.player;
   if (!p) return;
@@ -976,9 +1360,15 @@ export function maintainPedDensity(target = 30) {
     if (Math.hypot(ped.x - p.x, ped.z - p.z) < 90) near++;
   }
   let toSpawn = target - near;
-  let guard = 0;
-  while (toSpawn > 0 && guard++ < 12) {
-    const pt = pickSidewalkPoint(p.x, p.z, 25, 85);
+  let attempts = 0;
+  while (toSpawn > 0 && attempts++ < 12) {
+    let pt = null;
+    for (let t = 0; t < 6; t++) {
+      const a = rng() * Math.PI * 2;
+      const r = randRange(rng, 20, 80);
+      const sp = nearestSidewalkPoint(p.x + Math.cos(a) * r, p.z + Math.sin(a) * r, 3);
+      if (sp && sp.dist <= 18) { pt = sp; break; }
+    }
     if (!pt) continue;
     spawnPed(pt.x, pt.z);
     toSpawn--;

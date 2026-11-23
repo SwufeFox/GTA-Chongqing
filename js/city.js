@@ -1887,6 +1887,10 @@ export function buildCity(scene, map, opts = {}) {
     const ownedTextures = [];
     const ownedMaterials = [];
     const detailMeshes = [];
+    /* 路灯灯头单独一组：纯自发光（MeshBasicMaterial、toneMapped:false、不投影、不发光的
+       假光源），低画质也必须保留，否则夜里整座城没有一盏亮着的灯。可见性只跟灯的亮度
+       （applyDaylight 里的 lampK）走，和窗灯同一条昼夜曲线。 */
+    const lampHeadMeshes = [];
 
     const isRoad = (x, y) => x >= 0 && y >= 0 && x < MAP_W && y < MAP_H && roadMask[y * MAP_W + x] === 1;
     const isLand = (x, y) => x >= 0 && y >= 0 && x < MAP_W && y < MAP_H && cells[y * MAP_W + x] === 1;
@@ -3701,7 +3705,7 @@ export function buildCity(scene, map, opts = {}) {
     detailMeshes.push(...addChunkMeshes(propGeos, mergeGeos, matProp, 'Props', true, true));
     detailMeshes.push(...addChunkMeshes(palmGeos, mergeGeos, matPalm, 'Palms', true, true));
     addChunkMeshes(poleGeos, mergeGeos, matProp, 'LampPosts', true, true);
-    detailMeshes.push(...addChunkMeshes(lampGeos, mergeGeos, matLamp, 'Lamps', false, false));
+    lampHeadMeshes.push(...addChunkMeshes(lampGeos, mergeGeos, matLamp, 'Lamps', false, false));
     addChunkMeshes(seawallGeos, mergeGeos, matProp, 'Seawalls', true, true);
 
     // 岸上霓虹在江面的倒影带（加色混合）
@@ -3744,7 +3748,7 @@ export function buildCity(scene, map, opts = {}) {
     let curTime = 21.5;
     let blackoutTarget = 0;
     let blackoutMix = 0;
-    const state = { neon: 1, stars: 1 };
+    const state = { neon: 1, stars: 1, lampK: 0 };
     const _sunDir = new THREE.Vector3();
 
     function sunDirection(t, dir) {
@@ -3905,6 +3909,12 @@ export function buildCity(scene, map, opts = {}) {
         const lampK = clamp(k.neon * 1.2 * gridPow, 0, 1);
         const lampC = lampTint;
         matLamp.color.setRGB(lampC.r * lampK, lampC.g * lampK, lampC.b * lampK);
+        /* 灯头网格的可见性复用同一个 lampK（不另起时钟）：
+           白天（k.sun > 1.2）与窗灯同一条规则 → 整组熄掉，避免白天出现漂浮的暗盒子；
+           其余时段按 lampK > 0.05 判断「灯亮着」。低画质不参与这个判断。 */
+        const lampOnK = k.sun > 1.2 ? 0 : lampK;
+        state.lampK = lampOnK;
+        for (const m of lampHeadMeshes) m.visible = lampOnK > 0.05;
 
         // 星空 / 日月（位置由 updateSunFollow 逐帧跟随，这里只改外观）
         starMat.opacity = k.stars * 0.9;

@@ -3,8 +3,9 @@
    按星级行为：
      1★ 一辆巡逻车追捕、尝试拦停（不开枪）
      2★ 两~三辆、开枪、主动撞击；停下的警车放出徒步警员
-     3★ 更多、更快的警车
-     4★+ 路障（横在玩家前方路上的警车 + 下车的警员）
+     3★ 更多警车、直升机
+     3★+ 路障（横在玩家前方路上的警车 + 下车的警员）
+     4★+ 特警卡车增援，直升机火力
    关键：警察不再精确追玩家，而是追「最后已知位置」（wanted.js 的 LKP）。
    真正看见玩家时才会转而直接追人（机会主义交战）。
    本文件的警车不走 vehicles.js 的交通 AI：driver = 'pursuit'，
@@ -201,10 +202,6 @@ function placePursuitCar(pressure, heavy, x, z, ang) {
   v.fireTimer = randRange(rng, 0.8, 1.6);
   v.y = terrainHeightAt(x, z);
   v.heavy = heavy;
-  /* 3★ 起：警车调得更快（只改这一辆，不动共享的 VEHICLE_TYPES） */
-  if (pressure.fast && !heavy) {
-    v.spec = { ...v.spec, maxSpeed: v.spec.maxSpeed * 1.16, accel: v.spec.accel * 1.18 };
-  }
   G.vehicles.push(v);
   /* 新车出动 = 调度台在无线电里派车（限流 4 秒，路上多车时不叠成一片） */
   if (chatterCd.dispatch <= 0) {
@@ -562,7 +559,7 @@ function updateFootCops(dt, p, searched, pressure) {
 }
 
 /* ============================================================
-   路障（4★+）
+   路障（3★+）
    在玩家前方 80~120 米的路上横停一辆警车，警员下车守着。
    车用外部控制钉在原地，不参与追击。
    ============================================================ */
@@ -680,7 +677,7 @@ function updateRoadblocks(dt, pressure, p, searched) {
     }
   }
 
-  /* 生成条件：4★+、玩家在车内、还在被搜 */
+  /* 生成条件：3★+、玩家在车内、还在被搜 */
   if (!pressure.roadblock || !searched || !p.inVehicle) {
     roadblockTimer = Math.max(roadblockTimer, 3);
     return;

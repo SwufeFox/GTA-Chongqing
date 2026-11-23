@@ -25,7 +25,7 @@ import {
 } from './wanted.js';
 import { updatePolice, clearPursuit } from './police.js';
 import { initPickups, updatePickups } from './pickups.js';
-import { initAtmosphere, updateAtmosphere } from './atmosphere.js';
+import { initAtmosphere, updateAtmosphere, updateAtmosphereRain, setAtmosphereQuality } from './atmosphere.js';
 import {
   initStreet, updateStreetMarkers, updateStreetCash, updateStreetHints,
   wantedFlash, checkPedImpacts, seedStreetCash, dropCash, showHint,
@@ -1715,7 +1715,8 @@ function step(dt) {
     G.timeOfDay = (G.timeOfDay + sdt / 1440) % 24;
     city?.setBlackout?.(!!G.blackout);
     city?.update(sdt, G.timeOfDay);
-    updateAtmosphere(sdt, G.timeOfDay);
+    atmosAcc += sdt;
+    if (atmosAcc >= ATMOS_PERIOD) { updateAtmosphere(atmosAcc, G.timeOfDay); atmosAcc = 0; }
     updateBullets(sdt);
     updateEffects(sdt);
     updatePeds(sdt);
@@ -1741,7 +1742,8 @@ function step(dt) {
     G.timeOfDay = (G.timeOfDay + dt / 1440) % 24;
     city?.setBlackout?.(!!G.blackout);
     city?.update(dt, G.timeOfDay);
-    updateAtmosphere(dt, G.timeOfDay);
+    atmosAcc += dt;
+    if (atmosAcc >= ATMOS_PERIOD) { updateAtmosphere(atmosAcc, G.timeOfDay); atmosAcc = 0; }
   }
 
   if (G.mode === 'play') {
@@ -1771,7 +1773,8 @@ function step(dt) {
     // 交通：星级越高，民用车辆越少（GTA 的 5★ 封锁感）；深夜车流减少到 60%
     let trafficWant = G.wanted >= 5 ? 8 : G.wanted >= 4 ? 12 : G.wanted >= 2 ? 20 : 28;
     if (G.timeOfDay >= 22 || G.timeOfDay < 6) trafficWant = Math.round(trafficWant * 0.6);
-    spawnTraffic(trafficWant);
+    trafficAcc += dt;
+    if (trafficAcc >= TRAFFIC_PERIOD) { spawnTraffic(trafficWant); trafficAcc = 0; }
     for (const v of G.vehicles) {
       if (v === player.inVehicle) continue;
       if (v.destroyed) continue;
@@ -1783,7 +1786,8 @@ function step(dt) {
 
     updateStreetMarkers();
     updateStreetCash(dt);
-    updatePaint(dt);            // 喷漆店：3 个固定点距离测试，固定步长
+    paintAcc += dt;
+    if (paintAcc >= PAINT_PERIOD) { updatePaint(paintAcc); paintAcc = 0; }  // 喷漆店：3 个固定点距离测试，10 Hz 足够
     checkPedImpacts();
     updateWanted(dt);
     if (G.wanted > lastDispatchWanted) {
@@ -1859,6 +1863,8 @@ function render(dtReal, simSteps) {
   Audio?.updateAmbience(dtReal);
 
   updateDynamicLights(dtReal);
+  // 雨丝位置由 uTime 推进，必须逐渲染帧更新（雾层本体仍是 10 Hz）
+  updateAtmosphereRain();
 
   // 过场自己控制镜头，别被游戏相机覆盖
   if (G.mode !== 'cutscene') updateCamera(dtReal);
@@ -1946,6 +1952,7 @@ function applyQualityTier(level) {
   saveTier(level);
 
   city?.setQuality?.(level);
+  setAtmosphereQuality(level);
 
   bloomPass.enabled = preset.bloom.strength > 0;
   bloomPass.strength = preset.bloom.strength;

@@ -193,6 +193,35 @@ export function initAtmosphere(scene) {
 }
 
 /**
+ * 雾层画质：low 只画一层，并把整片雾缩到 900×900（雾层始终跟着相机，
+ * 2200×2200 的覆盖在低端集显上全是纯填充成本）。high/medium 保持两层。
+ */
+export function setAtmosphereQuality(level) {
+  const low = level === 'low';
+  for (let i = 0; i < fogLayers.length; i++) fogLayers[i].mesh.visible = !low || i === 0;
+  if (fogLayers[0]) fogLayers[0].mesh.scale.setScalar(low ? 900 / 2200 : 1);
+}
+
+/** 雨幕 uniform：渲染帧必须每帧更新（uTime 决定雨丝下落位置）。 */
+function applyRainUniforms() {
+  if (!rainLines || !rainMat) return;
+  const u = rainMat.uniforms;
+  u.uTime.value = G.time;
+  const cam = G.camera ? G.camera.position : null;
+  const p = G.player;
+  if (cam) u.uCam.value.copy(cam);
+  else if (p) u.uCam.value.set(p.x, p.y + 4, p.z);
+  const rain = rainAmount();
+  u.uAmount.value = rain;
+  rainLines.visible = rain > 0.01;
+}
+
+/** 每帧（渲染侧）调用：只推进雨幕，不做雾层 CPU 工作。 */
+export function updateAtmosphereRain() {
+  applyRainUniforms();
+}
+
+/**
  * 每帧更新：雾层跟随玩家并随风漂移 + 雨幕 uniform 推进。
  * 雨量只由天气决定（不再由时刻推导），雾密度同样受天气倍率影响。
  */
@@ -224,6 +253,7 @@ export function updateAtmosphere(dt, timeOfDay) {
   fogBaseY = damp(fogBaseY, Math.max(0, p.y - 2), 1.2, dt);
 
   for (const layer of fogLayers) {
+    if (!layer.mesh.visible) continue;
     layer.mesh.position.y = fogBaseY + layer.level;
     layer.mesh.position.x = p.x;
     layer.mesh.position.z = p.z;
@@ -236,17 +266,6 @@ export function updateAtmosphere(dt, timeOfDay) {
     const near = Math.max(0, 1 - dy / 40);
     const altThin = Math.max(0.25, 1 - (p.y / 150) * 0.75);
     layer.mat.opacity = density * layer.weight * near * 0.16 * altThin * wet;
-  }
-
-  // 雨幕：位置在顶点着色器里算，这里只推进 uniform
-  if (rainLines && rainMat) {
-    const u = rainMat.uniforms;
-    u.uTime.value = G.time;
-    const cam = G.camera ? G.camera.position : null;
-    if (cam) u.uCam.value.copy(cam);
-    else u.uCam.value.set(p.x, p.y + 4, p.z);
-    u.uAmount.value = rain;
-    rainLines.visible = rain > 0.01;
   }
 }
 

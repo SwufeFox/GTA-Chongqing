@@ -40,7 +40,8 @@ import { buildMinimapBase, drawMinimap, drawBigMap } from './minimap.js';
 import { saveGame, loadGame, hasSave } from './save.js';
 import {
   initEconomy, openShop, closeShop, tryEconomyInteract, nearbyEconomyHint,
-  dailyIncome, netWorth, accrueAssets,
+  dailyIncome, netWorth, accrueAssets, buy, nearShop, nearProperty,
+  SHOP, SHOP_ROWS, AMMO_CEIL, SHOP_POINTS, PROPERTIES,
 } from './economy.js';
 import { loadManifest, assetStatus, model, tex, withFallback } from './assets.js';
 import { CHAPTERS, FIRST_CHAPTER, CHAPTER_LABELS } from './missions.js';
@@ -1990,6 +1991,13 @@ window.NBGame = {
   THREE,
   /** 资产系统（调试）：清单状态 / 模型 / 贴图 / 程序生成回落 */
   assets: { status: () => assetStatus(), model, tex, withFallback },
+  /** 经济（调试 / 验证）：枪店价目、买卖、产业 */
+  economy: {
+    openShop, closeShop, buy, dailyIncome, netWorth, accrueAssets, nearbyEconomyHint,
+    shop: SHOP, rows: SHOP_ROWS, ammoCeil: AMMO_CEIL,
+    shops: SHOP_POINTS, properties: PROPERTIES,
+    nearShop, nearProperty, tryEconomyInteract,
+  },
   // 调试用：直接跳到某一单
   goChapter: (i) => { G.markerLock = false; startChapter(i); },
   // 调试用：镜头 / 传送 / 时间
@@ -2132,10 +2140,27 @@ window.NBGame = {
       return DISTRICTS[id]?.id ?? null;
     },
 
-    /** 最高建筑（需要 city.buildingHeights） */
-    tallest() {
-      // needs city.buildingHeights (GEMINI-PATCH B8)
-      return null;
+    /**
+     * 某格附近最高的楼（city.buildingHeights 只有楼顶高度，没有包围盒）。
+     * @param {number} cx 格坐标 x
+     * @param {number} cy 格坐标 y
+     * @param {number} [r] 半径（米），默认 60
+     * @returns {{max:number, count:number} | null} 附近没有楼时返回 null
+     */
+    tallest(cx, cy, r = 60) {
+      const list = city?.buildingHeights;
+      if (!list || !list.length) return null;
+      if (!Number.isFinite(cx) || !Number.isFinite(cy)) return null;
+      const c = cellToWorld(cx, cy);
+      const reach = Number.isFinite(r) && r > 0 ? r : 60;
+      let max = -Infinity, count = 0;
+      for (const b of list) {
+        if (Math.hypot(b.x - c.x, b.z - c.z) <= reach) {
+          if (b.h > max) max = b.h;
+          count++;
+        }
+      }
+      return count ? { max: Math.round(max * 100) / 100, count } : null;
     },
 
     /** 切天气（'clear' | 'rain' | …，非法值忽略） */

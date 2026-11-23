@@ -28,18 +28,19 @@ import { spawnPed, spawnPedCar } from './npc.js';
    ============================================================ */
 
 export const VEHICLE_TYPES = {
-  sedan:     { label: '轿车',   maxSpeed: 26, accel: 12,   brake: 19, turn: 2.55, mass: 1.0,  len: 4.4, wid: 2.0,  color: 0x2b3a67, roof: 0x1b2440 },
-  sports:    { label: '跑车',   maxSpeed: 38, accel: 19,   brake: 25, turn: 3.1,  mass: 0.8,  len: 4.2, wid: 1.9,  color: 0xd42b6b, roof: 0x8c1d47 },
-  muscle:    { label: '肌肉车', maxSpeed: 34, accel: 17,   brake: 21, turn: 2.65, mass: 1.15, len: 4.6, wid: 2.0,  color: 0xe05824, roof: 0x1e2028 },
-  suv:       { label: '越野车', maxSpeed: 28, accel: 13.5, brake: 20, turn: 2.35, mass: 1.55, len: 4.8, wid: 2.15, color: 0x3b4d42, roof: 0x26322b },
-  van:       { label: '厢货',   maxSpeed: 21, accel: 9,    brake: 16, turn: 1.95, mass: 1.6,  len: 5.4, wid: 2.3,  color: 0x3d6b4a, roof: 0x2a4d34 },
-  taxi:      { label: '出租车', maxSpeed: 24, accel: 11,   brake: 18, turn: 2.45, mass: 1.1,  len: 4.6, wid: 2.0,  color: 0xf2b21c, roof: 0xd69512 },
-  truck:     { label: '卡车',   maxSpeed: 18, accel: 7.5,  brake: 13, turn: 1.6,  mass: 2.4,  len: 7.0, wid: 2.6,  color: 0x4a4f5c, roof: 0x353a45 },
-  police:    { label: '警车',   maxSpeed: 32, accel: 15,   brake: 23, turn: 2.85, mass: 1.2,  len: 4.7, wid: 2.1,  color: 0x1c2333, roof: 0xf2f2f2 },
-  moto:      { label: '机车',   maxSpeed: 37, accel: 22,   brake: 26, turn: 3.6,  mass: 0.35, len: 2.2, wid: 0.8,  color: 0x1c2432, roof: 0x28c7d8 },
-  ambulance: { label: '救护车', maxSpeed: 27, accel: 12,   brake: 19, turn: 2.1,  mass: 1.8,  len: 5.5, wid: 2.35, color: 0xf4f6fa, roof: 0xe6293d },
+  /* maxSpeed 极速 / accel 加速 / brake 制动 / turn 转向 / mass 质量 / len 车长 / wid 车宽
+     grip 横向抓地 / drift 漂移倾向 / cam 第三人称跟车距离 */
+  sedan:     { label: '轿车',   maxSpeed: 32, accel: 14, brake: 22, turn: 2.55, mass: 1.00, len: 4.4, wid: 2.00, grip: 7.0, drift: 1.00, cam: 7.2, color: 0x2b3a67, roof: 0x1b2440 },
+  sports:    { label: '跑车',   maxSpeed: 47, accel: 22, brake: 28, turn: 3.10, mass: 0.80, len: 4.2, wid: 1.90, grip: 9.0, drift: 1.15, cam: 7.0, color: 0xd42b6b, roof: 0x8c1d47 },
+  muscle:    { label: '肌肉车', maxSpeed: 42, accel: 19, brake: 24, turn: 2.65, mass: 1.15, len: 4.6, wid: 2.00, grip: 8.0, drift: 1.25, cam: 7.4, color: 0xe05824, roof: 0x1e2028 },
+  suv:       { label: '越野车', maxSpeed: 34, accel: 15, brake: 22, turn: 2.35, mass: 1.55, len: 4.8, wid: 2.15, grip: 6.5, drift: 0.90, cam: 7.8, color: 0x3b4d42, roof: 0x26322b },
+  van:       { label: '厢货',   maxSpeed: 26, accel: 10, brake: 17, turn: 1.95, mass: 1.60, len: 5.4, wid: 2.30, grip: 6.0, drift: 0.80, cam: 8.2, color: 0x3d6b4a, roof: 0x2a4d34 },
+  taxi:      { label: '出租车', maxSpeed: 30, accel: 12, brake: 20, turn: 2.45, mass: 1.10, len: 4.6, wid: 2.00, grip: 7.0, drift: 1.00, cam: 7.2, color: 0xf2b21c, roof: 0xd69512 },
+  truck:     { label: '卡车',   maxSpeed: 22, accel: 8,  brake: 14, turn: 1.60, mass: 2.40, len: 7.0, wid: 2.60, grip: 5.5, drift: 0.70, cam: 8.8, color: 0x4a4f5c, roof: 0x353a45 },
+  police:    { label: '警车',   maxSpeed: 40, accel: 17, brake: 26, turn: 2.85, mass: 1.20, len: 4.7, wid: 2.10, grip: 8.5, drift: 1.10, cam: 7.2, color: 0x1c2333, roof: 0xf2f2f2 },
+  moto:      { label: '机车',   maxSpeed: 46, accel: 24, brake: 30, turn: 3.60, mass: 0.35, len: 2.2, wid: 0.80, grip: 6.0, drift: 0.85, cam: 6.4, color: 0x1c2432, roof: 0x28c7d8 },
+  ambulance: { label: '救护车', maxSpeed: 33, accel: 13, brake: 21, turn: 2.10, mass: 1.80, len: 5.5, wid: 2.35, grip: 6.2, drift: 0.80, cam: 8.4, color: 0xf4f6fa, roof: 0xe6293d },
 };
-
 /* ------------------------------------------------------------
    常量
    ------------------------------------------------------------ */
@@ -54,7 +55,6 @@ const CRASH_LINEAR = 0.9;     // 撞墙伤害线性项（低速擦碰便宜）
 const CRASH_QUAD = 0.26;      // 撞墙伤害平方项（高速才致命）
 const WALL_CRASH_SPEED = 3.2; // 跑车极速下约 5° 的擦墙也应沿墙滑行
 const GRIP_RECOVERY_TIME = 0.28;
-const MAX_LOAD_PITCH = 4.6 * Math.PI / 180;
 const IMPACT_SHAKE_TIME = 0.36;
 const TRAFFIC_TYPES = ['sedan', 'sedan', 'taxi', 'van', 'truck', 'sports', 'muscle', 'suv', 'moto', 'ambulance', 'sedan', 'taxi'];
 
@@ -647,6 +647,7 @@ function buildVehicleMesh(v) {
   const interior = [];
   const accent = v.trim != null ? v.trim : shade(v.color, -46);
   let roofY = 1.35;
+  let roofTop = roofY;          // 车顶 loft 的最高点（顶灯的安装基准）
 
   if (kind === 'moto') {
     /* --- 赛博重机：流线油箱整流罩 + 暴露车架引擎散热片 + 双倒置前叉 + 数字仪表 --- */
@@ -837,6 +838,8 @@ function buildVehicleMesh(v) {
       color: (v.isPolice || kind === 'taxi' || kind === 'ambulance') ? v.roof
         : (kind === 'sports' || kind === 'muscle') ? accent : v.color,
     });
+    // 车顶实际最高点：顶灯 / 灯箱要压在它上面，不能栽进车顶里
+    for (const sec of roofSec) if (sec.yt > roofTop) roofTop = sec.yt;
 
     /* --- 全系四轮车通用外观雕塑（轮眉、中网、A/B柱、后视镜、门把手、内饰、前后防撞） --- */
     // 1. 前中网格栅 + 镀铬饰条
@@ -1058,7 +1061,7 @@ function buildVehicleMesh(v) {
       new THREE.BoxGeometry(0.42, 0.24, 0.96),
       new THREE.MeshStandardMaterial({ map: getLiveryTexture('taxiSign'), roughness: 0.45, emissive: 0x604008, emissiveIntensity: 0.75 })
     );
-    sign.position.set(-L * 0.04, roofY + 0.16, 0);
+    sign.position.set(-L * 0.04, roofTop + 0.13, 0);   // 0.12 = 灯箱半高，向下留 1 cm 压在车顶
     g.add(sign);
     ud.taxiSign = sign;
   }
@@ -1075,7 +1078,9 @@ function buildVehicleMesh(v) {
     r1.position.set(0, 0, 0.26);
     b1.position.set(0, 0, -0.26);
     bar.add(midBridge, r1, b1);
-    bar.position.set(kind === 'ambulance' ? L * 0.16 : -L * 0.04, roofY + 0.12, 0);
+    /* 灯条底部要离开车顶最高点：桥座高 0.12、灯罩高 0.16，各半高相加
+       才是整个灯组的最低点，所以整组的 y 至少是 roofTop + 0.06 + 0.02 余量。 */
+    bar.position.set(kind === 'ambulance' ? L * 0.16 : -L * 0.04, roofTop + 0.12, 0);
     g.add(bar);
     ud.siren = [redMat, blueMat];
 
@@ -1211,6 +1216,19 @@ function readPlayerControls(v, ctx) {
   v.handbrake = input.down('ShiftLeft', 'ShiftRight');
 }
 
+/** 四轮平均接地高度：采真实路面（沥青 / 人行道抬升），不是裸地形 */
+function groundRestY(v) {
+  const spec = v.spec;
+  const c = Math.cos(v.angle), s = Math.sin(v.angle);
+  const halfL = spec.len * 0.42, halfW = spec.wid * 0.42;
+  const rx = -s, rz = c;
+  const a = surfaceHeightAt(v.x + c * halfL - rx * halfW, v.z + s * halfL - rz * halfW);
+  const b = surfaceHeightAt(v.x + c * halfL + rx * halfW, v.z + s * halfL + rz * halfW);
+  const d = surfaceHeightAt(v.x - c * halfL - rx * halfW, v.z - s * halfL - rz * halfW);
+  const e = surfaceHeightAt(v.x - c * halfL + rx * halfW, v.z - s * halfL + rz * halfW);
+  return Math.max(surfaceHeightAt(v.x, v.z), (a + b + d + e) * 0.25);
+}
+
 /** 载具每帧更新 */
 export function updateVehicle(v, dt, ctx) {
   if (!v || dt <= 0) return;
@@ -1300,11 +1318,11 @@ export function updateVehicle(v, dt, ctx) {
   /* ---------- 转向：低速响应迅速，手刹漂移更犀利 ---------- */
   const sp = Math.abs(fwd0);
   const ratio = clamp(sp / maxSpeed, 0, 1);
-  const turnGain = lerp(1.0, 0.34, ratio) * (v.handbrake && sp > 2.2 ? 1.38 : 1.0);
-  const pivot = clamp(sp / 1.1, 0, 1);        // 低速起步转向干脆不肉
+  const turnGain = lerp(1.0, 0.42, ratio) * (v.handbrake && sp > 2.2 ? 1.30 : 1.0);
+  const pivot = clamp(sp / 1.5, 0, 1);        // 低速起步转向干脆不肉
   const dirSign = fwd0 < -0.15 ? -1 : 1;
   if (v.steerCur === undefined) v.steerCur = 0;
-  const steerRate = v.handbrake ? 8.5 : (Math.abs(fwd0) > maxSpeed * 0.75 ? 6.5 : 11.5);
+  const steerRate = 12;
   v.steerCur = damp(v.steerCur, v.steer, steerRate, dt);
   const aOld = v.angle;
   const aNew = normAngle(aOld + v.steerCur * spec.turn * turnGain * pivot * dirSign * dt);
@@ -1315,7 +1333,8 @@ export function updateVehicle(v, dt, ctx) {
   const dA = normAngle(aNew - aOld);
   const slip0 = Math.atan2(lat0, Math.abs(fwd0) + 0.001);
   const slipAfter = slip0 - dA * (1 - follow) * dirSign;
-  const overSlip = Math.abs(slipAfter) - 0.85;
+  // drift 越大越容易突破抓地（肌肉车甩尾、厢货稳）
+  const overSlip = Math.abs(slipAfter) - 0.85 * spec.drift;
   if (overSlip > 0) follow = lerp(follow, 0.78, clamp(overSlip / 0.5, 0, 1));
   const th = dA * follow;
   const ct = Math.cos(th), st = Math.sin(th);
@@ -1331,9 +1350,10 @@ export function updateVehicle(v, dt, ctx) {
 
   /* ---------- 油门 / 刹车 / 倒车 / 手刹 ---------- */
   const fwdBeforeLoad = fwd;
-  const lowEndBoost = Math.abs(fwd) < maxSpeed * 0.45 ? 1.24 : 1.0;
   if (v.throttle > 0 && !v.handbrake) {
-    fwd += v.throttle * accel * lowEndBoost * dt;
+    // 牵引力随速度平方衰减：低转有力，越高转越推不动（取代旧的 lowEndBoost 台阶）
+    const pull = Math.max(0.15, 1 - 0.7 * (fwd / maxSpeed) ** 2);
+    fwd += v.throttle * accel * pull * dt;
   } else if (v.throttle < 0) {
     if (fwd > 0.15) fwd = Math.max(0, fwd + v.throttle * spec.brake * dt);   // 轻点即停，倒车无迟滞
     else fwd += v.throttle * accel * 0.65 * dt;
@@ -1372,9 +1392,11 @@ export function updateVehicle(v, dt, ctx) {
     }
   }
 
-  /* ---------- 横向抓地衰减 ---------- */
-  const grip = v.handbrake ? 1.55 : lerp(2.2, lerp(12.5, 7.2, ratio), v.gripRecover);
-  lat *= Math.exp(-grip * dt);
+  /* ---------- 横向抓地衰减：按车型 grip 缩放，手刹时只留 35% ---------- */
+  const grip = v.handbrake
+    ? spec.grip * 0.35 / spec.drift          // 手刹：drift 大的车横滑得更狠
+    : lerp(spec.grip * 1.6, spec.grip * 0.55, ratio);
+  lat *= Math.exp(-grip * v.gripRecover * dt);
 
   /* ---------- 合成速度 ---------- */
   v.vx = fwd * c2 - lat * s2;
@@ -1475,17 +1497,21 @@ export function updateVehicle(v, dt, ctx) {
   v.reverse = fwd < -0.2;
   v.brakeLight = v.brake > 0 || (v.throttle < 0 && fwd > 0.4);
 
-  /* ---------- 四轮四角贴地：车身随纵向坡度俯仰 + 横向侧倾 ---------- */
+  /* ---------- 四轮四角贴地：车身随纵向坡度俯仰 + 横向侧倾 ----------
+     采 surfaceHeightAt（沥青 +0.02 / 人行道 +0.10）而不是裸地形：
+     轮子要压在真实路面上，压在裸地形上会陷进沥青 2 cm。 */
   if (G.map) {
-    const groundY = terrainHeightAt(v.x, v.z);
     const halfL = spec.len * 0.42, halfW = spec.wid * 0.42;
     const rx3 = -s3, rz3 = c3;
-    const hFL = terrainHeightAt(v.x + c3 * halfL - rx3 * halfW, v.z + s3 * halfL - rz3 * halfW);
-    const hFR = terrainHeightAt(v.x + c3 * halfL + rx3 * halfW, v.z + s3 * halfL + rz3 * halfW);
-    const hBL = terrainHeightAt(v.x - c3 * halfL - rx3 * halfW, v.z - s3 * halfL - rz3 * halfW);
-    const hBR = terrainHeightAt(v.x - c3 * halfL + rx3 * halfW, v.z - s3 * halfL + rz3 * halfW);
-    const wheelAvg = (hFL + hFR + hBL + hBR) * 0.25;
-    v.y = damp(v.y, Math.max(groundY, wheelAvg - 0.04), 14, dt);
+    const hFL = surfaceHeightAt(v.x + c3 * halfL - rx3 * halfW, v.z + s3 * halfL - rz3 * halfW);
+    const hFR = surfaceHeightAt(v.x + c3 * halfL + rx3 * halfW, v.z + s3 * halfL + rz3 * halfW);
+    const hBL = surfaceHeightAt(v.x - c3 * halfL - rx3 * halfW, v.z - s3 * halfL - rz3 * halfW);
+    const hBR = surfaceHeightAt(v.x - c3 * halfL + rx3 * halfW, v.z - s3 * halfL + rz3 * halfW);
+    /* 车轮必须落地：车身原点就是接地高度（轮胎外径 0.425、轮轴在 0.42），
+       所以 v.y 直接缓到四轮平均路面高度 —— 不减 0.04，也不加余量。
+       残差夹 3 cm：斜坡上四轮平均与中心点本来就有几厘米差。 */
+    const restY = Math.max(surfaceHeightAt(v.x, v.z), (hFL + hFR + hBL + hBR) * 0.25);
+    v.y = clamp(damp(v.y, restY, 14, dt), restY - 0.03, restY + 0.03);
     const frontH = (hFL + hFR) * 0.5, rearH = (hBL + hBR) * 0.5;
     const leftH = (hFL + hBL) * 0.5, rightH = (hFR + hBR) * 0.5;
     v.pitch = damp(v.pitch, Math.atan2(frontH - rearH, 2 * halfL), 10, dt);
@@ -1539,13 +1565,33 @@ function updateVehiclePose(v, dt, lat, longitudinalAccel) {
   const rz = prevZ + (v.z - prevZ) * alpha;
   const rAngle = prevAngle + angleDiff(v.angle, prevAngle) * alpha;
 
-  const load = clamp(longitudinalAccel / 12, -1, 1);
-  v.loadPitch = damp(v.loadPitch, load * MAX_LOAD_PITCH, 8, dt);
+  /* 侧倾 / 俯仰都从实际加速度推：横向加速度把车身压向弯外（负号 = 外倾），
+     纵向加速度让车头在加速时抬起、刹车时下沉。 */
+  const latAccel = lat * Math.abs(v.speed);
+  v.loadPitch = clamp(longitudinalAccel * 0.008, -0.05, 0.05);
   if (v.type === 'moto') {
     const lean = clamp(-lat / 7.5 - (v.steerCur || 0) * 0.28, -0.44, 0.44);
     v.bodyRoll = damp(v.bodyRoll, lean, 9, dt);
   } else {
-    v.bodyRoll = damp(v.bodyRoll, clamp(lat / 10, -1.2, 1.2) * 0.14, 7, dt);
+    v.bodyRoll = damp(v.bodyRoll, clamp(-latAccel * 0.012, -0.09, 0.09), 7, dt);
+  }
+  /* 侧翻自救：车身悬在离地 1.2 m 以上超过 1.2 s（掉出路面 / 卡在坡边 /
+     被撞翻）→ 3 s 内把车放回地面并翻正，期间车已停稳，下车不再算跳车摔伤。 */
+  if (!v.destroyed && v.rightTimer > 0) {
+    v.rightTimer = Math.max(0, v.rightTimer - dt);
+    const k = 1 - v.rightTimer / 3;                 // 0 → 1
+    /* 高度由物理侧的四轮贴地负责（那边按 14/s 缓降），姿态在这里翻正：
+       混着改 v.y 会让贴地残差超过 3 cm。 */
+    v.pitch *= 1 - k;
+    v.terrainRoll *= 1 - k;
+    v.bodyRoll *= 1 - k;
+    v.loadPitch *= 1 - k;
+    v.speed = 0; v.vx = 0; v.vz = 0;
+  } else if (!v.destroyed && G.map && v.y - surfaceHeightAt(v.x, v.z) > 1.2) {
+    v.upsideTimer = (v.upsideTimer || 0) + dt;
+    if (v.upsideTimer > 1.2) { v.upsideTimer = 0; v.rightTimer = 3; }
+  } else {
+    v.upsideTimer = 0;
   }
 
   let shake = 0;
@@ -2105,6 +2151,12 @@ export function resolveVehicleCollisions() {
       b.z -= h.nz * h.depth * wb;
       resolveVehicleWalls(a);
       resolveVehicleWalls(b);
+      // 车被顶开：高度立刻跟着新位置接地，别等下一帧才落
+      if (G.map) {
+        const ra = groundRestY(a), rb = groundRestY(b);
+        a.y = clamp(a.y, ra - 0.03, ra + 0.03);
+        b.y = clamp(b.y, rb - 0.03, rb + 0.03);
+      }
 
       // 沿法线的相对速度（B 指向 A）
       const rel = (a.vx - b.vx) * h.nx + (a.vz - b.vz) * h.nz;

@@ -12,6 +12,7 @@ import { Input, clamp, damp, randRange, randInt, pick, makeRng } from './core.js
 import { createVehicle, removeVehicle } from './vehicles.js';
 import { spawnPed } from './npc.js';
 import * as Wanted from './wanted.js';
+import { SHOP_POINTS } from './economy.js';
 
 
 const rng = makeRng(90210);
@@ -85,6 +86,8 @@ let diamondMatRed = null;
 let diamondMatCyan = null;
 /** 副业标记 */
 const activityMarkers = [];
+/** 枪店标记（青色，按 E 开面板） */
+const shopMarkers = [];
 
 function ensureObjectiveVisuals() {
   if (!markerGroup) return;
@@ -207,6 +210,17 @@ export function initJobs(scene) {
     m.userData.kind = s.id;
     markerGroup.add(m);
     activityMarkers.push(m);
+  }
+
+  // 两家枪店：青色光柱，走近按 E 开面板（economy.js）
+  for (const sp of SHOP_POINTS) {
+    const w = cellToWorld(sp.cx, sp.cy);
+    const m = makeMarker(0x3df0ff, 1.9, 6.0);
+    placeMarker(m, w.x, w.z);
+    m.userData.kind = sp.id;
+    m.userData.shop = true;
+    markerGroup.add(m);
+    shopMarkers.push(m);
   }
 
   // 街上的武器点（GTA 的浮枪）
@@ -541,6 +555,19 @@ export function updateJobs(dt) {
         const how = kind === 'taxi' ? '开一辆出租车来，按 E 接活'
           : kind === 'vigilante' ? '开一辆警车来，按 E 接活' : '走进去就开始';
         showToast(label, how);
+      }
+    }
+  }
+
+  // 枪店：走近给一次提示（进门交互在 economy.js）
+  if (!G.activity) {
+    const px = p.inVehicle ? p.inVehicle.x : p.x;
+    const pz = p.inVehicle ? p.inVehicle.z : p.z;
+    for (const m of shopMarkers) {
+      if (Math.hypot(px - m.position.x, pz - m.position.z) < 10
+          && (G.time - (G.shopHintAt || 0)) > 6) {
+        G.shopHintAt = G.time;
+        showToast('枪店', '走到门口按 E 买枪');
       }
     }
   }

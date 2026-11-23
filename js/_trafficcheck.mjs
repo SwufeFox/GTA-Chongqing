@@ -51,54 +51,7 @@ G.city = city;
 G.colliders = buildColliderIndex(city.colliders.concat(buildStreetProps(G.scene, map, city.colliders) || []));
 G.roadnet = buildRoadNetwork(map);
 
-
-/* 玩家放在路网中心附近的一条路上 */
-const lane0 = G.roadnet.lanes[200];
-G.player = { x: lane0.ax, z: lane0.az, y: 0, inVehicle: null, alive: true };
-G.time = 0;
-
-const want = 28;
-for (let i = 0; i < 40; i++) vehicles.spawnTraffic(want);
-console.log(`车 ${G.vehicles.length} 辆（AI ${G.vehicles.filter((v) => v.driver === 'ai').length}）`);
-
-const DT = 1 / 60;
-const steps = Math.round(secs * 60);
-const tracker = new Map();
-let maxDev = 0, offLane = 0, worstInfo = null;
-let t0 = Date.now();
-/* 60 s 观察：卡死 >20 s、驶出路面、穿过建筑 */
-const obs = new Map();
-let offroadHits = 0, inBuilding = 0;
-function observe(v, t) {
-  let r = obs.get(v);
-  if (!r) { r = { stillSince: null, worstStill: 0, offroad: 0, inBldg: 0 }; obs.set(v, r); }
-  if (Math.abs(v.speed) < 0.6) {
-    if (r.stillSince == null) r.stillSince = t;
-    r.worstStill = Math.max(r.worstStill, t - r.stillSince);
-  } else r.stillSince = null;
-  if (G.map) {
-    const c = worldToCell(v.x, v.z);
-    const cell = G.map.cells[c.cy * 120 + c.cx];
-    if (!G.map.road[c.cy * 120 + c.cx] && cell !== 2) { r.offroad++; offroadHits++; }
-  }
-  if (G.colliders) {
-    for (const b of G.colliders.query(v.x, v.z, v.wid * 0.5 + 0.2)) {
-      if (v.y > b.h - 0.3) continue;
-      if (v.x > b.x - b.hw && v.x < b.x + b.hw && v.z > b.z - b.hd && v.z < b.z + b.hd) { r.inBldg++; inBuilding++; break; }
-    }
-  }
-}
-const dist = (x, z) => {
-  if (G.roadnet.laneDistance) return G.roadnet.laneDistance(x, z);
-  let best = Infinity;
-  for (const l of G.roadnet.lanes) {
-    const dx = l.bx - l.ax, dz = l.bz - l.az, l2 = dx * dx + dz * dz || 1;
-    let t = ((x - l.ax) * dx + (z - l.az) * dz) / l2;
-    t = t < 0 ? 0 : t > 1 ? 1 : t;
-    best = Math.min(best, Math.hypot(x - (l.ax + dx * t), z - (l.az + dz * t)));
-  }
-  return best;
-};
+console.log(`路网：节点 ${G.roadnet.nodes.length} / 路段 ${G.roadnet.segments.length} / 车道 ${G.roadnet.lanes ? G.roadnet.lanes.length : 'n/a'}`);
 
 for (let s = 0; s < steps; s++) {
   G.time += DT;
@@ -132,7 +85,6 @@ for (let s = 0; s < steps; s++) {
         worstInfo = { step: s, t: v.type, d: +dv.toFixed(2), pos: [+v.x.toFixed(1), +v.z.toFixed(1)], sp: +v.speed.toFixed(2),
           lane: l && l.id, isLink: l && !!l.isLink, p: pp === null ? null : +pp.toFixed(2), len: l && l.length,
           idx: v.trip && v.trip.idx, trip: v.trip && v.trip.route.length, steer: +v.steer.toFixed(2), thr: v.throttle, unstick: +(v.unstick || 0).toFixed(2) };
-      }
     }
     if (dv > 3.5) offLane++;
   }
@@ -142,8 +94,6 @@ for (let s = 0; s < steps; s++) {
       let r = tracker.get(v);
       if (!r) { r = { startX: v.x, startZ: v.z, moving: 0, still: 0, maxDev: 0 }; tracker.set(v, r); }
       if (Math.abs(v.speed) > 1.5) r.moving++; else r.still++;
-    }
-  }
   if (process.env.TRACE && s % 60 === 0) {
     const v = G.vehicles.find((x) => x.driver === 'ai' && !x.destroyed);
     if (v) console.log(`t=${(s / 60).toFixed(0)}s thr=${v.throttle.toFixed(2)} steer=${v.steer.toFixed(2)} brake=${v.brake.toFixed(2)} sp=${v.speed.toFixed(2)} path=${v.path.length} gap=${vehicles.forwardGap ? vehicles.forwardGap(v).toFixed(1) : '?'}`);
@@ -181,11 +131,14 @@ for (const v of ai) {
 if (process.env.VERBOSE) {
   console.log(`\n${secs}s 无头模拟（墙钟 ${wall}s）：AI ${ai.length} 辆`);
   console.log(`  最大离车道 ${maxDev.toFixed(2)} m；离车道 >3.5 m 的有 ${offLane} 辆；基本不动(<15% 采样在动) ${stuck} 辆`);
-}
 if (process.env.VERBOSE) console.log('  最不活跃的 6 辆:', rows.slice(0, 6));
 const avgSpeed = ai.reduce((a, v) => a + Math.abs(v.speed), 0) / Math.max(1, ai.length);
 if (process.env.VERBOSE) console.log('  平均速度', avgSpeed.toFixed(2), 'm/s');
 if (process.env.DEBUG_BAD) console.log('  最差瞬时:', JSON.stringify(worstInfo));
+/* 玩家放在路网中心附近的一条路上 */
+const lane0 = G.roadnet.lanes[200];
+G.player = { x: lane0.ax, z: lane0.az, y: 0, inVehicle: null, alive: true };
+G.time = 0;
 
 let stuck20 = 0, worstStill = 0;
 const offroadCars = [], bldgCars = [];
@@ -196,6 +149,121 @@ for (const [v, r] of obs) {
   if (r.inBldg > 0) bldgCars.push(`${v.type}:${r.inBldg}`);
 }
 if (process.env.VERBOSE) {
+}
+G.roadnet = G.roadnet;
+
+/* ---- 车轮接地：车身原点应当就是路面高度（残差 ≤ 3 cm） ---- */
+let wheelMax = 0, wheelN = 0;
+for (const v of ai) {
+  const err = Math.abs(v.y - wheelAvgAt(v));
+  if (err > wheelMax) wheelMax = err;
+  wheelN++;
+let maxDev = 0, offLane = 0, worstInfo = null;
+/* 60 s 观察：卡死 >20 s、驶出路面、穿过建筑 */
+const obs = new Map();
+let offroadHits = 0, inBuilding = 0;
+function observe(v, t) {
+  let r = obs.get(v);
+  if (!r) { r = { stillSince: null, worstStill: 0, offroad: 0, inBldg: 0 }; obs.set(v, r); }
+  if (Math.abs(v.speed) < 0.6) {
+    if (r.stillSince == null) r.stillSince = t;
+    r.worstStill = Math.max(r.worstStill, t - r.stillSince);
+  } else r.stillSince = null;
+  if (G.map) {
+    const c = worldToCell(v.x, v.z);
+    const cell = G.map.cells[c.cy * 120 + c.cx];
+    if (!G.map.road[c.cy * 120 + c.cx] && cell !== 2) { r.offroad++; offroadHits++; }
+  }
+  if (G.colliders) {
+    for (const b of G.colliders.query(v.x, v.z, v.wid * 0.5 + 0.2)) {
+      if (v.y > b.h - 0.3) continue;
+      if (v.x > b.x - b.hw && v.x < b.x + b.hw && v.z > b.z - b.hd && v.z < b.z + b.hd) { r.inBldg++; inBuilding++; break; }
+    }
+  }
+}
+  }
+}
+
+/* ---- 判定 ---- */
+/* ============================================================
+   民用 AI 的「离车道」验收（parked 玩家版）
+   ------------------------------------------------------------
+   上面的主循环让玩家沿正弦轨迹扫街，车流几乎总在路段中段，量不到路口。
+   线上真正的失败配置是「玩家停在路口附近」：车在路口里换段、掉头。
+   这一段用同一套 updateVehicle 重跑 30 s，玩家钉在节点上，
+   并且只统计民用 AI（driver==='ai' 且非警车 / 路障 / 任务车）。
+   额外要求：trip 不许长期为 null（那等于「车不知道该去哪，就这么滑」）。
+   ============================================================ */
+async function measureCivilianJunction(seconds = 30) {
+  const node = G.roadnet.nodes.find((n) => n.deg === 4) || G.roadnet.nodes[0];
+  const saved = { x: G.player.x, z: G.player.z };
+  G.player.x = node.x;
+  G.player.z = node.z;
+  /* 先把现役车流清掉，按玩家新位置重新生成 —— 否则测到的全是上一段留下的车 */
+  for (let i = G.vehicles.length - 1; i >= 0; i--) vehicles.removeVehicle(G.vehicles[i]);
+  for (let i = 0; i < 40; i++) vehicles.spawnTraffic(28);
+
+  const isCivilian = (v) => v.driver === 'ai' && !v.destroyed && !v.isPolice && !v.roadblock
+    && !v.isFleeing && !v.isTailing && !v.isTarget && !v.isCriminal && !v.escort;
+/* 60s 观察：每辆车的静止时长 / 是否驶出路面 */
+
+  const nSteps = Math.round(seconds * 60);
+  let max = 0, frames = 0, overFrames = 0, nullTripFrames = 0, spurFrames = 0;
+  let speedSum = 0;
+  const spurCars = new Set();
+  const worst = new Map();
+  /* 「车真的在动」的自检：起点位置，最后统计有多少辆挪了 5 m 以上。
+     没有这一步，0.00 m 的读数可能只是「车都没跑」。 */
+  const startPos = new Map();
+  for (const v of G.vehicles) if (isCivilian(v)) startPos.set(v, [v.x, v.z]);
+  for (let s = 0; s < nSteps; s++) {
+    G.time += DT;
+    for (const v of G.vehicles) { if (!v.destroyed) vehicles.updateVehicle(v, DT, null); }
+    vehicles.resolveVehicleCollisions();
+    if (s % 6 === 0) { vehicles.despawnFarVehicles(); vehicles.spawnTraffic(28); }
+    for (const v of G.vehicles) {
+      if (!isCivilian(v)) continue;
+      const d = G.roadnet.laneDistance(v.x, v.z);
+      frames++;
+      speedSum += Math.abs(v.speed);
+      if (d > 1.2) overFrames++;
+      if (!v.trip) nullTripFrames++;
+      if (v.lane && v.lane.spur) { spurFrames++; spurCars.add(v); }
+      if (d > max) max = d;
+      if (d > 1.2) {
+        const l = v.lane;
+        const k = !l ? 'nullLane' : l.isLink ? (l.uTurn ? 'uTurnLink' : 'link') : l.spur ? 'spurLane' : 'lane';
+        const cur = worst.get(k);
+        if (!cur || d > cur.dev) worst.set(k, { dev: d, type: v.type });
+      }
+    }
+  }
+  let movedCars = 0;
+  for (const [v, p0] of startPos) {
+    if (!G.vehicles.includes(v) || v.destroyed) continue;
+    if (Math.hypot(v.x - p0[0], v.z - p0[1]) > 5) movedCars++;
+  }
+  G.player.x = saved.x;
+  G.player.z = saved.z;
+  return {
+    seconds, max: +max.toFixed(2), max4: +max.toFixed(4),
+    frames, overFrames, overShare: +(overFrames / Math.max(1, frames) * 100).toFixed(3),
+    nullTripFrames, spurFrames, spurCars: spurCars.size,
+    movedCars, avgSpeed: +(speedSum / Math.max(1, frames)).toFixed(1),
+    worst: [...worst.entries()].map(([k, w]) => `${k}=${w.dev.toFixed(2)}(${w.type})`).join(' '),
+  };
+}
+rows.sort((a, b) => a.moving - b.moving);
+
+const civil = await measureCivilianJunction(30);
+if (process.env.VERBOSE) {
+  console.log(`\n民用 AI @路口 ${civil.seconds}s：最大离车道 ${civil.max} m（${civil.max4} m）`
+    + `，>1.2 m 帧 ${civil.overFrames}/${civil.frames}（${civil.overShare}%）`
+    + `，trip 为 null 的帧 ${civil.nullTripFrames}，spur 车道帧 ${civil.spurFrames}（${civil.spurCars} 辆），行驶 ${civil.movedCars} 辆，均速 ${civil.avgSpeed} m/s`);
+  if (civil.worst) console.log('  按车道分类的最差值:', civil.worst);
+  console.log(`  卡死 >20 s：${stuck20} 辆（最长静止 ${worstStill.toFixed(1)} s）`);
+  console.log(`  驶出路面：${offroadCars.length} 辆 ${offroadCars.slice(0, 6).join(' ')}`);
+  console.log(`  与建筑重叠：${bldgCars.length} 辆 ${bldgCars.slice(0, 6).join(' ')}`);
 }
 
 /* ---- 车轮接地：车身原点应当就是路面高度（残差 ≤ 3 cm） ---- */

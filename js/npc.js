@@ -32,6 +32,8 @@ const PED_HIP_Y = 0.90;
 
 /* 模块内时钟：恐慌计时不依赖 G.time（Node 里也能跑） */
 let pedClock = 0;
+/* 行人距离 LOD 的节拍：0.25 s 一次，挂在 updatePeds 已有的遍历上，不额外扫一遍 */
+let pedLodAcc = 0;
 
 /* ---------------- 人行道图导航 ---------------- */
 
@@ -970,6 +972,29 @@ function avoidVehicles(ped, dt) {
 /* ---------------- 更新 ---------------- */
 
 /**
+ * 行人距离 LOD（0.25 s 一次）：
+ *  ≤35 m 全细节；35–65 m 收手臂与手持道具；>65 m 只留躯干。
+ *  尸体 25 m 外只剩躯干（近处不动，保留倒地死亡表现）。
+ */
+function applyPedLOD(ped, p) {
+  const mesh = ped.mesh;
+  if (!mesh) return;
+  const ud = mesh.userData;
+  if (!ud.arms || !ud.legs) return;
+  const d = Math.hypot(ped.x - p.x, ped.z - p.z);
+  let arms, legs;
+  if (ped.dead) {
+    arms = d <= 25;
+    legs = d <= 25;
+  } else {
+    arms = d <= 35;
+    legs = d <= 65;
+  }
+  for (let i = 0; i < ud.arms.length; i++) ud.arms[i].visible = arms;
+  for (let i = 0; i < ud.legs.length; i++) ud.legs[i].visible = legs;
+}
+
+/**
  * 行人每帧更新
  * @param dt 秒
  * @param ctx { player } 可选
@@ -982,9 +1007,15 @@ export function updatePeds(dt, ctx) {
   /* 新爆炸 → 30 米内恐慌；每帧只多扫一遍爆炸数组（通常为空） */
   panicFromExplosions();
 
+  /* 距离 LOD 节拍：0.25 s 一次；与下面的既有遍历共用，不新增循环 */
+  pedLodAcc += dt;
+  const lodNow = pedLodAcc >= 0.25;
+  if (lodNow) pedLodAcc = 0;
+
   for (let i = G.npcs.length - 1; i >= 0; i--) {
     const ped = G.npcs[i];
     if (!ped) continue;
+    if (lodNow) applyPedLOD(ped, p);
 
     // 受击击退速度衰减（存活与临终倒地期间均生效）
     if (ped.hitStun > 0) ped.hitStun = Math.max(0, ped.hitStun - dt);

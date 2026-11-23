@@ -2663,7 +2663,11 @@ export function buildCity(scene, map, opts = {}) {
             // （非道路格的人行道已并入道路格的铺装里，这里不再重复铺）
 
             // 岸壁与吊脚楼支柱：临水且地势较高的陆地格
-            const dirs = [[-1, 0, 0, -CELL / 2], [1, 0, 0, CELL / 2], [0, -1, -CELL / 2, 0], [0, 1, CELL / 2, 0]];
+            /* 道路格本身不立岸堤：路格也是 CELL_LAND，临水时这段代码会沿格边
+               立一道 30 m × 1.4 m 的岸堤，并压一个同尺寸碰撞盒。而路格边上就是
+               车道 —— 实测九龙坡沿江那排 (39/43/46/48, 72) 的岸堤碰撞盒正压在
+               车道中线上。人行道铺装已经有路缘，路面不需要再来一道混凝土堤。 */
+            const dirs = isRoad(cx, cy) ? [] : [[-1, 0, 0, -CELL / 2], [1, 0, 0, CELL / 2], [0, -1, -CELL / 2, 0], [0, 1, CELL / 2, 0]];
             for (const dir of dirs) {
                 const nx = cx + dir[0];
                 const ny = cy + dir[1];
@@ -2914,14 +2918,30 @@ export function buildCity(scene, map, opts = {}) {
                 continue;
             }
 
-            /* ---- 校园：规整板楼阵列 ---- */
+            /* ---- 校园：规整板楼阵列 ----
+               板楼默认横跨两格（cx 与 cx+1）。**必须确认第二格真的可以建**：
+               以前无条件跨两格，右邻格是道路时，54 m 宽的板楼就直接压在路面上
+               （实测九龙坡 5 处，10 条车道中线整段埋在楼里）。
+               现在右邻格不是空地（路 / 水 / 绿地 / 保留 / 已占）就退回单格板楼，
+               保持这一排仍然连续，不在街区里打洞。 */
             if (st.campus) {
                 if (cx % 2 !== 0 || cy % 3 !== 1) { occupied[i] = 1; continue; }
-                const slabW = CELL * 2 - 6;
-                const slabD = CELL - 8;
+                const j = i + 1;
+                const canSpan = cx + 1 < MAP_W
+                    && cells[j] === 1
+                    && roadMask[j] !== 1
+                    && greenMask[j] !== 1
+                    && reserved[j] !== 1
+                    && occupied[j] !== 1;
+                /* 两端各按真实退界内缩：跨格时右边界用右邻格自己的 r 退界 */
+                const insR = canSpan ? insetOf(cx + 1, cy) : ins;
+                const left = c0.x - CELL / 2 + ins.l;
+                const right = c0.x + (canSpan ? CELL * 1.5 : CELL / 2) - insR.r;
+                const slabW = Math.max(8, right - left);
+                const bx = (left + right) / 2;
+                const slabD = Math.max(8, CELL - ins.u - ins.d);
+                const bz = c0.z + (ins.u - ins.d) / 2;
                 const rowH = 13 + (cy % 5);
-                const bx = c0.x + CELL / 2;
-                const bz = c0.z;
                 const cfb = footBase(bx, bz, slabW, slabD);
                 const body = cityBoxGeometry(slabW, rowH, slabD, bx, cfb.top + rowH / 2, bz);
                 applyFacadeUV(body, slabW, rowH, slabD, 3.2);
@@ -2934,21 +2954,41 @@ export function buildCity(scene, map, opts = {}) {
                 colliders.push({ x: bx, z: bz, hw: slabW / 2, hd: slabD / 2, h: cfb.top + rowH });
                 // 板楼之间的小路绿化
                 pushChunked(propGeos, boxGeo(slabW * 0.5, 0.9, 1.6, bx, cfb.top + 0.45, bz + slabD / 2 + 3, '#3f7a3c'));
+                /* 只占真正覆盖到的格子：单格板楼不能把右邻格也标成已占 */
                 occupied[i] = 1;
-                if (cx + 1 < MAP_W) occupied[cy * MAP_W + cx + 1] = 1;
+                if (canSpan) occupied[j] = 1;
                 buildingCount++;
                 buildingHeights.push({ x: bx, z: bz, h: rowH });
                 continue;
             }
 
-            /* ---- 工业：大跨度厂房体量，少而大 ---- */
+            /* ---- 工业：大跨度厂房体量，少而大 ----
+               厂房默认占 2×2 格。以前只看起始格可建就直接跨 4 格，右/下邻格
+               是道路时 56×54 m 的厂房就压在路面上（九龙坡沿江一片 10 条车道
+               中线整段埋在楼里）。现在四格必须都是空地，否则退成单格厂房，
+               保持厂区连片、不在街区里打洞。 */
             if (st.industrial) {
                 if (cx % 2 !== 0 || cy % 2 !== 0) { occupied[i] = 1; continue; }
-                const shedW = CELL * 2 - 4;
-                const shedD = CELL * 2 - 6;
+                const jR = i + 1;                      // (cx+1, cy)
+                const jD = i + MAP_W;                  // (cx, cy+1)
+                const jDR = i + MAP_W + 1;             // (cx+1, cy+1)
+                const free = (k) => cells[k] === 1 && roadMask[k] !== 1
+                    && greenMask[k] !== 1 && reserved[k] !== 1 && occupied[k] !== 1;
+                const canSpan = cx + 1 < MAP_W && cy + 1 < MAP_H
+                    && free(jR) && free(jD) && free(jDR);
+                const spanW = canSpan ? 2 : 1;
+                const spanD = canSpan ? 2 : 1;
+                const insR2 = canSpan ? insetOf(cx + 1, cy) : ins;
+                const insD2 = canSpan ? insetOf(cx, cy + 1) : ins;
+                const left = c0.x - CELL / 2 + ins.l;
+                const right = c0.x + (spanW === 2 ? CELL * 1.5 : CELL / 2) - insR2.r;
+                const near = c0.z - CELL / 2 + ins.u;
+                const far = c0.z + (spanD === 2 ? CELL * 1.5 : CELL / 2) - insD2.d;
+                const shedW = Math.max(10, right - left);
+                const shedD = Math.max(10, far - near);
                 const shedH = rr(rng, 7, 13);
-                const bx = c0.x + CELL / 2;
-                const bz = c0.z + CELL / 2;
+                const bx = (left + right) / 2;
+                const bz = (near + far) / 2;
                 const ifb = footBase(bx, bz, shedW, shedD);
                 const body = cityBoxGeometry(shedW, shedH, shedD, bx, ifb.top + shedH / 2, bz);
                 applyFacadeUV(body, shedW, shedH, shedD, 3.2);
@@ -2976,10 +3016,9 @@ export function buildCity(scene, map, opts = {}) {
                     pushChunked(propGeos, placeCylinder(chimneyCap, chx, ifb.top + chH, chz));
                 }
                 colliders.push({ x: bx, z: bz, hw: shedW / 2, hd: shedD / 2, h: ifb.top + shedH });
+                /* 只占真正覆盖到的格子：单格厂房不能把邻格也标成已占 */
                 occupied[i] = 1;
-                if (cx + 1 < MAP_W) occupied[cy * MAP_W + cx + 1] = 1;
-                if (cy + 1 < MAP_H) occupied[(cy + 1) * MAP_W + cx] = 1;
-                if (cx + 1 < MAP_W && cy + 1 < MAP_H) occupied[(cy + 1) * MAP_W + cx + 1] = 1;
+                if (canSpan) { occupied[jR] = 1; occupied[jD] = 1; occupied[jDR] = 1; }
                 buildingCount++;
                 buildingHeights.push({ x: bx, z: bz, h: shedH });
                 continue;

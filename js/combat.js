@@ -236,7 +236,7 @@ export function updateBullets(dt) {
           const dx = npc.x - b.x, dz = npc.z - b.z;
           const ny = npc.y ?? 0;
           if (dx * dx + dz * dz < 0.85 && b.y >= ny && b.y <= ny + 1.88) {
-            damageNpc(npc, b.dmg * 0.5, b.dx, b.dz);
+            damageNpc(npc, b.dmg * 0.5, b.dx, b.dz, { noCrime: true });
             makeSpark(b.x, b.y, b.z);
             hit = true;
             break;
@@ -317,8 +317,15 @@ export function updateBullets(dt) {
   }
 }
 
-/** NPC 受伤 */
-export function damageNpc(npc, dmg, kx = 0, kz = 0) {
+/**
+ * NPC 受伤。
+ * @param {object} npc
+ * @param {number} dmg
+ * @param {number} [kx] 击退方向 X
+ * @param {number} [kz] 击退方向 Z
+ * @param {{noCrime?:boolean}} [opts] noCrime：友军误杀不计玩家通缉
+ */
+export function damageNpc(npc, dmg, kx = 0, kz = 0, opts = {}) {
   if (npc.dead) return;
   npc.hp -= dmg;
   npc.state = 'flee';
@@ -344,10 +351,12 @@ export function damageNpc(npc, dmg, kx = 0, kz = 0) {
     npc.deathFall = 0;
     addBloodDecal(npc.x, npc.z);
     G.onNpcKilled?.(npc);
-    // 杀人引来通缉：要有目击者（警察/路人）才算
-    if (npc.isCop) reportCrime('copKill', npc.x, npc.z);
-    else if (npc.isGuard) reportCrime('guardKill', npc.x, npc.z);
-    else if (npc.civilian) reportCrime('pedKill', npc.x, npc.z);
+    // 杀人引来通缉：要有目击者（警察/路人）才算；友军误杀不记玩家账
+    if (!opts.noCrime) {
+      if (npc.isCop) reportCrime('copKill', npc.x, npc.z);
+      else if (npc.isGuard) reportCrime('guardKill', npc.x, npc.z);
+      else if (npc.civilian) reportCrime('pedKill', npc.x, npc.z);
+    }
   }
 }
 
@@ -369,6 +378,7 @@ export function damageVehicle(v, dmg, fuseDelay = 0, chainDepth = 0) {
       v.fireFuse = fuseDelay;
       v.chainDepth = chainDepth;
     } else {
+      v.boomCount = (v.boomCount || 0) + 1;
       explode(v.x, (v.y ?? 0) + 0.8, v.z, 7.5, 95);
     }
     if (v.isPolice) reportCrime('carDestroy', v.x, v.z);

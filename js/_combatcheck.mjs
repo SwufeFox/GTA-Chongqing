@@ -303,6 +303,43 @@ combat.spawnBullet(0, 401.2, 2, 0, 0, -1, 20, 60, false, victim);
 for (let s = 0; s < 12; s++) combat.updateBullets(1 / 60);
 ok('开枪者本人永远不挨自己的子弹', victim.hp === 100, `hp=${victim.hp}`);
 
+/* 友军误杀不记玩家通缉：警员自己的子弹打死路人 → wanted/heat 不变 */
+G.wanted = 0;
+G.heat = 0;
+const cop = {
+  x: 0, z: -2, y: 400, hp: 100, dead: false, state: 'walk', civilian: false,
+  isGuard: false, isCop: true, angle: 0, radius: 0.34, knockVx: 0, knockVz: 0, hitStun: 0,
+};
+const civ = {
+  x: 0, z: 0, y: 400, hp: 20, dead: false, state: 'walk', civilian: true,
+  isGuard: false, isCop: false, angle: 0, radius: 0.34, knockVx: 0, knockVz: 0, hitStun: 0,
+};
+G.npcs = [cop, civ];
+combat.spawnBullet(0, 401.2, -2, 0, 0, 1, 100, 60, false, cop);
+for (let s = 0; s < 12; s++) combat.updateBullets(1 / 60);
+ok('警员误杀路人：路人死亡', civ.dead === true, `hp=${civ.hp}`);
+ok('警员误杀不记通缉（wanted/heat 不变）', G.wanted === 0 && G.heat === 0, `wanted=${G.wanted} heat=${G.heat}`);
+
+/* 玩家自己打死路人（有警员目击）→ 通缉照常上升 */
+G.wanted = 0;
+G.heat = 0;
+const cop2 = {
+  x: 1.5, z: -2, y: 400, hp: 100, dead: false, state: 'walk', civilian: false,
+  isGuard: false, isCop: true, angle: Math.atan2(-1.5, 2), radius: 0.34,
+  knockVx: 0, knockVz: 0, hitStun: 0,
+};
+const civ2 = {
+  x: 0, z: 0, y: 400, hp: 20, dead: false, state: 'walk', civilian: true,
+  isGuard: false, isCop: false, angle: 0, radius: 0.34, knockVx: 0, knockVz: 0, hitStun: 0,
+};
+G.npcs = [cop2, civ2];
+combat.spawnBullet(0, 401.2, -2, 0, 0, 1, 30, 60, true, G.player);
+for (let s = 0; s < 12; s++) combat.updateBullets(1 / 60);
+ok('玩家误杀：路人死亡', civ2.dead === true, `hp=${civ2.hp}`);
+ok('玩家开枪仍会升星', G.wanted >= 1 && G.heat > 0, `wanted=${G.wanted} heat=${G.heat}`);
+G.wanted = 0;
+G.heat = 0;
+
 /* ============================================================
    4) 爆炸连锁
    ============================================================ */
@@ -339,6 +376,9 @@ ok('三辆车全部焚毁', cars.every((v) => v.destroyed && v.burnTimer > 0));
 ok('1.5 秒内全部焚毁', allDeadAt > 0 && allDeadAt <= 1.5, `${allDeadAt.toFixed(2)}s`);
 ok('爆炸次数 ≤ 3', booms <= 3, `${booms} 次`);
 ok('5 秒后无失控连锁', booms === 3, `${booms} 次`);
+ok('每辆残骸只炸一次（boomCount 1）', cars.every((v) => v.boomCount === 1),
+  cars.map((v) => v.boomCount).join(','));
+ok('残骸引信已清零且不会重燃', cars.every((v) => !(v.fireFuse > 0)), cars.map((v) => v.fireFuse).join(','));
 
 /* ============================================================
    5) 血迹贴花

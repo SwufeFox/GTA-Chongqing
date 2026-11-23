@@ -2596,6 +2596,38 @@ window.NBGame = {
         let overFrames = 0;       // 超过 1.2 m 的车·步数
         let steps = 0;            // 已完成的模拟步
         let done = false;
+        /* 分布统计：用直方图算分位数，避免为每个样本分配数组元素。
+           桶宽 5 cm、覆盖 0…40 m；40 m 以上归入溢出桶（只影响 p100）。 */
+        const BIN = 0.05, NBINS = 800;
+        const hist = new Uint32Array(NBINS);
+        let overflow = 0;
+        /* 四个状态各一份：普通车道的行驶 / 静止，连接段的行驶 / 静止。
+           分类用「车自己所在的车道」而不是最近车道 —— 要回答的是
+           「这条路走得好不好」，不是「离最近任何线多远」。 */
+        const groups = {};
+        for (const k of ['lane_moving', 'lane_stopped', 'link_moving', 'link_stopped']) {
+          groups[k] = { n: 0, over: 0, max: 0, hist: new Uint32Array(NBINS), overflow: 0 };
+        }
+        const pct = (h, n, of, q) => {
+          if (!n) return 0;
+          const want = n * q;
+          let acc = 0;
+          for (let i = 0; i < NBINS; i++) {
+            acc += h[i];
+            if (acc >= want) return Math.round(i * BIN * 100) / 100;
+          }
+          return of ? 40 : Math.round((NBINS - 1) * BIN * 100) / 100;
+        };
+        const statsOf = (g) => ({
+          n: g.n,
+          max: Math.round(g.max * 100) / 100,
+          over: g.over,
+          overShare: g.n ? Math.round(g.over / g.n * 10000) / 100 : 0,
+          p50: pct(g.hist, g.n, g.overflow, 0.5),
+          p90: pct(g.hist, g.n, g.overflow, 0.9),
+          p95: pct(g.hist, g.n, g.overflow, 0.95),
+          p99: pct(g.hist, g.n, g.overflow, 0.99),
+        });
         const finish = (throttled) => {
           if (done) return;
           done = true;
@@ -2610,6 +2642,17 @@ window.NBGame = {
             simSteps: steps,
             vehicles: G.vehicles.filter((v) => v.driver === 'ai' && !v.destroyed).length,
             throttled: !!throttled,
+            /* 分布（p50/p90/p95/p99）与按 车道/连接段 × 行驶/静止 的分组 */
+            p50: pct(hist, samples, overflow, 0.5),
+            p90: pct(hist, samples, overflow, 0.9),
+            p95: pct(hist, samples, overflow, 0.95),
+            p99: pct(hist, samples, overflow, 0.99),
+            byState: {
+              lane_moving: statsOf(groups.lane_moving),
+              lane_stopped: statsOf(groups.lane_stopped),
+              link_moving: statsOf(groups.link_moving),
+              link_stopped: statsOf(groups.link_stopped),
+            },
           });
         };
         const onStep = () => {
@@ -2624,6 +2667,18 @@ window.NBGame = {
               samples++;
               if (dev > 1.2) overFrames++;
               if (dev > max) max = dev;
+              /* 直方图（零分配：只写预分配的桶） */
+              if (dev >= 40) overflow++;
+              else hist[(dev / BIN) | 0]++;
+              const moving = Math.abs(v.speed) >= 2;
+              const g = groups[(v.lane && v.lane.isLink ? 'link_' : 'lane_') + (moving ? 'moving' : 'stopped')];
+              if (g) {
+                g.n++;
+                if (dev > 1.2) g.over++;
+                if (dev > g.max) g.max = dev;
+                if (dev >= 40) g.overflow++;
+                else g.hist[(dev / BIN) | 0]++;
+              }
             }
           }
           if (steps >= simSteps) { finish(false); return; }

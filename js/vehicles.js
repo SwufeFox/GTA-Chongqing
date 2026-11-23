@@ -606,6 +606,37 @@ function surfaceBand(secs, n0, n1, exponent, grow, steps = 4) {
   return geo;
 }
 
+/** 放样车身在 x 处的截面（与 loftX 的截面桥接同一套线性插值） */
+function hullSectionAt(secs, x) {
+  if (!secs.length) return { x, hw: 0, yb: 0, yt: 0 };
+  if (x >= secs[0].x) return secs[0];
+  for (let i = 0; i < secs.length - 1; i++) {
+    const a = secs[i], b = secs[i + 1];
+    if (x <= a.x && x >= b.x) {
+      const t = (a.x - x) / Math.max(1e-6, a.x - b.x);
+      return {
+        x,
+        hw: a.hw + (b.hw - a.hw) * t,
+        yb: a.yb + (b.yb - a.yb) * t,
+        yt: a.yt + (b.yt - a.yt) * t,
+      };
+    }
+  }
+  return secs[secs.length - 1];
+}
+
+/**
+ * 车身侧面在 (x, y) 处的 |z|：与 loftX/ringHalfWidth 同一条超椭圆曲线，
+ * 用来把接缝贴到真实曲面上（不硬编码半宽）。
+ */
+function hullHalfWidthAt(secs, x, y, exponent = 3.8) {
+  const s = hullSectionAt(secs, x);
+  const mid = (s.yb + s.yt) / 2;
+  const hh = Math.max(0.05, (s.yt - s.yb) / 2);
+  const ny = Math.max(-0.999, Math.min(0.999, (y - mid) / hh));
+  return s.hw * ringHalfWidth(ny, exponent);
+}
+
 /** 夜的程度 0..1（头灯地光斑用；G.timeOfDay 由 main.js 推进） */
 function nightFactor() {
   const t = G.timeOfDay;
@@ -939,7 +970,68 @@ function buildVehicleMesh(v) {
       interior.push({ geo: new THREE.BoxGeometry(0.14, Math.min(0.42, cabH * 0.75), 0.32), x: seatX - L * 0.08, y: cabBot + 0.16, z: W * sz, rotZ: -0.14, color: 0x222630 });
     }
 
-    // 5. 车型专属外观部件
+    // 5. 钣金接缝：门缝（三条竖缝 + 门把手高度的 2 cm 横缝）、机盖/尾盖切口、油箱盖
+    //    缝是 15 mm 宽 × 20 mm 深的 trim 条，一半埋进车身、外露 4 mm；
+    //    竖向缝分 5 段，每段的 |z| 用 hullHalfWidthAt() 从放样截面算，贴着真实曲面
+    //    （弦高误差 ≤ 8 mm；缝条本身 20 mm 深、外露 4 mm，把这点误差吃掉，不露缝）。
+    const seamThick = 0.015;
+    const seamDepth = 0.02;
+    const seamProud = 0.004;
+    const seamColor = 0x12151b;
+    const seamZ = (sx, sy) => hullHalfWidthAt(hull, sx, sy, 3.8) + seamProud - seamDepth * 0.5;
+    const doorKinds = kind === 'sedan' || kind === 'taxi' || kind === 'police' || kind === 'muscle' || kind === 'sports';
+    const cabFront = cabin[0].x;
+    const cabRear = cabin[cabin.length - 1].x;
+    // 前门前缘（A 柱后）/ 前门后缘（B 柱前，不压在柱子上）/ 后门后缘
+    const seamXs = [cabFront - 0.04 * L, -0.055 * L, cabRear * 0.86];
+    for (const sx of seamXs) {
+      const sec = hullSectionAt(hull, sx);
+      const yLo = sec.yb + 0.16;
+      const yHi = Math.max(yLo + 0.10, Math.min(cabBot - 0.01, sec.yt - 0.05));
+      const seg = 5;
+      const segH = (yHi - yLo) / seg;
+      for (let i = 0; i < seg; i++) {
+        const y = yLo + segH * (i + 0.5);
+        for (const sz of [-1, 1]) {
+          trim.push({ geo: new THREE.BoxGeometry(seamThick, segH + 0.004, seamDepth), x: sx, y, z: sz * seamZ(sx, y), color: seamColor });
+        }
+      }
+      // 门板边缘的一点点倒角高光：缝旁一条更浅更窄的 trim
+      if (doorKinds) {
+        const yMid = (yLo + yHi) * 0.5;
+        for (const sz of [-1, 1]) {
+          trim.push({ geo: new THREE.BoxGeometry(0.006, yHi - yLo, 0.012), x: sx + seamThick * 0.9, y: yMid, z: sz * (seamZ(sx, yMid) - 0.004), color: 0x2a2f3a });
+        }
+      }
+    }
+    if (doorKinds) {
+      // 门把手高度的 2 cm 横缝：前门尾 / 后门尾各一条
+      for (const gx of [seamXs[1] + 0.05, seamXs[2] + 0.06]) {
+        const sec = hullSectionAt(hull, gx);
+        const y = Math.min(0.80, sec.yt - 0.06);
+        for (const sz of [-1, 1]) {
+          trim.push({ geo: new THREE.BoxGeometry(0.15, 0.02, seamDepth), x: gx, y, z: sz * seamZ(gx, y), color: seamColor });
+        }
+      }
+    }
+    // 机盖 / 尾盖横切口：压在截面最高点，两端埋进钣金
+    for (const tx of [cabFront - 0.03 * L, cabRear - 0.03 * L]) {
+      const sec = hullSectionAt(hull, tx);
+      trim.push({ geo: new THREE.BoxGeometry(0.016, 0.02, Math.min(sec.hw * 1.9, W * 0.72)), x: tx, y: sec.yt - 0.006, color: seamColor });
+    }
+    // 油箱盖：后翼子板左侧一枚小镀铬圆盘（卡车/厢车/救护车没有翼子板，跳过）
+    if (kind !== 'truck' && kind !== 'van' && kind !== 'ambulance') {
+      const capX = -0.40 * L;
+      const capSec = hullSectionAt(hull, capX);
+      const capY = Math.min(0.82, capSec.yt - 0.10);
+      const capZ = hullHalfWidthAt(hull, capX, capY, 3.8);
+      chrome.push({
+        geo: new THREE.CylinderGeometry(0.052, 0.052, 0.02, 8),
+        x: capX, y: capY, z: -(capZ - 0.004), rotX: Math.PI / 2, color: 0xbac4d4,
+      });
+    }
+
+    // 6. 车型专属外观部件
     if (kind === 'sports') {
       paint.push({ geo: new THREE.BoxGeometry(0.08, 0.04, W * 0.84), x: -L * 0.44, y: 0.94, color: accent });
       trim.push({ geo: new THREE.BoxGeometry(0.06, 0.18, 0.04), x: -L * 0.44, y: 0.84, z: W * 0.30, color: 0x16181f });

@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node tools/serve.mjs",
     "serve": "node tools/serve.mjs",
-    "test": "node js/_smoke.mjs && node js/_terraincheck.mjs && node js/_nodetest.mjs && node js/_simcheck.mjs && node js/_trafficcheck.mjs && node js/_combatcheck.mjs && node js/_perfcheck.mjs && node js/_npccheck.mjs",
+    "test": "node js/_smoke.mjs && node js/_terraincheck.mjs && node js/_nodetest.mjs && node js/_simcheck.mjs && node js/_trafficcheck.mjs && node js/_combatcheck.mjs && node js/_occupycheck.mjs && node js/_perfcheck.mjs && node js/_npccheck.mjs",
     "check": "node --check js/main.js && node --check js/city.js && node --check js/mapdata.js"
   },
   "keywords": [

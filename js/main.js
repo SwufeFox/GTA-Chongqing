@@ -34,6 +34,7 @@ import {
 import { buildStreetProps } from './props.js';
 import { initPaint, updatePaint } from './paint.js';
 import { buildRoadNetwork } from './world/roadnet.js';
+import { initOccupants, updateOccupants, occupantCounts } from './world/occupants.js';
 import { setWeather } from './world/weather.js';
 import { QUALITY_PRESETS, loadTier, saveTier, stepTier } from './quality.js';
 import { buildMinimapBase, drawMinimap, drawBigMap } from './minimap.js';
@@ -485,6 +486,7 @@ function buildWorld() {
   G.colliders = buildColliderIndex(baseColliders.concat(propColliders));
 
   initCombat(scene);
+  initOccupants(scene);
   initAtmosphere(scene);
   initStreet(scene);
   initJobs(scene);
@@ -2068,6 +2070,7 @@ function render(dtReal, simSteps) {
   Audio?.updateAmbience(dtReal);
 
   updateDynamicLights(dtReal);
+  updateOccupants();
   // 雨丝位置由 uTime 推进，必须逐渲染帧更新（雾层本体仍是 10 Hz）
   updateAtmosphereRain();
 
@@ -2326,6 +2329,11 @@ window.NBGame = {
         traffic,
         parked,
       };
+    },
+
+    /** 车内乘员数（司机 / 骑手 / 乘客）：验证「车里有人」 */
+    occupants() {
+      return occupantCounts();
     },
 
     /** 直接给一把枪 + 弹药（狙击枪验证用）；返回实际装备状态 */

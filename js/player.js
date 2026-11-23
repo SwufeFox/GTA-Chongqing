@@ -691,6 +691,17 @@ function computeCrosshairTarget(ray, maxRange = 180) {
 }
 
 /**
+ * 脱战回复：8 秒没挨打、站着不动、不在车上 → 慢慢回到 50 HP。
+ * 只补不削：血量高于 50（例如复活满血、检查点满血）时这里一个字节都不写。
+ */
+export function regenHealth(p, dt) {
+  if (p.health >= 50) return;
+  if (!p.alive || p.inVehicle || !(p.speed < 2)) return;
+  if (G.time - (p.lastDamageAt ?? -99) <= 8) return;
+  p.health = Math.min(50, p.health + 4 * dt);
+}
+
+/**
  * 玩家每帧更新
  * @param p    玩家对象
  * @param dt   秒
@@ -709,10 +720,7 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
   p.landSquash = Math.max(0, (p.landSquash || 0) - dt);
   p.recoil = damp(p.recoil, 0, 12, dt);
 
-  /* 脱战回复：8 秒没挨打、站着不动、不在车上 → 慢慢回到 50 HP */
-  if (p.alive && !p.inVehicle && p.speed < 2 && G.time - (p.lastDamageAt ?? -99) > 8) {
-    p.health = Math.min(50, p.health + 4 * dt);
-  }
+  regenHealth(p, dt);
 
   if (p.muzzleFlash) {
     p.muzzleFlash.visible = p.muzzleFlashTimer > 0 && p.weapon !== 'fists';

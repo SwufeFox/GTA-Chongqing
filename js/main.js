@@ -1901,7 +1901,10 @@ function step(dt) {
     if (trafficAcc >= TRAFFIC_PERIOD) { spawnTraffic(trafficWant); trafficAcc = 0; }
     for (const v of G.vehicles) {
       if (v === player.inVehicle) continue;
-      if (v.destroyed && !(v.fireFuse > 0)) continue;
+      /* 残骸也要继续走 updateVehicle：burnTimer 才会推进到 expired，
+         再由 despawnFarVehicles 回收。只跳过已经烧完（撤过网格）的，
+         否则残骸会永远停在被毁那一帧占着数组。 */
+      if (v.destroyed && v.expired) continue;
       updateVehicle(v, dt, null);
     }
     resolveVehicleCollisions();

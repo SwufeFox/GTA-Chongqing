@@ -4,6 +4,9 @@
      (i)   路面抬升恒为 ASPHALT_LIFT
      (ii)  碰撞 query() 复用同一个数组（零分配）
      (iii) 路网全连通，且随机寻路结果都在 24 段以内
+     (iv)  脱战回血只升不降、封顶 50
+     (v)  检查点带 hp=100，重试后满血并回到原 step
+     (vi)  追捕残骸会被回收，不污染 police 计数
    用法：node js/_simcheck.mjs
    ============================================================ */
 
@@ -178,6 +181,100 @@ for (let s = 0; s < 1800; s++) {
   }
 }
 check('1800 步高度查询全部有限且在合理区间', stepFails === 0, `${stepFails} 次异常`);
+
+/* ---------- (iv) 脱战回血只升不降 ---------- */
+console.log('\n== (iv) 脱战回血只升不降 ==');
+const { regenHealth } = await import('./player.js');
+G.time = 400;
+const calm = { alive: true, inVehicle: null, speed: 0, lastDamageAt: -999 };
+const full = { ...calm, health: 100 };
+regenHealth(full, 1);
+check('100 HP 走一步回血后仍是 100', full.health === 100, `${full.health}`);
+const high = { ...calm, health: 73 };
+for (let i = 0; i < 30; i++) regenHealth(high, 1 / 60);
+check('73 HP 回血 30 帧不下降', high.health === 73, `${high.health}`);
+const low = { ...calm, health: 20 };
+for (let i = 0; i < 300; i++) regenHealth(low, 1 / 60);      // 5 秒
+check('20 HP 回血 5 秒 → 40（4 HP/s）', Math.abs(low.health - 40) < 1e-9, `${low.health.toFixed(3)}`);
+for (let i = 0; i < 600; i++) regenHealth(low, 1 / 60);      // 再 10 秒
+check('继续回血封顶 50，不越过', Math.abs(low.health - 50) < 1e-9, `${low.health.toFixed(3)}`);
+const hit = { ...calm, health: 10, lastDamageAt: G.time };
+regenHealth(hit, 1);
+check('挨打 8 秒内不回复', hit.health === 10, `${hit.health}`);
+const riding = { ...calm, health: 10, inVehicle: {} };
+regenHealth(riding, 1);
+check('车上不回复', riding.health === 10, `${riding.health}`);
+
+/* ---------- (v) 检查点带血量 ---------- */
+console.log('\n== (v) 检查点 hp / step ==');
+const { captureCheckpoint, restoreCheckpoint } = await import('./mission/checkpoint.js');
+G.roadnet = net;
+G.ammo = { pistol: 7 };
+G.chapterIndex = 3;
+G.wanted = 0;
+G.heat = 0;
+G.vehicles = [];
+G.npcs = [];
+const fakePlayer = {
+  x: rx, z: rz, y: 0, armor: 37, inVehicle: null, health: 12, weapon: 'pistol',
+  vx: 2, vz: 3, vy: 0, speed: 0, angle: 0, entering: null,
+  obj: { visible: false, position: { set() {} } },
+};
+G.player = fakePlayer;
+const fakeChapter = { objectives: [
+  { type: 'goto', cx: 58, cy: 58, label: '去 A' },
+  { type: 'goto', cx: 59, cy: 58, label: '去 B' },
+] };
+G.mission = { chapter: fakeChapter, step: 1, index: 3, timer: 0, done: false, checkpoint: null };
+const cp = captureCheckpoint(1);
+check('captureCheckpoint 存了 hp=100', cp && cp.hp === 100, `${cp?.hp}`);
+check('检查点保留 step=1', cp?.step === 1, `${cp?.step}`);
+
+fakePlayer.health = 3;
+fakePlayer.x = rx + 120;
+fakePlayer.z = rz + 120;
+G.mission.step = 0;
+const restored = restoreCheckpoint();
+check('restoreCheckpoint 成功', restored === true);
+check('重试后血量 100', fakePlayer.health === 100, `${fakePlayer.health}`);
+check('重试后 step 回到 1', G.mission.step === 1, `${G.mission.step}`);
+check('重试后站回检查点', Math.hypot(fakePlayer.x - cp.x, fakePlayer.z - cp.z) < 1e-9,
+  `${fakePlayer.x.toFixed(1)},${fakePlayer.z.toFixed(1)}`);
+
+/* ---------- (vi) 追捕残骸回收 ---------- */
+console.log('\n== (vi) 追捕残骸回收 ==');
+const { reapPursuitWrecks } = await import('./police.js');
+const wreck = (x, extra = {}) => ({
+  isPolice: true, destroyed: true, driver: 'pursuit', x, z: 0, burnTimer: 0, mesh: null, ...extra,
+});
+const atOrigin = { x: 0, z: 0 };
+G.wanted = 0;
+G.vehicles = [
+  wreck(5), wreck(300),
+  wreck(5, { roadblock: true }),
+  wreck(5, { driver: 'player' }),
+  { isPolice: false, destroyed: true, driver: 'ai', x: 5, z: 0, mesh: null },
+];
+const reaped = reapPursuitWrecks(atOrigin);
+check('通缉清零：追捕残骸全部回收',
+  G.vehicles.filter((v) => v.isPolice && v.destroyed && v.driver === 'pursuit' && !v.roadblock).length === 0,
+  `回收 ${reaped}`);
+check('平民残骸 / 路障残骸 / 玩家抢的警车不受影响',
+  G.vehicles.length === 3
+  && G.vehicles.some((v) => v.roadblock)
+  && G.vehicles.some((v) => v.driver === 'player')
+  && G.vehicles.some((v) => !v.isPolice),
+  `${G.vehicles.length} 辆保留`);
+
+G.wanted = 4;
+G.vehicles = [wreck(10), wreck(300), wreck(10, { burnTimer: 6 })];
+reapPursuitWrecks(atOrigin);
+check('通缉中：80 米内未烧完的残骸留在原地',
+  G.vehicles.some((v) => v.x === 10 && v.burnTimer === 0), `${G.vehicles.length} 辆`);
+check('通缉中：80 米外 / 已烧完的残骸被回收', G.vehicles.length === 1, `${G.vehicles.length} 辆`);
+G.wanted = 0;
+reapPursuitWrecks(atOrigin);
+check('随后清零：最后一辆也回收', G.vehicles.length === 0, `${G.vehicles.length} 辆`);
 
 console.log(failures === 0 ? '\n全部通过\n' : `\n${failures} 项失败\n`);
 process.exit(failures === 0 ? 0 : 1);

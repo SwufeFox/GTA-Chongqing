@@ -213,8 +213,33 @@ function placePursuitCar(pressure, heavy, x, z, ang) {
   }
 }
 
+/**
+ * 追捕残骸回收：警车炸成残骸后 updatePursuitCars 会跳过它，
+ * 不回收就会永远滞留在 G.vehicles 里（污染 counts().police，也白占 draw call）。
+ * 规则：通缉清零 → 立刻收；离玩家 80 米以上 → 立刻收；烧完 5 秒 → 收。
+ * 路障残骸归 updateRoadblocks 管，玩家抢走的警车当民用残骸留着。
+ * 返回本帧回收的辆数（自检直接驱动这个入口）。
+ */
+export function reapPursuitWrecks(p) {
+  if (!p) return 0;
+  let n = 0;
+  for (let i = G.vehicles.length - 1; i >= 0; i--) {
+    const v = G.vehicles[i];
+    if (!v || !v.isPolice || !v.destroyed) continue;
+    if (v.roadblock) continue;
+    if (v.driver !== PURSUIT_DRIVER) continue;
+    const dp = Math.hypot(v.x - p.x, v.z - p.z);
+    if (G.wanted <= 0 || dp > 80 || (v.burnTimer ?? 0) > 5) {
+      removePoliceCar(v);
+      n++;
+    }
+  }
+  return n;
+}
+
 /** 每帧驱动所有追捕车：目标默认是 LKP，真正看见玩家时追人 */
 function updatePursuitCars(dt, p, pressure, lkp) {
+  reapPursuitWrecks(p);
   for (let i = G.vehicles.length - 1; i >= 0; i--) {
     const v = G.vehicles[i];
     if (!v || !v.isPolice || v.destroyed || v.roadblock) continue;

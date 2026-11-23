@@ -2064,6 +2064,23 @@ function nextLaneOptions(net, cur, allowFallback) {
 }
 
 /**
+ * 从某条车道挑下一步的去向。
+ * allowFallback=false：只走「正常交通」的出口（不进退死胡同、不走掉头弧）；
+ * allowFallback=true：没得选时退而求其次 —— 掉头弧 / 死胡同车道都可以，
+ * 因为「停在路上不动」比「慢慢掉个头」更糟（实测车会在路段尽头漂出去）。
+ */
+function nextLaneOptions(net, cur, allowFallback) {
+  const out = [];
+  for (const o of net.laneNext[cur.id] || []) {
+    const target = o.isLink ? o.next : o;
+    if (!target || target.isLink) continue;
+    if (!allowFallback && (o.noTraffic || target.spur)) continue;
+    out.push({ lane: target, straight: Math.cos(angleDiff(target.angle, cur.angle)) });
+  }
+  return out;
+}
+
+/**
  * 规划下一段行程：从当前车道的出口出发，随机走 3–6 段。
  * 结果存进 v.trip = { route: [lane...], idx }。
  * **只要能开出去就一定有行程**：`trip === null` 只允许出现在「连一条出口
@@ -2192,6 +2209,19 @@ function advanceTrip(v, net) {
     const near = net.laneFor(v.x, v.z, v.angle, null, true);
     if (near.lane && near.lane !== v.lane && near.dist < off - 1) {
       return adoptLane(v, net, true) ? v.lane : null;
+  /* 一段都排不出来（例如整条路口都只通向死胡同）：退到「随便能开出去的那条」。
+     单段行程是合法的 —— 最后一步允许是掉头，总比原地滑出车道强。 */
+  if (!route.length) {
+    const any = nextLaneOptions(net, from, true);
+    let best = null, bestScore = -Infinity;
+    for (const o of any) {
+      const score = o.straight * 1.6 + rng() * 1.1;
+      if (score > bestScore) { bestScore = score; best = o.lane; }
+    }
+    if (best) route.push(best);
+    else {
+      const uLane = net.lanes.find((l) => l.seg === from.seg && l.dir !== from.dir);
+      if (uLane) route.push(uLane);
     }
   }
   return v.lane;
@@ -2206,6 +2236,62 @@ function distToPoint(x, z, px, pz) {
 function offOfLane(v) {
   if (!v.lane) return 0;
   return G.roadnet.laneProject(v.lane, v.x, v.z).off;
+}
+
+/* 前视点复用的结果（零分配） */
+const _aim = { x: 0, z: 0 };
+/**
+ * 车道上「沿线 s 米」处的点。直车道直接插值；连接段沿折线走。
+ * 结果写进 _aim —— 调用方当下用掉，不要跨调用保存。
+ */
+function lanePointAt(lane, s) {
+  const pts = lane.pts;
+  if (!pts) {
+    const dx = lane.bx - lane.ax, dz = lane.bz - lane.az;
+    const t = s / (Math.hypot(dx, dz) || 1);
+    _aim.x = lane.ax + dx * t;
+    _aim.z = lane.az + dz * t;
+    return _aim;
+  }
+  const cum = lane.cum;
+  let i = 1;
+  while (i < cum.length - 1 && cum[i] < s) i++;
+  const segLen = cum[i] - cum[i - 1] || 1;
+  const t = clamp((s - cum[i - 1]) / segLen, 0, 1);
+  const k = (i - 1) * 2;
+  _aim.x = pts[k] + (pts[k + 2] - pts[k]) * t;
+  _aim.z = pts[k + 1] + (pts[k + 3] - pts[k + 1]) * t;
+  return _aim;
+}
+
+/**
+ * 前视点：沿「当前车道 → 路口连接段 → 出口车道」的折线走 look 米。
+ * a 是当前车道走完后的那一节（连接段，或直行时的下一条车道），b 是 a 之后
+ * 的那一节。结果写进 _aim —— 调用方当下用掉。
+ */
+function aimAhead(cur, along, look, a, b) {
+  let s = along + look;
+  if (s <= cur.length) { lanePointAt(cur, s); return _aim; }
+  s -= cur.length;
+  if (a) {
+    if (s <= a.length) { lanePointAt(a, s); return _aim; }
+    s -= a.length;
+  }
+  if (b) { lanePointAt(b, Math.min(s, b.length)); return _aim; }
+  const last = a || cur;
+  _aim.x = last.bx; _aim.z = last.bz;
+  return _aim;
+}
+
+/**
+ * 圆弧连接段能稳住的速度：v ≤ R × ω_max。
+ * ω_max 取 spec.turn 的 55%（不是 75%）：物理侧的转向是 damp 到目标值的，
+ * 留 25% 余量时车会切进弯内 2 m 以上（实测救护车出弯时 off=2.25 m）。
+ * 掉头半径只有 2.5 m，再压到 3.0 m/s —— 断头路掉头本来就该是龟速。
+ */
+function arcSpeed(spec, r, uTurn) {
+  const v = r * spec.turn * 0.55;
+  return uTurn ? Math.min(v, 3.0) : Math.max(2.4, v);
 }
 
 /* 前视点复用的结果（零分配） */

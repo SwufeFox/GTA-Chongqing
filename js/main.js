@@ -1841,8 +1841,20 @@ let pedAcc = PED_PERIOD;
 let paintAcc = PAINT_PERIOD;
 let atmosAcc = ATMOS_PERIOD;
 
-/** 模拟：只有这里能改世界状态，dt 恒等于 STEP。 */
+/**
+ * 模拟：只有这里能改世界状态，dt 恒等于 STEP。
+ *
+ * 外面包一层是为了「每一步」都能通知到订阅者（`G.onSimStep`）：
+ * step() 内部有多条提前 return（抓捕结算、死亡镜头都直接返回），
+ * 把钩子写在函数体末尾会漏掉那些步。订阅者只在真有调试探针时才有值，
+ * 没设置时这一次可选调用就是一次 undefined 判空，成本可以忽略。
+ */
 function step(dt) {
+  stepInner(dt);
+  if (G.onSimStep) G.onSimStep(dt);
+}
+
+function stepInner(dt) {
   if (G.mode === 'wasted' && G.wasted) {
     const sdt = dt * 0.22;
     G.time += sdt;
@@ -2549,13 +2561,52 @@ window.NBGame = {
       return lineOfSight(a.x, (a.y ?? 0) + 1.2, a.z, b.x, (b.y ?? 0) + 1.2, b.z);
     },
 
-    /** 所有 AI 车偏离最近路段中线的最大值（米） */
-    laneDeviation(seconds = 5) {
+    /**
+     * 民用 AI 车偏离最近车道中线的最大值（米）。
+     *
+     * **按模拟步采样，不按墙钟。** 以前这里用 requestAnimationFrame 计时，
+     * 于是「30 秒」在 1–2 fps 的后台标签页里只覆盖了 ~1.5 s 的模拟（一帧最多
+     * 只补 MAX_STEPS 步），量出来的数字没有意义。现在改成累加 seconds × 60 个
+     * **模拟步**（即 seconds 秒游戏内时间），每一步都由 main.js 的 G.onSimStep
+     * 通知采样一次 —— 和帧率、标签页是否被节流都无关。
+     *
+     * 浏览器可能把后台标签页压到 1 fps，所以另设一个墙钟兜底（默认 180 s）：
+     * 超时就带着 throttled: true 返回已采到的样本，而不是永远挂着。
+     *
+     * 过滤口径：只统计民用交通车，任务车（逃跑 / 护送 / 尾行 / 目标 / 罪犯）
+     * 与警车 / 路障车可以合法离开车道。
+     */
+    laneDeviation(seconds = 30, opts = {}) {
+      const simSteps = Math.max(1, Math.round(seconds * 60));
+      const wallLimitMs = opts.wallLimitMs ?? 180000;
       return new Promise((resolve) => {
         const net = G.roadnet;
-        let max = 0;
+        const prevHook = G.onSimStep;
         const t0 = performance.now();
-        const tick = () => {
+        let max = 0;
+        let samples = 0;          // 采样的车·步数
+        let overFrames = 0;       // 超过 1.2 m 的车·步数
+        let steps = 0;            // 已完成的模拟步
+        let done = false;
+        const finish = (throttled) => {
+          if (done) return;
+          done = true;
+          // 还原钩子：别把别的探针的订阅覆盖掉
+          if (G.onSimStep === onStep) G.onSimStep = prevHook || null;
+          resolve({
+            max: Math.round(max * 100) / 100,
+            samples,
+            overFrames,
+            overShare: samples ? Math.round(overFrames / samples * 10000) / 100 : 0,
+            seconds,
+            simSteps: steps,
+            vehicles: G.vehicles.filter((v) => v.driver === 'ai' && !v.destroyed).length,
+            throttled: !!throttled,
+          });
+        };
+        const onStep = () => {
+          if (done) return;
+          steps++;
           if (net) {
             for (const v of G.vehicles) {
               if (v.driver !== 'ai') continue;
@@ -2568,7 +2619,7 @@ window.NBGame = {
           if (performance.now() - t0 < seconds * 1000) { requestAnimationFrame(tick); return; }
           resolve({ max: Math.round(max * 100) / 100 });
         };
-        requestAnimationFrame(tick);
+        G.onSimStep = onStep;
       });
     },
 

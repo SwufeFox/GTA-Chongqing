@@ -1200,10 +1200,17 @@ function vehicleDistance(v) {
   return p ? Math.hypot(v.x - p.x, v.z - p.z) : 0;
 }
 
+/** 夜间判定：与 main.js 车头灯同一条件（18:00–6:30） */
+function isNight() {
+  const h = ((G.timeOfDay % 24) + 24) % 24;
+  return h >= 18 || h <= 6.5;
+}
+
 /**
  * 车辆距离 LOD（0.25 s 一次，不做逐帧判断）：
- *  >110 m 只留车身（1 次绘制）；55–110 m 加回轮胎（InstancedMesh 1 次）；
- *  近处才有玻璃 / 灯 / 贴花 / 顶灯。玩家自己的车永远全细节。
+ *  >110 m 只留车身（1 次绘制）；55–110 m 加回轮胎（InstancedMesh 1 次）
+ *  与车牌，夜里加回车灯（否则夜间车流会失去尾灯）；近处才有玻璃 / 贴花 / 顶灯。
+ *  玩家自己的车永远全细节。昼夜切换由下一次 0.25 s 节拍自动重新裁决。
  */
 function applyVehicleLOD(v, ud, dist) {
   if (!ud) return;
@@ -1212,8 +1219,10 @@ function applyVehicleLOD(v, ud, dist) {
   const near = player || d <= VEHICLE_NEAR;
   const mid = player || d <= VEHICLE_MID;
   if (ud.glass) ud.glass.visible = near;
-  if (ud.lights) ud.lights.visible = near;
-  if (ud.plate) ud.plate.visible = player;
+  // 夜里 110 m 内都保留车灯（尾灯是夜间车流的可读性），白天只在近处
+  if (ud.lights) ud.lights.visible = near || (mid && isNight());
+  // 车牌是走近任何一辆车都能看到的细节，不限于玩家车
+  if (ud.plate) ud.plate.visible = near;
   if (ud.wheels) ud.wheels.visible = mid;
   for (let i = 0; i < ud.extras.length; i++) ud.extras[i].visible = near;
   // 警灯是玩法信息（远处也能看到闪烁），中距离保留

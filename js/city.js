@@ -1214,31 +1214,46 @@ function sampleDay(t) {
    地标造型
    ------------------------------------------------------------ */
 
-function landmarkBuilder(x, z, colliders, extra, baseY) {
+function landmarkBuilder(x, z, colliders, extra, baseY, yaw = 0) {
     const struct = [];
     const glow = [];
     const gy = baseY || 0;
+    /* 局部坐标 → 世界坐标：yaw 只支持 90°（绕地标中心）。
+       闸门这类「必须横跨道路」的地标用它转向 —— 否则闸墩会直接站在车道里。 */
+    const q = Math.abs(yaw) > 1e-6;
+    const px = (lx, lz) => x + (q ? lz : lx);
+    const pz = (lx, lz) => z + (q ? -lx : lz);
+    const pw = (w, d) => (q ? d : w);
+    const pd = (w, d) => (q ? w : d);
+    const prot = (rot) => {
+        if (!q || !rot) return rot;
+        const o = {};
+        if (rot.x) o.z = -rot.x;
+        if (rot.z) o.x = rot.z;
+        if (rot.y) o.y = rot.y;
+        return o;
+    };
     const api = {
         x: x,
         z: z,
         struct: struct,
         glow: glow,
         box(w, h, d, lx, ly, lz, color, rot) {
-            const g = boxGeo(w, h, d, 0, 0, 0, color, rot);
-            g.translate(x + lx, gy + ly, z + lz);
+            const g = boxGeo(pw(w, d), h, pd(w, d), 0, 0, 0, color, prot(rot));
+            g.translate(px(lx, lz), gy + ly, pz(lx, lz));
             struct.push(g);
             return g;
         },
         glowBox(w, h, d, lx, ly, lz, color, rot) {
-            const g = boxGeo(w, h, d, 0, 0, 0, null, rot);
+            const g = boxGeo(pw(w, d), h, pd(w, d), 0, 0, 0, null, prot(rot));
             setGlow(g, color);
-            g.translate(x + lx, gy + ly, z + lz);
+            g.translate(px(lx, lz), gy + ly, pz(lx, lz));
             glow.push(g);
             return g;
         },
         cyl(rt, rb, h, seg, lx, ly, lz, color, rot) {
             const g = cylGeo(rt, rb, h, seg, 0, 0, 0, color, rot);
-            g.translate(x + lx, gy + ly, z + lz);
+            g.translate(px(lx, lz), gy + ly, pz(lx, lz));
             struct.push(g);
             return g;
         },
@@ -1258,13 +1273,13 @@ function landmarkBuilder(x, z, colliders, extra, baseY) {
         glowCyl(rt, rb, h, seg, lx, ly, lz, color, rot) {
             const g = cylGeo(rt, rb, h, seg, 0, 0, 0, null, rot);
             setGlow(g, color);
-            g.translate(x + lx, gy + ly, z + lz);
+            g.translate(px(lx, lz), gy + ly, pz(lx, lz));
             glow.push(g);
             return g;
         },
         quad(w, d, lx, ly, lz, color) {
-            const g = quadGeo(w, d, 0, 0, 0, color);
-            g.translate(x + lx, gy + ly, z + lz);
+            const g = quadGeo(pw(w, d), pd(w, d), 0, 0, 0, color);
+            g.translate(px(lx, lz), gy + ly, pz(lx, lz));
             struct.push(g);
             return g;
         },
@@ -1276,7 +1291,7 @@ function landmarkBuilder(x, z, colliders, extra, baseY) {
             return g;
         },
         collider(lx, lz, hw, hd, h) {
-            colliders.push({ x: x + lx, z: z + lz, hw: hw, hd: hd, h: gy + h });
+            colliders.push({ x: px(lx, lz), z: pz(lx, lz), hw: q ? hd : hw, hd: q ? hw : hd, h: gy + h });
         },
     };
     return api;
@@ -1293,7 +1308,7 @@ export const LANDMARK_KINDS = [
 
 function buildLandmarkShape(kind, lm, colliders, extra) {
     const gy = lm.gy || 0;
-    const b = landmarkBuilder(lm.x, lm.z, colliders, extra, gy);
+    const b = landmarkBuilder(lm.x, lm.z, colliders, extra, gy, lm.yaw || 0);
     let tick = null;
 
     switch (kind) {
@@ -1632,34 +1647,38 @@ function buildLandmarkShape(kind, lm, colliders, extra) {
         }
         case 'gates': {
             // 八号闸门控制室：混凝土闸墩 + 钢闸梁 + 闸门叶片
-            b.box(6, 16, 6, -12, 8, 0, '#9aa0a6');
-            b.box(6, 16, 6, 12, 8, 0, '#9aa0a6');
+            const pierH = 16 + (lm.yaw ? 8.3 : 0);
+            b.box(6, pierH, 6, -12, pierH / 2, 0, '#9aa0a6');
+            b.box(6, pierH, 6, 12, pierH / 2, 0, '#9aa0a6');
             b.box(7, 1.2, 9, -12, 0.6, -7, '#8d949b');
             b.box(7, 1.2, 9, 12, 0.6, -7, '#8d949b');
-            b.box(30, 3, 3, 0, 15.5, 0, '#aab0b6');
-            b.box(31, 0.6, 4.4, 0, 17.4, 0, '#8d949b');
-            // 三片闸门叶片（向水侧延伸）
+            b.box(30, 3, 3, 0, 15.5 + (lm.yaw ? 8.3 : 0), 0, '#aab0b6');
+            b.box(31, 0.6, 4.4, 0, 17.4 + (lm.yaw ? 8.3 : 0), 0, '#8d949b');
+            /* 三片闸门叶片（向水侧延伸）。
+               横跨道路时（yaw≠0）把叶片整体吊起：留出 8.5 m 的净空，
+               车从闸下过 —— 否则叶片垂到路面，车会从铁皮里穿过去。 */
+            const leafLift = lm.yaw ? 8.3 : 0;
             for (let i = -1; i <= 1; i++) {
-                b.box(9, 9.5, 0.8, i * 10, 5, -2.2, '#5f6a72', { z: 0.03 });
-                b.box(9.6, 0.6, 1.4, i * 10, 10, -2.2, '#7c868e', { z: 0.03 });
-                b.cyl(0.5, 0.5, 2.4, 8, i * 10, 11.6, -2.2, '#5a636b');
+                b.box(9, 9.5, 0.8, i * 10, 5 + leafLift, -2.2, '#5f6a72', { z: 0.03 });
+                b.box(9.6, 0.6, 1.4, i * 10, 10 + leafLift, -2.2, '#7c868e', { z: 0.03 });
+                b.cyl(0.5, 0.5, 2.4, 8, i * 10, 11.6 + leafLift, -2.2, '#5a636b');
             }
             // 顶部控制室
-            b.box(6, 5, 4, 0, 19.5, 0, '#b4b8bc');
-            b.box(6.6, 0.5, 4.6, 0, 22.2, 0, '#7d858d');
-            b.glowBox(4, 1.7, 0.3, 0, 19.8, 2.15, '#e6f2ff');
-            b.glowBox(1.7, 1.7, 0.3, 3.15, 19.8, 0, '#e6f2ff');
+            b.box(6, 5, 4, 0, 19.5 + (lm.yaw ? 8.3 : 0), 0, '#b4b8bc');
+            b.box(6.6, 0.5, 4.6, 0, 22.2 + (lm.yaw ? 8.3 : 0), 0, '#7d858d');
+            b.glowBox(4, 1.7, 0.3, 0, 19.8 + (lm.yaw ? 8.3 : 0), 2.15, '#e6f2ff');
+            b.glowBox(1.7, 1.7, 0.3, 3.15, 19.8 + (lm.yaw ? 8.3 : 0), 0, '#e6f2ff');
             // 两侧引桥
             b.quad(6, 14, -19, 0.16, 0, '#5a5f66');
             b.quad(6, 14, 19, 0.16, 0, '#5a5f66');
-            b.collider(-12, 0, 3.1, 3.1, 16);
-            b.collider(12, 0, 3.1, 3.1, 16);
+            b.collider(-12, 0, 3.1, 3.1, pierH);
+            b.collider(12, 0, 3.1, 3.1, pierH);
             // 顶部琥珀警示灯（闪烁）
             const warn = new THREE.Mesh(
                 new THREE.SphereGeometry(0.75, 10, 8),
                 new THREE.MeshBasicMaterial({ color: 0xffb020, toneMapped: false })
             );
-            warn.position.set(lm.x, gy + 23.2, lm.z);
+            warn.position.set(lm.x, gy + 23.2 + (lm.yaw ? 8.3 : 0), lm.z);
             extra.extraMeshes.push(warn);
             tick = (t) => {
                 warn.material.color.setHex((t % 1.4) < 0.7 ? 0xffb020 : 0x3a2405);
@@ -3530,7 +3549,15 @@ export function buildCity(scene, map, opts = {}) {
     for (const lm of LANDMARKS) {
         const w = cellToWorld(lm.cx, lm.cy);
         const gy = hAtWorld(w.x, w.z);
-        const res = buildLandmarkShape(lm.kind, { x: w.x, z: w.z, gy: gy }, colliders, extra);
+        /* 闸门（gates）必须横跨道路：本地模型是「沿 +x 铺开、闸墩在 ±12 m」，
+           如果所在格的路本身是东西向，闸墩就正好落在车道里。
+           这里按路走向给它转 90°，让闸墩站到路两侧的人行道上。 */
+        let yaw = 0;
+        if (lm.kind === 'gates') {
+            const road = (cx, cy) => (cx >= 0 && cy >= 0 && cx < MAP_W && cy < MAP_H && map.road[cy * MAP_W + cx] === 1);
+            if (road(lm.cx - 1, lm.cy) || road(lm.cx + 1, lm.cy)) yaw = Math.PI / 2;
+        }
+        const res = buildLandmarkShape(lm.kind, { x: w.x, z: w.z, gy: gy, yaw: yaw }, colliders, extra);
         const lg = new THREE.Group();
         lg.name = 'lm_' + lm.id;
         if (res.builder.struct.length) {

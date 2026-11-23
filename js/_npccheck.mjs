@@ -62,6 +62,9 @@ const { buildCity } = await import('./city.js');
 const { G, buildColliderIndex, worldToCell, isRoad, terrainHeightAt } = await import('./state.js');
 const npc = await import('./npc.js');
 const sw = await import('./world/sidewalks.js');
+const vehicles = await import('./vehicles.js');
+const pedprops = await import('./world/pedprops.js');
+const { buildRoadNetwork } = await import('./world/roadnet.js');
 const { makeRng } = await import('./core.js');
 
 const rng = makeRng(0x9c0ffee);
@@ -83,9 +86,14 @@ G.colliders = buildColliderIndex(city.colliders);
 const START = cellToWorld(58, 58);
 const player = {
   x: START.x, z: START.z, y: terrainHeightAt(START.x, START.z),
+  vx: 0, vz: 0,
   speed: 0, inVehicle: null, ads: false, weapon: 'fists', alive: true,
 };
 G.player = player;
+
+/* 雨天：雨伞实例必须真的出来；路网给 AI 车用（与 _trafficcheck 同构） */
+G.weather = { kind: 'rain', since: 0, mix: 0 };
+G.roadnet = buildRoadNetwork(map);
 
 /* ---------- 生成 40 个行人 + 4 个守卫 ---------- */
 const SPAWN_R = 46;
@@ -107,16 +115,42 @@ for (let i = 0; i < 4; i++) {
   const gz = START.z + Math.sin(a) * r;
   const npcG = npc.spawnPed(gx, gz, { role: 'guard' });
   if (!npcG) continue;
+  /* 守卫岗位挪到最近人行道节点：测试车流从车道压过来时不会把他们顶离岗位 */
+  const gsp = sw.nearestSidewalkPoint(gx, gz, 4);
+  if (gsp && gsp.dist <= 12) {
+    npcG.x = gsp.x;
+    npcG.z = gsp.z;
+    npcG.y = terrainHeightAt(gsp.x, gsp.z);
+  }
   npcG.isGuard = true;
   npcG.hp = 55;
   npcG.hpLast = 55;
   npcG.shootTimer = 1.2 + i * 0.4;
-  npcG.guardPost = { x: gx, z: gz, radius: 9 };
+  npcG.guardPost = { x: npcG.x, z: npcG.z, radius: 9 };
   guardSpawned++;
 }
 
 if (spawned < 40 || guardSpawned < 4) {
   console.log(`  FAIL 生成数量不足 peds=${spawned} guards=${guardSpawned}`);
+  process.exit(1);
+}
+
+/* ---------- 10 辆 AI 车：在行人图旁边的车道上跑 8~14 m/s ---------- */
+vehicles.spawnTraffic(10);                              // 一次补满，不够再补差额
+let carCount = 0;
+for (const v of G.vehicles) if (v && !v.destroyed && v.driver === 'ai') carCount++;
+if (carCount < 10) vehicles.spawnTraffic(10 - carCount);
+carCount = 0;
+for (const v of G.vehicles) {
+  if (!v || v.destroyed || v.driver !== 'ai') continue;
+  carCount++;
+  const sp = 8 + rng() * 6;                                // 8~14 m/s
+  v.speed = sp;
+  v.vx = Math.cos(v.angle) * sp;
+  v.vz = Math.sin(v.angle) * sp;
+}
+if (carCount < 10) {
+  console.log(`  FAIL 交通生成不足 cars=${carCount}`);
   process.exit(1);
 }
 
@@ -164,12 +198,37 @@ const DT = 1 / 60;
 const SECONDS = 120;
 const STEPS = Math.round(SECONDS / DT);
 
+/** 刚踩上沥青时，前方 8 米内是否有 >6 m/s 的车正压过来 */
+function stepInFrontOfCar(p) {
+  for (let i = 0; i < G.vehicles.length; i++) {
+    const v = G.vehicles[i];
+    if (!v || v.destroyed) continue;
+    const dx = p.x - v.x, dz = p.z - v.z;
+    const d2 = dx * dx + dz * dz;
+    if (d2 > 64 || d2 < 1e-4) continue;          // 8 m
+    const vx = v.vx || 0, vz = v.vz || 0;
+    if (vx * vx + vz * vz <= 36) continue;       // 6 m/s
+    if ((vx * dx + vz * dz) / Math.sqrt(d2) <= 0) continue;
+    return true;
+  }
+  return false;
+}
+
 let sidewalkOk = 0, sidewalkN = 0;
 let asphaltSamples = 0, allSamples = 0;
 let crossingViolations = 0;
 let insideBuilding = 0;
 let speedSum = 0, speedN = 0;
 let prevCrossing = new Map(peds.map((p) => [p, false]));
+
+/* 新增指标：路缘等车 / 抢行 / 撞人 / 雨伞 / 加速过街 */
+let kerbWaits = 0, stepIns = 0, bumps = 0, hurried = 0, umbrellaMax = 0;
+for (const p of peds) {
+  p._wasWaiting = false;
+  p._wasBump = false;
+  p._wasHurry = false;
+  p._wasAsphalt = false;
+}
 
 const startPos = new Map();
 let crash = null;
@@ -178,13 +237,57 @@ for (let step = 1; step <= STEPS; step++) {
   G.time += DT;
   try {
     npc.updatePeds(DT);
+
+    /* AI 车流：与主循环一样每步推进 */
+    for (const v of G.vehicles) {
+      if (!v || v.destroyed || v.driver !== 'ai') continue;
+      vehicles.updateVehicle(v, DT, null);
+    }
+    vehicles.resolveVehicleCollisions();
+
+    /* 0.5 秒补一次速：保证测试车保持 8~14 m/s（不是被红灯停住就不测了） */
+    if (step % 30 === 0) {
+      for (const v of G.vehicles) {
+        if (!v || v.destroyed || v.driver !== 'ai') continue;
+        const sp = Math.abs(v.speed);
+        if (sp < 8) {
+          v.speed = 8 * Math.sign(v.speed || 1);
+          v.vx = Math.cos(v.angle) * v.speed;
+          v.vz = Math.sin(v.angle) * v.speed;
+        }
+      }
+      vehicles.despawnFarVehicles();
+    }
   } catch (e) {
     crash = e;
     break;
   }
 
+  /* 脚本撞人：把玩家贴到一名路人身上，速度 4.5 m/s 朝着他走 20 步 */
+  if (step === 3600) {
+    const target = peds.find((p) => p && !p.dead);
+    if (target) {
+      player.x = target.x + 0.55;
+      player.z = target.z;
+      player.vx = -4.5;
+      player.vz = 0;
+      player.speed = 4.5;
+    }
+  } else if (step === 3620) {
+    player.x = START.x;
+    player.z = START.z;
+    player.vx = 0;
+    player.vz = 0;
+    player.speed = 0;
+  }
+
   if (step === STEPS - 180) {
     for (const p of peds) startPos.set(p, { x: p.x, z: p.z });
+  }
+
+  if (step % 30 === 0) {
+    const u = pedprops.umbrellaVisibleCount();
+    if (u > umbrellaMax) umbrellaMax = u;
   }
 
   for (let k = 0; k < peds.length; k++) {
@@ -199,6 +302,19 @@ for (let step = 1; step <= STEPS; step++) {
       if (!sw.crossingAt(p.x, p.z)) crossingViolations++;
     }
     prevCrossing.set(p, p.crossing);
+
+    /* 路缘等车的上升沿 / 中签加速 / 撞人反应 */
+    if (p.waitingCross && !p._wasWaiting) kerbWaits++;
+    p._wasWaiting = p.waitingCross;
+    if (p.hurry && !p._wasHurry) hurried++;
+    p._wasHurry = p.hurry;
+    if (p.bumpT > 0 && !p._wasBump) bumps++;
+    p._wasBump = p.bumpT > 0;
+
+    /* 刚下沥青、且车头正对 8 米内 → 抢行 */
+    const nowAsphalt = p.crossing && onAsphalt(p.x, p.z);
+    if (nowAsphalt && !p._wasAsphalt && stepInFrontOfCar(p)) stepIns++;
+    p._wasAsphalt = nowAsphalt;
 
     if (p.state === 'walk' && p.speed > 0.25 && !p.crossing) {
       sidewalkN++;
@@ -233,7 +349,8 @@ for (const p of peds) {
   if (!p || p.dead) continue;
   const s = startPos.get(p);
   if (!s) continue;
-  if (p.state === 'walk' && Math.hypot(p.x - s.x, p.z - s.z) < 0.5) stuckPeds++;
+  /* 在路缘等车是正常行为，不算卡住 */
+  if (p.state === 'walk' && !p.waitingCross && Math.hypot(p.x - s.x, p.z - s.z) < 0.5) stuckPeds++;
 }
 
 const g = sw.getSidewalks();
@@ -241,6 +358,14 @@ const resnaps = g ? g.stats.resnaps : 0;
 const sidewalkShare = sidewalkN ? (100 * sidewalkOk / sidewalkN) : 0;
 const asphaltShare = allSamples ? (100 * asphaltSamples / allSamples) : 100;
 const avgSpeed = speedN ? speedSum / speedN : 0;
+
+/* ---------- 雨停后雨伞必须收起 ---------- */
+G.weather.kind = 'clear';
+for (let i = 0; i < 20; i++) {
+  G.time += DT;
+  npc.updatePeds(DT);
+}
+const umbrellaClear = pedprops.umbrellaVisibleCount();
 
 /* ---------- 判定 ---------- */
 const checks = [
@@ -253,15 +378,21 @@ const checks = [
   ['avgSpeed', avgSpeed, (v) => v >= 1.4 && v <= 2.1, 'm/s'],
   ['guardsLeftPost', guardLeftPost, (v) => v === 0, ''],
   ['guardPatrol', guardMoved, (v) => v > 8, 'm'],
+  ['kerbWaits', kerbWaits, (v) => v >= 1, ''],
+  ['stepIns', stepIns, (v) => v === 0, ''],
+  ['bumps', bumps, (v) => v >= 1, ''],
+  ['umbrellas', umbrellaMax, (v) => v > 0 && v <= peds.length, ''],
+  ['umbrellaClear', umbrellaClear, (v) => v === 0, ''],
 ];
 let fail = 0;
-console.log(`\n== npccheck：${spawned} peds / ${guardSpawned} guards / ${SECONDS}s @60Hz ==`);
+console.log(`\n== npccheck：${spawned} peds / ${guardSpawned} guards / ${carCount} cars / ${SECONDS}s @60Hz ==`);
 for (const [name, value, ok, unit] of checks) {
   const good = ok(value);
   if (!good) fail++;
   const shown = Number.isInteger(value) ? String(value) : value.toFixed(2);
   console.log(`  ${good ? 'ok  ' : 'FAIL'} ${name.padEnd(18)} ${shown}${unit}`);
 }
+console.log(`  log  hurried            ${hurried}（中签加速过街，只记录不判定）`);
 console.log(`  （samples ${allSamples}，walk ${sidewalkN}，graph nodes ${g ? g.stats.nodes : 0}）`);
 
 /* ---------- 守卫 / 徒步警员的交战路径（指标之外，只验证不崩且会举枪） ---------- */

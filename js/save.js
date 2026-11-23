@@ -130,7 +130,7 @@ function applySave(d) {
   G.money = d.money ?? 300;
   G.heat = d.heat ?? 0;
   G.wanted = d.wanted ?? 0;
-  G.ammo = { pistol: 0, smg: 0, shotgun: 0, ...(d.ammo ?? {}) };
+  G.ammo = { pistol: 0, smg: 0, shotgun: 0, rifle: 0, ...(d.ammo ?? {}) };
   G.radioIndex = d.radioIndex ?? 0;
   G.time = d.time ?? 0;
   G.timeOfDay = d.timeOfDay ?? 17.6;

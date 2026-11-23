@@ -31,6 +31,9 @@ export const SHOP = Object.freeze({
 /** 弹药上限：与街上拾取物完全一致 */
 export const AMMO_CEIL = Object.freeze({ pistol: 120, smg: 240, shotgun: 40, rifle: 180 });
 
+/** 买步枪自带的一个弹匣（街上不刷步枪弹，没有别的补弹来源） */
+const RIFLE_STARTER = 90;
+
 /** 橱窗里的七行 */
 export const SHOP_ROWS = Object.freeze([
   { key: 'pistol', label: '手枪', sub: '制式手枪', kind: 'weapon', weapon: 'pistol' },
@@ -276,8 +279,10 @@ function rowBlock(r) {
   if (r.kind === 'weapon') {
     if (!WEAPONS[r.weapon]) return '断货';
     const ammo = WEAPONS[r.weapon].ammo;
-    if (ammo && (G.ammo[ammo] || 0) <= 0) return '缺弹';
-    if (G.player?.weapon === r.weapon) return '已持有';
+    const have = ammo ? (G.ammo[ammo] || 0) : 0;
+    if (G.player?.weapon === r.weapon && have > 0) return '已持有';
+    // 步枪买枪自带弹匣，没有弹也能买；其余枪械必须自带弹药
+    if (have <= 0 && r.weapon !== 'rifle') return '缺弹';
   } else if (r.kind === 'ammo') {
     if ((G.ammo[r.ammo] || 0) >= AMMO_CEIL[r.ammo]) return '已满';
   } else if (r.kind === 'armor') {
@@ -369,16 +374,23 @@ export function buy(item, qty) {
   // 枪械
   const w = WEAPONS[item];
   if (!w) return { ok: false, reason: 'stock' };
-  if (G.player?.weapon === item) return { ok: false, reason: 'held' };
-  if (w.ammo && (G.ammo[w.ammo] || 0) <= 0) return { ok: false, reason: 'no-ammo' };
+  const have = w.ammo ? (G.ammo[w.ammo] || 0) : 0;
+  // 手上就是这把且还有弹 → 不必再买；打空了按下面的 RIFLE_STARTER 补
+  if (G.player?.weapon === item && have > 0) return { ok: false, reason: 'held' };
+  // 步枪没有别的补弹来源（街上不刷步枪弹），买枪自带一个弹匣
+  if (w.ammo && have <= 0 && item !== 'rifle') return { ok: false, reason: 'no-ammo' };
   const price = unit;
   if ((G.money || 0) < price) return { ok: false, reason: 'money', price, money: G.money || 0 };
   G.money -= price;
+  if (item === 'rifle') {
+    if (G.ammo.rifle === undefined) G.ammo.rifle = 0;
+    G.ammo.rifle = Math.max(G.ammo.rifle, Math.min(AMMO_CEIL.rifle, RIFLE_STARTER));
+  }
   if (G.player) setWeapon(G.player, item);
   sfx('pickup');
   toast(w.name, `已装备 · ${formatMoney(price)}`);
   refreshShop();
-  return { ok: true, price, money: G.money, weapon: G.player?.weapon };
+  return { ok: true, price, money: G.money, weapon: G.player?.weapon, ammo: w.ammo ? G.ammo[w.ammo] : undefined };
 }
 
 /* ============================================================

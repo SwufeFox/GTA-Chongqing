@@ -23,8 +23,13 @@ export const WEAPONS = {
   fists:   { name: '拳头',     dmg: 8,  rate: 0.35, range: 2.6, spread: 0,   auto: false, ammo: null, sfx: 'shot_smg' },
   pistol:  { name: '手枪',     dmg: 26, rate: 0.22, range: 60,  spread: 0.035, auto: false, ammo: 'pistol', sfx: 'shot' },
   smg:     { name: '冲锋枪',   dmg: 16, rate: 0.075, range: 48, spread: 0.075, auto: true,  ammo: 'smg', sfx: 'shot_smg' },
-  shotgun: { name: '霰弹枪',   dmg: 12, rate: 0.85, range: 26, spread: 0.16, auto: false, ammo: 'shotgun', sfx: 'shot' },
+  shotgun: { name: '霰弹枪',   dmg: 12, rate: 0.85, range: 26,  spread: 0.16, auto: false, ammo: 'shotgun', sfx: 'shot' },
+  rifle:   { name: '步枪',     dmg: 22, rate: 0.11, range: 70,  spread: 0.045, auto: true, ammo: 'rifle', sfx: 'shot_smg' },
 };
+
+/* state.js 的 ammo 字面量还没有 rifle 键（不归本文件改），
+   这里补上默认值：存档 / 读档漏掉它也永远是 0 而不是 undefined。 */
+if (G.ammo && G.ammo.rifle === undefined) G.ammo.rifle = 0;
 
 export function createPlayer() {
   const group = new THREE.Group();
@@ -462,7 +467,12 @@ export function createPlayer() {
     shotgunModel.visible = false;
   }
 
-  gun.add(pistolModel, smgModel, shotgunModel);
+  // 步枪：直接复用冲锋枪网格（不加几何），只拉长枪身
+  const rifleModel = smgModel.clone();
+  rifleModel.scale.set(1, 1, 1.35);
+  rifleModel.visible = false;
+
+  gun.add(pistolModel, smgModel, shotgunModel, rifleModel);
   gun.position.set(0, -0.30, 0.05);
   gun.rotation.x = Math.PI / 2;
   gun.visible = false;
@@ -512,7 +522,7 @@ export function createPlayer() {
     torso: staticMesh(mJacket), head: staticMesh(mSkin),
     hair: staticMesh(mHair), hairBack: staticMesh(mHair),
     arms, legs, gun,
-    gunModels: { pistol: pistolModel, smg: smgModel, shotgun: shotgunModel },
+    gunModels: { pistol: pistolModel, smg: smgModel, shotgun: shotgunModel, rifle: rifleModel },
     muzzleFlash, ring,
     x: 0, z: 0, y: 0,
     vx: 0, vz: 0, vy: 0,
@@ -990,6 +1000,7 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
   if (input.hit('Digit2')) setWeapon(p, 'pistol');
   if (input.hit('Digit3')) setWeapon(p, 'smg');
   if (input.hit('Digit4')) setWeapon(p, 'shotgun');
+  if (input.hit('Digit5')) setWeapon(p, 'rifle');
   if (input.hit('KeyR')) {
     // 捡起最近的武器/弹药
     if (ctx.onReloadRequest) ctx.onReloadRequest(p);
@@ -1009,7 +1020,9 @@ export function setWeapon(p, name) {
     for (const [k, m] of Object.entries(p.gunModels)) m.visible = (k === name);
   }
   if (p.muzzleFlash) {
-    p.muzzleFlash.position.z = name === 'shotgun' ? 0.56 : (name === 'smg' ? 0.34 : 0.19);
+    p.muzzleFlash.position.z = name === 'shotgun' ? 0.56
+      : name === 'rifle' ? 0.42
+      : name === 'smg' ? 0.34 : 0.19;
   }
 }
 

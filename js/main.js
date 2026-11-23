@@ -439,6 +439,7 @@ function buildWorld() {
   G.ammo.pistol = 24;
   G.ammo.smg = 60;
   G.ammo.shotgun = 12;
+  G.ammo.rifle = 0;
   G.money = 300;
   G.stats = { pedsHit: 0, carsStolen: 0, jobs: 0 };
 }

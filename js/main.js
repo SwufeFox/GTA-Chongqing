@@ -15,10 +15,10 @@ import {
 import { Input, clamp, damp, dampAngle, formatMoney, makeRng } from './core.js';
 import { START_CELL, LANDMARKS, RADIO_STATIONS, DISTRICTS, MAP_W, MAP_H, CELL } from './mapdata.js';
 import { buildCity } from './city.js';
-import { createPlayer, placePlayer, updatePlayer, updateDriveBy, damagePlayer, revivePlayer, setWeapon, WEAPONS } from './player.js';
+import { createPlayer, placePlayer, updatePlayer, updateDriveBy, damagePlayer, revivePlayer, setWeapon, WEAPONS, startRoll } from './player.js';
 import { createVehicle, spawnTraffic, updateVehicle, despawnFarVehicles, resolveVehicleCollisions, removeVehicle } from './vehicles.js';
 import { spawnPed, updatePeds, despawnFarPeds, maintainPedDensity, disposePed } from './npc.js';
-import { initCombat, spawnBullet, updateBullets, updateEffects, damageNpc } from './combat.js';
+import { initCombat, spawnBullet, updateBullets, updateEffects, damageNpc, clearDecals } from './combat.js';
 import {
   raiseStars, reportCrime, updateWanted, clearWanted, wantedPressure,
   STAR_HEAT, SEARCH_R, setLkp, setDecayScale, isPlayerSeen,
@@ -693,7 +693,7 @@ function updateCamera(dt) {
 const combatCtx = {
   audio: Audio,
   onShoot: (muzzle, dir, dmg, range) => {
-    spawnBullet(muzzle.x, muzzle.y, muzzle.z, dir.x, dir.y, dir.z, dmg, range, true);
+    spawnBullet(muzzle.x, muzzle.y, muzzle.z, dir.x, dir.y, dir.z, dmg, range, true, player);
     for (const npc of G.npcs) {
       if (npc.dead) continue;
       if (Math.hypot(npc.x - player.x, npc.z - player.z) < 26) {
@@ -959,6 +959,14 @@ function tickCutscene(dt) {
 /* ============================================================
    任务（工作）
    ============================================================ */
+/* 电台解锁：5 号台在 chapterIndex >= unlockChapter（2）后才会被 Q 循环到；
+   G.radioUnlocked 是存档里的兼容标记（老档在进入第 3 单时置位）。 */
+function stationUnlocked(st) {
+  if (!st || !st.locked) return true;
+  if (G.radioUnlocked) return true;
+  return Number.isFinite(st.unlockChapter) ? G.chapterIndex >= st.unlockChapter : false;
+}
+
 function startChapter(index) {
   const ch = CHAPTERS[index];
   if (!ch) { finishGame(); return; }
@@ -1265,6 +1273,9 @@ function resetRun() {
   for (let i = G.vehicles.length - 1; i >= 0; i--) removeVehicle(G.vehicles[i]);
   G.vehicles.length = 0;
 
+  /* 血迹：逻辑表与 40 个实例一起清掉 */
+  clearDecals();
+
   /* 拾取物：上一轮的网格也一并释放，然后按新一局重新铺一遍 */
   for (const pk of G.pickups) {
     const mesh = pk.mesh;
@@ -1409,7 +1420,7 @@ function updateHUD(dt) {
   const w = WEAPONS[player.weapon];
   UI.wpName.textContent = w.name;
   UI.wpAmmo.textContent = w.ammo
-    ? `${G.ammo[w.ammo] ?? 0} / ${w.ammo === 'pistol' ? 24 : w.ammo === 'smg' ? 120 : w.ammo === 'rifle' ? 30 : 20}`
+    ? `${G.ammo[w.ammo] ?? 0} / ${w.ammo === 'pistol' ? 24 : w.ammo === 'smg' ? 120 : w.ammo === 'rifle' ? 30 : w.ammo === 'sniper' ? 10 : 20}`
     : '—';
 
   // 通缉星与雷达脉冲边框
@@ -1757,11 +1768,11 @@ function bindUI() {
     }
 
     if (e.code === 'KeyQ' && G.mode === 'play') {
-      /* 跳过还没解锁的电台（剧情进度解锁） */
+      /* 只循环已解锁电台：locked 台要等 chapterIndex >= unlockChapter */
       let idx = G.radioIndex;
       for (let i = 0; i < RADIO_STATIONS.length; i++) {
         idx = (idx + 1) % RADIO_STATIONS.length;
-        if (!RADIO_STATIONS[idx].locked || G.radioUnlocked) break;
+        if (stationUnlocked(RADIO_STATIONS[idx])) break;
       }
       G.radioIndex = idx;
       const st = RADIO_STATIONS[G.radioIndex];
@@ -1832,7 +1843,7 @@ function step(dt) {
     updateEffects(sdt);
     updatePeds(sdt);
     for (const v of G.vehicles) {
-      if (v.destroyed) continue;
+      if (v.destroyed && !(v.fireFuse > 0)) continue;
       updateVehicle(v, sdt, null);
     }
     G.wasted.t += dt;
@@ -1888,7 +1899,7 @@ function step(dt) {
     if (trafficAcc >= TRAFFIC_PERIOD) { spawnTraffic(trafficWant); trafficAcc = 0; }
     for (const v of G.vehicles) {
       if (v === player.inVehicle) continue;
-      if (v.destroyed) continue;
+      if (v.destroyed && !(v.fireFuse > 0)) continue;
       updateVehicle(v, dt, null);
     }
     resolveVehicleCollisions();
@@ -1954,8 +1965,64 @@ function step(dt) {
   }
 }
 
+/* ============================================================
+   电台信号：桥面格 / 桥 25 米内掉到 0.6（只压电台，不动音乐音量）
+   ============================================================ */
+const RADIO_BRIDGE_RANGE = 25;
+let bridgeCellCenters = null;
+let bridgeCellsSrc = null;
+let lastRadioSignal = -1;
+
+/** 桥格中心缓存：map 重建（仅启动一次）时失效重算 */
+function bridgeCenters() {
+  const bridges = G.map?.bridges;
+  if (!bridges) return null;
+  if (bridgeCellCenters && bridgeCellsSrc === bridges) return bridgeCellCenters;
+  const out = [];
+  for (let cy = 0; cy < MAP_H; cy++) {
+    for (let cx = 0; cx < MAP_W; cx++) {
+      if (bridges[cy * MAP_W + cx] !== 1) continue;
+      const w = cellToWorld(cx, cy);
+      out.push({ x: w.x, z: w.z });
+    }
+  }
+  bridgeCellCenters = out;
+  bridgeCellsSrc = bridges;
+  return out;
+}
+
+/** 当前应推送的电台信号（0..1） */
+function radioSignalNow() {
+  const p = player;
+  const bridges = G.map?.bridges;
+  if (!p || !bridges) return 1;
+  const c = worldToCell(p.x, p.z);
+  if (c.cx >= 0 && c.cy >= 0 && c.cx < MAP_W && c.cy < MAP_H &&
+      bridges[c.cy * MAP_W + c.cx] === 1) return 0.6;
+  const centers = bridgeCenters();
+  if (centers) {
+    const r2 = RADIO_BRIDGE_RANGE * RADIO_BRIDGE_RANGE;
+    for (let i = 0; i < centers.length; i++) {
+      const dx = centers[i].x - p.x, dz = centers[i].z - p.z;
+      if (dx * dx + dz * dz < r2) return 0.6;
+    }
+  }
+  return 1;
+}
+
+/** 每渲染帧一次；只在目标变化超过 0.01 时才推给音频线程 */
+function syncRadioSignal() {
+  const s = radioSignalNow();
+  if (Math.abs(s - lastRadioSignal) > 0.01) {
+    lastRadioSignal = s;
+    Audio?.setRadioSignal(s);
+  }
+  return s;
+}
+
 /** 渲染与每帧一次的呈现：只读世界状态，dtReal 只用于平滑/补偿。 */
 function render(dtReal, simSteps) {
+  syncRadioSignal();
   // 本帧一步都没跑：位置就是上一次模拟的结果，不该再插值
   if (simSteps === 0) G.renderAlpha = 1;
   // 引擎音是逐帧的参数斜坡（setTargetAtTime）：放渲染侧，
@@ -2232,6 +2299,57 @@ window.NBGame = {
         traffic,
         parked,
       };
+    },
+
+    /** 直接给一把枪 + 弹药（狙击枪验证用）；返回实际装备状态 */
+    giveWeapon(name, ammo = 10) {
+      const w = WEAPONS[name];
+      if (!w) return null;
+      if (w.ammo) {
+        const cap = AMMO_CEIL[w.ammo] ?? 999;
+        G.ammo[w.ammo] = Math.min(cap, Math.max(G.ammo[w.ammo] || 0, Math.max(1, Math.round(ammo))));
+      }
+      setWeapon(player, name);
+      return { weapon: player.weapon, ammo: w.ammo ? G.ammo[w.ammo] : null };
+    },
+
+    /** 按面朝方向触发一次翻滚；返回是否真的滚了 */
+    roll() {
+      const ok = startRoll(player, Math.sin(player.angle), Math.cos(player.angle));
+      return { ok, rolling: !!player.roll, cd: Math.round((player.rollCd || 0) * 100) / 100 };
+    },
+
+    /** 在玩家前方摆一排 6 米间距、30 HP 的测试车（爆炸连锁验证） */
+    spawnTestCars(n = 3) {
+      const count = Math.max(1, Math.min(6, Math.round(n)));
+      const fx = Math.sin(player.angle), fz = Math.cos(player.angle);
+      const rx = Math.cos(player.angle), rz = -Math.sin(player.angle);
+      const cx = player.x + fx * 12;
+      const cz = player.z + fz * 12;
+      const out = [];
+      for (let i = 0; i < count; i++) {
+        const off = (i - (count - 1) / 2) * 6;
+        const x = cx + rx * off;
+        const z = cz + rz * off;
+        const v = createVehicle('sedan', x, z, player.angle, { hp: 30 });
+        G.vehicles.push(v);
+        out.push({ i, x: Math.round(x * 10) / 10, z: Math.round(z * 10) / 10, hp: v.hp });
+      }
+      return out;
+    },
+
+    /** 在 (x,z) 地面起爆（连锁验证用） */
+    explodeAt(x, z) {
+      const px = Number(x) || 0, pz = Number(z) || 0;
+      G.explode?.(px, surfaceHeightAt(px, pz) + 0.8, pz, 7.5, 120);
+      return { x: px, z: pz, explosions: G.explosionCount || 0 };
+    },
+
+    /** 当前电台信号目标 / 实际增益（桥下 0.6，普通路面 1.0） */
+    radioSignal() {
+      const signal = radioSignalNow();
+      const applied = Audio?.debug ? Audio.debug().radioSignalGain : signal;
+      return { signal, applied: Math.round((applied ?? signal) * 1000) / 1000 };
     },
 
     /** 120 帧的帧率与渲染开销采样 */

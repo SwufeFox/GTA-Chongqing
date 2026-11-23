@@ -1278,6 +1278,7 @@ export function createVehicle(type, x, z, angle = 0, opts = {}) {
     trim: opts.trim != null ? opts.trim : (type === 'police' ? 0x1b1f28 : pick(rng, TRIM_ACCENTS)),
     hp: opts.hp != null ? opts.hp : maxHp, maxHp,
     onFire: false, destroyed: false,
+    fireFuse: 0, chainDepth: 0,
     driver: opts.driver || null,      // null | 'player' | 'ai'
     aiTimer: 0,
     lane: null, laneT: 0, trip: null,        // 交通 AI：当前车道 + 行程（车道序列）
@@ -1384,6 +1385,16 @@ export function updateVehicle(v, dt, ctx) {
     v.destroyed = true;
     v.speed = 0; v.vx = 0; v.vz = 0;
     v.throttle = 0; v.brake = 1; v.steer = 0;
+    /* 爆炸连锁：0.12 秒引信到了才炸，depth 继续往下一层传 */
+    if (v.fireFuse > 0) {
+      v.fireFuse -= dt;
+      if (v.fireFuse <= 0) {
+        v.fireFuse = 0;
+        const depth = v.chainDepth || 0;
+        v.chainDepth = 0;
+        G.explode?.(v.x, (v.y ?? 0) + 0.8, v.z, 7.5, 95, depth);
+      }
+    }
     v.burnTimer += dt;
     if (engineOwner === v) {
       engineOwner = null;

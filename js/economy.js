@@ -22,26 +22,30 @@ export const SHOP = Object.freeze({
   smg: 1200,
   shotgun: 900,
   rifle: 1800,
+  sniper: 2600,
   ammoPistol: 1.2,
   ammoSmg: 0.8,
   ammoShotgun: 4,
+  ammoSniper: 5,
   armor: 250,
 });
 
 /** 弹药上限：与街上拾取物完全一致 */
-export const AMMO_CEIL = Object.freeze({ pistol: 120, smg: 240, shotgun: 40, rifle: 180 });
+export const AMMO_CEIL = Object.freeze({ pistol: 120, smg: 240, shotgun: 40, rifle: 180, sniper: 20 });
 
-/** 买步枪自带的一个弹匣（街上不刷步枪弹，没有别的补弹来源） */
-const RIFLE_STARTER = 90;
+/** 买枪自带的弹匣（街上不刷这些弹，没有别的补弹来源） */
+const STARTER_MAG = { rifle: 90, sniper: 10 };
 
-/** 橱窗里的七行 */
+/** 橱窗的九行 */
 export const SHOP_ROWS = Object.freeze([
   { key: 'pistol', label: '手枪', sub: '制式手枪', kind: 'weapon', weapon: 'pistol' },
   { key: 'smg', label: '冲锋枪', sub: '连发压制', kind: 'weapon', weapon: 'smg' },
   { key: 'shotgun', label: '霰弹枪', sub: '近距清场', kind: 'weapon', weapon: 'shotgun' },
   { key: 'rifle', label: '步枪', sub: '远距火力', kind: 'weapon', weapon: 'rifle' },
+  { key: 'sniper', label: '狙击枪', sub: '两百米一枪', kind: 'weapon', weapon: 'sniper' },
   { key: 'ammoPistol', label: '手枪弹 × 30', sub: '合装', kind: 'ammo', ammo: 'pistol', qty: 30 },
   { key: 'ammoSmg', label: '冲锋枪弹 × 60', sub: '弹匣', kind: 'ammo', ammo: 'smg', qty: 60 },
+  { key: 'ammoSniper', label: '狙击弹 × 5', sub: '精确弹', kind: 'ammo', ammo: 'sniper', qty: 5 },
   { key: 'armor', label: '护甲', sub: '补满 100', kind: 'armor' },
 ]);
 
@@ -49,7 +53,7 @@ export const SHOP_ROWS = Object.freeze([
 export function priceOf(key, qty) {
   const unit = SHOP[key];
   if (unit == null) return Infinity;
-  if (key === 'ammoPistol' || key === 'ammoSmg' || key === 'ammoShotgun') {
+  if (key === 'ammoPistol' || key === 'ammoSmg' || key === 'ammoShotgun' || key === 'ammoSniper') {
     const n = Number.isFinite(qty) ? qty : 1;
     return Math.max(1, Math.round(unit * n));
   }
@@ -281,8 +285,8 @@ function rowBlock(r) {
     const ammo = WEAPONS[r.weapon].ammo;
     const have = ammo ? (G.ammo[ammo] || 0) : 0;
     if (G.player?.weapon === r.weapon && have > 0) return '已持有';
-    // 步枪买枪自带弹匣，没有弹也能买；其余枪械必须自带弹药
-    if (have <= 0 && r.weapon !== 'rifle') return '缺弹';
+    // 步枪 / 狙击枪买枪自带弹匣，没有弹也能买；其余枪械必须自带弹药
+    if (have <= 0 && STARTER_MAG[r.weapon] === undefined) return '缺弹';
   } else if (r.kind === 'ammo') {
     if ((G.ammo[r.ammo] || 0) >= AMMO_CEIL[r.ammo]) return '已满';
   } else if (r.kind === 'armor') {
@@ -355,9 +359,13 @@ export function buy(item, qty) {
     return { ok: true, price, money: G.money };
   }
 
-  if (item === 'ammoPistol' || item === 'ammoSmg' || item === 'ammoShotgun') {
-    const ammo = item === 'ammoPistol' ? 'pistol' : item === 'ammoSmg' ? 'smg' : 'shotgun';
-    const pack = item === 'ammoPistol' ? 30 : item === 'ammoSmg' ? 60 : 10;
+  if (item === 'ammoPistol' || item === 'ammoSmg' || item === 'ammoShotgun' || item === 'ammoSniper') {
+    const ammo = item === 'ammoPistol' ? 'pistol'
+      : item === 'ammoSmg' ? 'smg'
+      : item === 'ammoSniper' ? 'sniper' : 'shotgun';
+    const pack = item === 'ammoPistol' ? 30
+      : item === 'ammoSmg' ? 60
+      : item === 'ammoSniper' ? 5 : 10;
     const n = Number.isFinite(qty) ? Math.max(1, Math.round(qty)) : pack;
     const room = AMMO_CEIL[ammo] - (G.ammo[ammo] || 0);
     if (room <= 0) return { ok: false, reason: 'full' };
@@ -366,7 +374,8 @@ export function buy(item, qty) {
     G.money -= price;
     G.ammo[ammo] = Math.min(AMMO_CEIL[ammo], (G.ammo[ammo] || 0) + n);
     sfx('pickup');
-    toast(item === 'ammoShotgun' ? '霰弹' : '弹药', `${ammo === 'pistol' ? '手枪' : ammo === 'smg' ? '冲锋枪' : '霰弹'} ${G.ammo[ammo]} 发`);
+    const label = ammo === 'pistol' ? '手枪' : ammo === 'smg' ? '冲锋枪' : ammo === 'sniper' ? '狙击' : '霰弹';
+    toast(item === 'ammoShotgun' ? '霰弹' : item === 'ammoSniper' ? '狙击弹' : '弹药', `${label} ${G.ammo[ammo]} 发`);
     refreshShop();
     return { ok: true, price, money: G.money, ammo: G.ammo[ammo] };
   }
@@ -375,16 +384,18 @@ export function buy(item, qty) {
   const w = WEAPONS[item];
   if (!w) return { ok: false, reason: 'stock' };
   const have = w.ammo ? (G.ammo[w.ammo] || 0) : 0;
-  // 手上就是这把且还有弹 → 不必再买；打空了按下面的 RIFLE_STARTER 补
+  // 手上就是这把且还有弹 → 不必再买；打空了按下面的 STARTER_MAG 补
   if (G.player?.weapon === item && have > 0) return { ok: false, reason: 'held' };
-  // 步枪没有别的补弹来源（街上不刷步枪弹），买枪自带一个弹匣
-  if (w.ammo && have <= 0 && item !== 'rifle') return { ok: false, reason: 'no-ammo' };
+  // 步枪 / 狙击枪没有别的补弹来源，买枪自带一个弹匣
+  const starter = STARTER_MAG[item];
+  if (w.ammo && have <= 0 && starter === undefined) return { ok: false, reason: 'no-ammo' };
   const price = unit;
   if ((G.money || 0) < price) return { ok: false, reason: 'money', price, money: G.money || 0 };
   G.money -= price;
-  if (item === 'rifle') {
-    if (G.ammo.rifle === undefined) G.ammo.rifle = 0;
-    G.ammo.rifle = Math.max(G.ammo.rifle, Math.min(AMMO_CEIL.rifle, RIFLE_STARTER));
+  if (starter !== undefined) {
+    const key = w.ammo;
+    if (G.ammo[key] === undefined) G.ammo[key] = 0;
+    G.ammo[key] = Math.max(G.ammo[key], Math.min(AMMO_CEIL[key], starter));
   }
   if (G.player) setWeapon(G.player, item);
   sfx('pickup');

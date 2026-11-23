@@ -3,12 +3,122 @@
    ============================================================ */
 
 import * as THREE from '../vendor/three.module.js';
-import { G, lineOfSight, worldToCell, isDrivable, terrainHeightAt } from './state.js';
+import { G, lineOfSight, worldToCell, isDrivable, terrainHeightAt, surfaceHeightAt } from './state.js';
 import { clamp, randRange } from './core.js';
 import { circleVsOBB } from './physics.js';
 import { reportCrime } from './wanted.js';
 
 const BULLET_POOL = 64;
+
+/* ---------- 血液粒子 / 血迹贴花：各一个 InstancedMesh，全场景共用 ---------- */
+const BLOOD_POOL = 64;
+const BLOOD_LIFE = 0.25;
+const DECAL_POOL = 40;
+const DECAL_SIZE = 1.6;
+
+let bloodMesh = null;
+let bloodIdx = 0;
+let bloodActive = 0;
+const bloodParts = new Array(BLOOD_POOL);
+for (let i = 0; i < BLOOD_POOL; i++) {
+  bloodParts[i] = { x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, life: 0, max: BLOOD_LIFE };
+}
+
+let decalMesh = null;
+let decalIdx = 0;
+let explosionSerial = 0;
+
+const _goreDummy = new THREE.Object3D();
+
+/** 建两个共享池（只建一次）。没有场景（Node / 无 WebGL）时留空，逻辑照常。 */
+function initGore(scene) {
+  if (!scene || bloodMesh) return;
+
+  const bloodGeo = new THREE.BoxGeometry(0.075, 0.075, 0.075);
+  const bloodMat = new THREE.MeshBasicMaterial({ color: 0x8e1420, toneMapped: false });
+  bloodMesh = new THREE.InstancedMesh(bloodGeo, bloodMat, BLOOD_POOL);
+  bloodMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  bloodMesh.frustumCulled = false;
+  bloodMesh.castShadow = false;
+  bloodMesh.receiveShadow = false;
+  scene.add(bloodMesh);
+
+  const decalGeo = new THREE.PlaneGeometry(DECAL_SIZE, DECAL_SIZE);
+  const decalMat = new THREE.MeshBasicMaterial({
+    color: 0x3c0a0c, transparent: true, opacity: 0.62, depthWrite: false,
+    polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+    side: THREE.DoubleSide, toneMapped: false,
+  });
+  decalMesh = new THREE.InstancedMesh(decalGeo, decalMat, DECAL_POOL);
+  decalMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  decalMesh.frustumCulled = false;
+  decalMesh.castShadow = false;
+  decalMesh.receiveShadow = false;
+  decalMesh.visible = false;
+  scene.add(decalMesh);
+
+  _goreDummy.position.set(0, 0, 0);
+  _goreDummy.scale.setScalar(0);
+  _goreDummy.updateMatrix();
+  for (let i = 0; i < BLOOD_POOL; i++) bloodMesh.setMatrixAt(i, _goreDummy.matrix);
+  for (let i = 0; i < DECAL_POOL; i++) decalMesh.setMatrixAt(i, _goreDummy.matrix);
+  bloodMesh.instanceMatrix.needsUpdate = true;
+  decalMesh.instanceMatrix.needsUpdate = true;
+}
+
+/** 受伤血雾：4 颗红色粒子 / 0.25 秒，写进共享实例池 */
+export function bloodBurst(x, y, z, count = 4) {
+  if (!G.scene || !bloodMesh) return;
+  for (let i = 0; i < count; i++) {
+    const b = bloodParts[bloodIdx];
+    bloodIdx = (bloodIdx + 1) % BLOOD_POOL;
+    const a = Math.random() * Math.PI * 2;
+    const sp = 0.9 + Math.random() * 2.2;
+    b.x = x + (Math.random() - 0.5) * 0.22;
+    b.y = y + (Math.random() - 0.5) * 0.26;
+    b.z = z + (Math.random() - 0.5) * 0.22;
+    b.vx = Math.cos(a) * sp;
+    b.vz = Math.sin(a) * sp;
+    b.vy = 0.7 + Math.random() * 1.4;
+    b.life = BLOOD_LIFE;
+    b.max = BLOOD_LIFE;
+  }
+  bloodActive = BLOOD_POOL;
+}
+
+/** 尸体脚下的血迹：1.6×1.6 深红贴地片，40 个 FIFO 覆盖 */
+function addBloodDecal(x, z) {
+  const y = surfaceHeightAt(x, z) + 0.02;
+  const entry = { x, z, y, index: decalIdx };
+  if (G.decals.length < DECAL_POOL) G.decals.push(entry);
+  else G.decals[decalIdx] = entry;
+
+  if (decalMesh) {
+    _goreDummy.position.set(x, y, z);
+    _goreDummy.rotation.set(-Math.PI / 2, 0, (x * 7.13 + z * 3.71) % (Math.PI * 2));
+    _goreDummy.scale.set(1, 1, 1);
+    _goreDummy.updateMatrix();
+    decalMesh.setMatrixAt(decalIdx, _goreDummy.matrix);
+    decalMesh.instanceMatrix.needsUpdate = true;
+    decalMesh.visible = true;
+  }
+  decalIdx = (decalIdx + 1) % DECAL_POOL;
+}
+
+/** 清空血迹（重开一局）：逻辑表清空 + 40 个实例缩到 0 */
+export function clearDecals() {
+  G.decals.length = 0;
+  decalIdx = 0;
+  if (decalMesh) {
+    _goreDummy.position.set(0, 0, 0);
+    _goreDummy.rotation.set(0, 0, 0);
+    _goreDummy.scale.setScalar(0);
+    _goreDummy.updateMatrix();
+    for (let i = 0; i < DECAL_POOL; i++) decalMesh.setMatrixAt(i, _goreDummy.matrix);
+    decalMesh.instanceMatrix.needsUpdate = true;
+    decalMesh.visible = false;
+  }
+}
 
 /** 子弹池 */
 function makeBullet() {
@@ -22,6 +132,7 @@ function makeBullet() {
     dx: 0, dy: 0, dz: 0,
     speed: 145, life: 0, dmg: 0,
     fromPlayer: false,
+    owner: null,
     range: 60, travelled: 0,
   };
 }
@@ -39,11 +150,15 @@ export function initCombat(scene) {
 
   // 爆炸特效池与全局爆炸入口
   G.explosions = [];
+  G.explosionCount = 0;
+  explosionSerial = 0;
   G.explode = explode;
+  G.bloodBurst = bloodBurst;
+  if (scene) initGore(scene);
 }
 
 /** 发射一颗子弹 */
-export function spawnBullet(x, y, z, dx, dy, dz, dmg, range, fromPlayer) {
+export function spawnBullet(x, y, z, dx, dy, dz, dmg, range, fromPlayer, owner = null) {
   if (!G.bulletPool) return;
   const b = G.bulletPool.find((x2) => !x2.alive);
   if (!b) return;
@@ -55,6 +170,7 @@ export function spawnBullet(x, y, z, dx, dy, dz, dmg, range, fromPlayer) {
   b.range = range;
   b.travelled = 0;
   b.fromPlayer = fromPlayer;
+  b.owner = owner || null;
   b.mesh.material.color.setHex(fromPlayer ? 0xffeb88 : 0xff4d6d);
   b.mesh.visible = true;
   b.mesh.position.set(x, y, z);
@@ -111,9 +227,45 @@ export function updateBullets(dt) {
           }
         }
       } else {
-        // 敌对子弹命中玩家（步行或骑摩托时均可直接命中）
+        const owner = b.owner;
+
+        // 1) 敌对子弹同样会打到路人 / 守卫（跳过开枪者本人）
+        for (let ni = 0; ni < G.npcs.length; ni++) {
+          const npc = G.npcs[ni];
+          if (!npc || npc.dead || npc === owner) continue;
+          const dx = npc.x - b.x, dz = npc.z - b.z;
+          const ny = npc.y ?? 0;
+          if (dx * dx + dz * dz < 0.85 && b.y >= ny && b.y <= ny + 1.88) {
+            damageNpc(npc, b.dmg * 0.5, b.dx, b.dz);
+            makeSpark(b.x, b.y, b.z);
+            hit = true;
+            break;
+          }
+        }
+
+        // 2) 敌对子弹命中任何载具（跳过开枪者的车），伤害按 25% 结算
+        if (!hit) {
+          const ownerCar = owner && owner.inVehicle ? owner.inVehicle : null;
+          for (let vi = 0; vi < G.vehicles.length; vi++) {
+            const v = G.vehicles[vi];
+            if (!v || v.destroyed || v === owner || v === ownerCar) continue;
+            const vy = v.y ?? terrainHeightAt(v.x, v.z);
+            if (b.y < vy - 0.1 || b.y > vy + 2.2) continue;
+            const dx = v.x - b.x, dz = v.z - b.z;
+            const reach = v.spec.len * 0.6 + 0.5;
+            if (dx * dx + dz * dz > reach * reach) continue;
+            if (circleVsOBB(b.x, b.z, 0.22, v.x, v.z, v.spec.len * 0.5, v.spec.wid * 0.5, v.angle)) {
+              damageVehicle(v, b.dmg * 0.25);
+              makeSpark(b.x, b.y, b.z);
+              hit = true;
+              break;
+            }
+          }
+        }
+
+        // 3) 最后才是玩家（步行或骑摩托时均可直接命中）
         const p = G.player;
-        if (p && p.alive && (!p.inVehicle || p.inVehicle.type === 'moto')) {
+        if (!hit && p && p.alive && (!p.inVehicle || p.inVehicle.type === 'moto')) {
           const dx = p.x - b.x, dz = p.z - b.z;
           const py = p.y ?? terrainHeightAt(p.x, p.z);
           if (dx * dx + dz * dz < 0.72 && b.y >= py && b.y <= py + 1.85) {
@@ -171,6 +323,7 @@ export function damageNpc(npc, dmg, kx = 0, kz = 0) {
   npc.hp -= dmg;
   npc.state = 'flee';
   npc.panicTimer = 6;
+  bloodBurst(npc.x, (npc.y ?? 0) + 1.1, npc.z, 4);
   // 命中硬直与击退（优先用传入冲击向量，否则从玩家位置向外推）
   let ix = kx, iz = kz;
   if (ix === 0 && iz === 0 && G.player) {
@@ -189,6 +342,7 @@ export function damageNpc(npc, dmg, kx = 0, kz = 0) {
     npc.dead = true;
     npc.state = 'dead';
     npc.deathFall = 0;
+    addBloodDecal(npc.x, npc.z);
     G.onNpcKilled?.(npc);
     // 杀人引来通缉：要有目击者（警察/路人）才算
     if (npc.isCop) reportCrime('copKill', npc.x, npc.z);
@@ -197,41 +351,58 @@ export function damageNpc(npc, dmg, kx = 0, kz = 0) {
   }
 }
 
-/** 车辆受伤 */
-export function damageVehicle(v, dmg) {
+/**
+ * 车辆受伤。
+ * @param {object} v
+ * @param {number} dmg
+ * @param {number} [fuseDelay] 爆炸连锁用：>0 时先点 0.12 秒引信，不立刻炸
+ * @param {number} [chainDepth] 这辆车属于第几层连锁
+ */
+export function damageVehicle(v, dmg, fuseDelay = 0, chainDepth = 0) {
   v.hp -= dmg;
   if (v.hp <= 0 && !v.destroyed) {
     v.destroyed = true;
     v.onFire = true;
     v.hp = 0;
     v.speed = 0;
-    explode(v.x, v.y + 0.8, v.z, 7.5, 95);
+    if (fuseDelay > 0) {
+      v.fireFuse = fuseDelay;
+      v.chainDepth = chainDepth;
+    } else {
+      explode(v.x, (v.y ?? 0) + 0.8, v.z, 7.5, 95);
+    }
     if (v.isPolice) reportCrime('carDestroy', v.x, v.z);
   }
 }
 
-/** 爆炸：范围内伤害 + 多层冲击波特效 */
-export function explode(x, y, z, radius, dmg) {
-  if (!G.scene) return;
-  // 内层白热火核
-  const coreGeo = new THREE.SphereGeometry(radius * 0.34, 12, 10);
-  const coreMat = new THREE.MeshBasicMaterial({
-    color: 0xfff6cf, transparent: true, opacity: 0.95, depthWrite: false, toneMapped: false,
-  });
-  const coreMesh = new THREE.Mesh(coreGeo, coreMat);
-  coreMesh.position.set(x, y + 0.25, z);
-  G.scene.add(coreMesh);
-  G.explosions.push({ mesh: coreMesh, life: 0.28, max: 0.28, geo: coreGeo, mat: coreMat });
+/**
+ * 爆炸：范围内伤害 + 多层冲击波特效。
+ * 连锁：被爆炸摧毁的车先点 0.12 秒引信，由 updateVehicle 引爆；
+ * depth 每传一层 +1，超过 3 层不再伤害车辆（防无限连锁）。
+ */
+export function explode(x, y, z, radius, dmg, depth = 0) {
+  G.explosionCount = ++explosionSerial;
+  if (G.scene) {
+    // 内层白热火核
+    const coreGeo = new THREE.SphereGeometry(radius * 0.34, 12, 10);
+    const coreMat = new THREE.MeshBasicMaterial({
+      color: 0xfff6cf, transparent: true, opacity: 0.95, depthWrite: false, toneMapped: false,
+    });
+    const coreMesh = new THREE.Mesh(coreGeo, coreMat);
+    coreMesh.position.set(x, y + 0.25, z);
+    G.scene.add(coreMesh);
+    G.explosions.push({ mesh: coreMesh, life: 0.28, max: 0.28, geo: coreGeo, mat: coreMat });
 
-  // 外层橙红火球
-  const geo = new THREE.SphereGeometry(radius * 0.62, 14, 10);
-  const mat = new THREE.MeshBasicMaterial({
-    color: 0xff5a1f, transparent: true, opacity: 0.86, depthWrite: false, toneMapped: false,
-  });
-  const mesh = new THREE.Mesh(geo, mat);
-  mesh.position.set(x, y, z);
-  G.scene.add(mesh);
-  G.explosions.push({ mesh, life: 0.56, max: 0.56, geo, mat });
+    // 外层橙红火球
+    const geo = new THREE.SphereGeometry(radius * 0.62, 14, 10);
+    const mat = new THREE.MeshBasicMaterial({
+      color: 0xff5a1f, transparent: true, opacity: 0.86, depthWrite: false, toneMapped: false,
+    });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.position.set(x, y, z);
+    G.scene.add(mesh);
+    G.explosions.push({ mesh, life: 0.56, max: 0.56, geo, mat });
+  }
 
   G.flashExplosion?.(x, y + 1.2, z);
   if (G.audio) G.audio.sfx('explosion');
@@ -251,7 +422,9 @@ export function explode(x, y, z, radius, dmg) {
       damageNpc(npc, dmg, dx * inv, dz * inv);
     }
   }
+
   const blastR = radius * 1.45;
+  const hurtR = radius * 1.9;
   for (const v of G.vehicles) {
     const dx = v.x - x, dz = v.z - z;
     const dist = Math.hypot(dx, dz);
@@ -265,7 +438,9 @@ export function explode(x, y, z, radius, dmg) {
       v.x += nx * falloff * 0.45;
       v.z += nz * falloff * 0.45;
     }
-    if (!v.destroyed && dist < radius) damageVehicle(v, dmg);
+    if (depth <= 3 && !v.destroyed && dist < hurtR) {
+      damageVehicle(v, dmg * 0.7, 0.12, depth + 1);
+    }
   }
 }
 
@@ -287,6 +462,32 @@ export function makeSpark(x, y, z) {
 
 /** 更新特效 */
 export function updateEffects(dt) {
+  /* 血雾：64 个实例共用一次 draw call，未使用的缩到 0 */
+  if (bloodMesh && bloodActive > 0) {
+    let active = 0;
+    for (let i = 0; i < BLOOD_POOL; i++) {
+      const b = bloodParts[i];
+      if (b.life > 0) {
+        b.life -= dt;
+        if (b.life < 0) b.life = 0;
+        b.x += b.vx * dt;
+        b.y += b.vy * dt;
+        b.z += b.vz * dt;
+        b.vy -= 9.8 * dt;
+        const drag = Math.exp(-6 * dt);
+        b.vx *= drag; b.vz *= drag;
+        if (b.life > 0) active++;
+      }
+      _goreDummy.position.set(b.x, b.y, b.z);
+      _goreDummy.rotation.set(0, 0, 0);
+      _goreDummy.scale.setScalar(b.life > 0 ? 0.55 + 0.45 * (b.life / b.max) : 0);
+      _goreDummy.updateMatrix();
+      bloodMesh.setMatrixAt(i, _goreDummy.matrix);
+    }
+    bloodMesh.instanceMatrix.needsUpdate = true;
+    bloodActive = active;
+  }
+
   if (G.explosions) {
     for (let i = G.explosions.length - 1; i >= 0; i--) {
       const e = G.explosions[i];

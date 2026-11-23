@@ -193,6 +193,7 @@ function fireBurst(heli, p) {
       by + (Math.random() - 0.5) * SPREAD,
       bz + (Math.random() - 0.5) * SPREAD * 2,
       8, 120, false,
+      heli,
     );
   }
 }

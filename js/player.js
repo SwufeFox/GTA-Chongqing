@@ -25,7 +25,56 @@ export const WEAPONS = {
   smg:     { name: '冲锋枪',   dmg: 16, rate: 0.075, range: 48, spread: 0.075, auto: true,  ammo: 'smg', sfx: 'shot_smg' },
   shotgun: { name: '霰弹枪',   dmg: 12, rate: 0.85, range: 26,  spread: 0.16, auto: false, ammo: 'shotgun', sfx: 'shot' },
   rifle:   { name: '步枪',     dmg: 22, rate: 0.11, range: 70,  spread: 0.045, auto: true, ammo: 'rifle', sfx: 'shot_smg' },
+  sniper:  { name: '狙击枪',   dmg: 85, rate: 1.2,  range: 200, spread: 0,     auto: false, ammo: 'sniper', sfx: 'shot' },
 };
+
+/* ---------- 翻滚（Ctrl）：4 米闪避，前 0.25 秒走 80% ---------- */
+export const ROLL_DURATION = 0.42;
+export const ROLL_COOLDOWN = 1.1;
+const ROLL_DISTANCE = 4.0;
+const ROLL_FAST_T = 0.25;
+const ROLL_FAST_SHARE = 0.8;
+
+/** 翻滚累计位移（米）：0.25 秒走完 3.2 米，剩下的 0.8 米二次减速 */
+export function rollDistanceAt(t) {
+  if (!(t > 0)) return 0;
+  if (t <= ROLL_FAST_T) return (t / ROLL_FAST_T) * (ROLL_DISTANCE * ROLL_FAST_SHARE);
+  const k = Math.min(1, (t - ROLL_FAST_T) / (ROLL_DURATION - ROLL_FAST_T));
+  return ROLL_DISTANCE * ROLL_FAST_SHARE + ROLL_DISTANCE * (1 - ROLL_FAST_SHARE) * (1 - (1 - k) * (1 - k));
+}
+
+/**
+ * 开始翻滚。已在车上 / 正在翻滚 / 冷却中 → 忽略（返回 false）。
+ * @param {object} p  玩家
+ * @param {number} dx 方向 X（未归一化）
+ * @param {number} dz 方向 Z（未归一化）
+ */
+export function startRoll(p, dx, dz) {
+  if (!p || p.inVehicle || p.roll || (p.rollCd || 0) > 0) return false;
+  const len = Math.hypot(dx, dz);
+  const nx = len > 1e-6 ? dx / len : Math.sin(p.angle || 0);
+  const nz = len > 1e-6 ? dz / len : Math.cos(p.angle || 0);
+  p.roll = { t: 0, dur: ROLL_DURATION, dirX: nx, dirZ: nz };
+  p.rollCd = ROLL_COOLDOWN;
+  p.angle = Math.atan2(nx, nz);
+  return true;
+}
+
+/**
+ * 推进翻滚计时，返回这一步应该位移的距离（米）。翻滚结束时清空 p.roll。
+ * 位移本身由调用方（updatePlayer / 测试）带碰撞地应用。
+ */
+export function stepRoll(p, dt) {
+  if (!p || !p.roll) return 0;
+  const r = p.roll;
+  const t0 = r.t;
+  const t1 = Math.min(r.dur, t0 + dt);
+  const d = rollDistanceAt(t1) - rollDistanceAt(t0);
+  r.t = t1;
+  p.rollVisual = t1 / r.dur;
+  if (t1 >= r.dur) p.roll = null;
+  return d;
+}
 
 export function createPlayer() {
   const group = new THREE.Group();
@@ -468,7 +517,24 @@ export function createPlayer() {
   rifleModel.scale.set(1, 1, 1.35);
   rifleModel.visible = false;
 
-  gun.add(pistolModel, smgModel, shotgunModel, rifleModel);
+  // 狙击枪：更长的枪身 + 一个简易瞄准镜（共享冲锋枪几何，不加新材质）
+  const sniperModel = smgModel.clone();
+  sniperModel.scale.set(1, 1, 1.6);
+  {
+    const scope = new THREE.Mesh(new THREE.CylinderGeometry(0.020, 0.024, 0.14, 10), matGunDark);
+    scope.rotation.x = Math.PI / 2;
+    scope.position.set(0, 0.086, 0.04);
+    const lens = new THREE.Mesh(new THREE.BoxGeometry(0.020, 0.020, 0.012), matOptic);
+    lens.position.set(0, 0.086, 0.115);
+    const mountA = new THREE.Mesh(new THREE.BoxGeometry(0.018, 0.030, 0.020), matGunSteel);
+    mountA.position.set(0, 0.058, -0.01);
+    const mountB = new THREE.Mesh(new THREE.BoxGeometry(0.018, 0.030, 0.020), matGunSteel);
+    mountB.position.set(0, 0.058, 0.09);
+    sniperModel.add(scope, lens, mountA, mountB);
+  }
+  sniperModel.visible = false;
+
+  gun.add(pistolModel, smgModel, shotgunModel, rifleModel, sniperModel);
   gun.position.set(0, -0.30, 0.05);
   gun.rotation.x = Math.PI / 2;
   gun.visible = false;
@@ -518,7 +584,7 @@ export function createPlayer() {
     torso: staticMesh(mJacket), head: staticMesh(mSkin),
     hair: staticMesh(mHair), hairBack: staticMesh(mHair),
     arms, legs, gun,
-    gunModels: { pistol: pistolModel, smg: smgModel, shotgun: shotgunModel, rifle: rifleModel },
+    gunModels: { pistol: pistolModel, smg: smgModel, shotgun: shotgunModel, rifle: rifleModel, sniper: sniperModel },
     muzzleFlash, ring,
     x: 0, z: 0, y: 0,
     vx: 0, vz: 0, vy: 0,
@@ -544,6 +610,9 @@ export function createPlayer() {
     punchTimer: 0,
     stepDist: 0,        // 步行累计距离：跨过 0.42 米放一次脚步
     lastDamageAt: -99,
+    roll: null,         // { t, dur, dirX, dirZ }：翻滚进行中
+    rollCd: 0,
+    rollVisual: 0,
   };
 
   group.userData.player = p;
@@ -633,6 +702,7 @@ function computeCrosshairTarget(ray, maxRange = 180) {
 export function updatePlayer(p, dt, input, camera, canvas, ctx) {
   p.fireCooldown = Math.max(0, p.fireCooldown - dt);
   p.hurtCooldown = Math.max(0, p.hurtCooldown - dt);
+  p.rollCd = Math.max(0, (p.rollCd || 0) - dt);
   p.punchTimer = Math.max(0, (p.punchTimer || 0) - dt);
   p.aimHoldTimer = Math.max(0, (p.aimHoldTimer || 0) - dt);
   p.muzzleFlashTimer = Math.max(0, (p.muzzleFlashTimer || 0) - dt);
@@ -719,9 +789,33 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
   const sprint = input.down('ShiftLeft', 'ShiftRight') && !ads;
   const moving = (axis.x !== 0 || axis.y !== 0);
 
+  /* Ctrl 翻滚：按当前移动方向起身；站定时朝面朝方向。
+     冷却 1.1 秒，翻滚期间不再是普通移动。 */
+  let rolling = !!p.roll;
+  if (!rolling && input.hit('ControlLeft')) {
+    let rdx, rdz;
+    if (moving) {
+      camera.getWorldDirection(_camFwd);
+      _camFwd.y = 0;
+      if (_camFwd.lengthSq() > 1e-6) _camFwd.normalize();
+      else _camFwd.set(0, 0, -1);
+      _camRight.set(-_camFwd.z, 0, _camFwd.x);
+      rdx = _camFwd.x * (-axis.y) + _camRight.x * axis.x;
+      rdz = _camFwd.z * (-axis.y) + _camRight.z * axis.x;
+    } else {
+      rdx = Math.sin(p.angle);
+      rdz = Math.cos(p.angle);
+    }
+    if (startRoll(p, rdx, rdz)) {
+      p.stepDist = 0;
+      p.rollVisual = 0;
+      rolling = true;
+    }
+  }
+
   // 期望移动速度：基于相机朝向在 XZ 平面的投影，杜绝越肩/贴墙斜向漂移
   let targetVx = 0, targetVz = 0;
-  if (moving) {
+  if (moving && !rolling) {
     camera.getWorldDirection(_camFwd);
     _camFwd.y = 0;
     if (_camFwd.lengthSq() > 1e-6) _camFwd.normalize();
@@ -760,7 +854,7 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
   // 跳跃（含 0.10s 土狼时间，台阶边缘起跳不吞输入）
   if (p.grounded) p.coyoteTimer = 0.10;
   else p.coyoteTimer = Math.max(0, (p.coyoteTimer || 0) - dt);
-  if (input.hit('Space') && (p.grounded || p.coyoteTimer > 0)) {
+  if (input.hit('Space') && !rolling && (p.grounded || p.coyoteTimer > 0)) {
     p.vy = 6.6;
     p.grounded = false;
     p.coyoteTimer = 0;
@@ -778,13 +872,30 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
     if (rise < -0.35 - stepLen * MAX_SLOPE) return false;
     return true;
   };
-  const nextX = p.x + p.vx * dt;
-  if (canStepTo(nextX, p.z)) p.x = nextX;
-  else p.vx *= 0.2;
+  if (rolling) {
+    /* 翻滚位移优先于 WASD：只按 isDrivable 挡水/出界，建筑推挤交给下面的 resolveCollisions */
+    const r = p.roll;
+    if (r) {
+      const dist = stepRoll(p, dt);
+      const nx = p.x + r.dirX * dist;
+      const nz = p.z + r.dirZ * dist;
+      const tc = worldToCell(nx, nz);
+      if (isDrivable(tc.cx, tc.cy)) {
+        p.x = nx;
+        p.z = nz;
+      }
+      p.vx = (r.dirX * dist) / Math.max(1e-5, dt);
+      p.vz = (r.dirZ * dist) / Math.max(1e-5, dt);
+    }
+  } else {
+    const nextX = p.x + p.vx * dt;
+    if (canStepTo(nextX, p.z)) p.x = nextX;
+    else p.vx *= 0.2;
 
-  const nextZ = p.z + p.vz * dt;
-  if (canStepTo(p.x, nextZ)) p.z = nextZ;
-  else p.vz *= 0.2;
+    const nextZ = p.z + p.vz * dt;
+    if (canStepTo(p.x, nextZ)) p.z = nextZ;
+    else p.vz *= 0.2;
+  }
 
   // 先车（OBB 推出）再建筑/街景碰撞盒，并清理撞墙法向速度避免贴墙抖动
   if (G.vehicles) {
@@ -859,7 +970,7 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
   }
 
   /* 脚步：按「走过的距离」而不是动画相位触发，站定 / 滑行时不会连响 */
-  if (p.grounded && !p.inVehicle && p.speed > 0.12) {
+  if (p.grounded && !p.inVehicle && !rolling && p.speed > 0.12) {
     p.stepDist = (p.stepDist || 0) + p.speed * dt;
     if (p.stepDist >= 0.42) {
       p.stepDist -= 0.42;
@@ -974,8 +1085,15 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
   p.obj.position.x = prevX + (p.x - prevX) * alpha;
   p.obj.position.z = prevZ + (p.z - prevZ) * alpha;
   p.obj.rotation.y = prevAngle + angleDiff(p.angle, prevAngle) * alpha;
-  // 身体始终直立地面，仅冲刺时极微前倾（不再随山坡仰倒）
-  p.obj.rotation.x = damp(p.obj.rotation.x, (sprint && moving && p.grounded && !aiming) ? 0.08 : 0, 10, dt);
+  // 身体始终直立地面，仅冲刺时极微前倾；翻滚时绕本地 X 轴整圈翻转
+  if (rolling) {
+    const rp = p.roll ? p.roll.t / p.roll.dur : 1;
+    p.obj.rotation.x = -Math.PI * 2 * rp;
+    p.rollVisual = rp;
+  } else {
+    p.obj.rotation.x = damp(p.obj.rotation.x, (sprint && moving && p.grounded && !aiming) ? 0.08 : 0, 10, dt);
+    p.rollVisual = 0;
+  }
   // 射击
   const w = WEAPONS[p.weapon];
   const wantFire = w.auto ? input.mouse.down : input.mouse.clicked;
@@ -997,6 +1115,7 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
   if (input.hit('Digit3')) setWeapon(p, 'smg');
   if (input.hit('Digit4')) setWeapon(p, 'shotgun');
   if (input.hit('Digit5')) setWeapon(p, 'rifle');
+  if (input.hit('Digit6')) setWeapon(p, 'sniper');
   if (input.hit('KeyR')) {
     // 捡起最近的武器/弹药
     if (ctx.onReloadRequest) ctx.onReloadRequest(p);
@@ -1018,12 +1137,13 @@ export function setWeapon(p, name) {
   if (p.muzzleFlash) {
     p.muzzleFlash.position.z = name === 'shotgun' ? 0.56
       : name === 'rifle' ? 0.42
+      : name === 'sniper' ? 0.52
       : name === 'smg' ? 0.34 : 0.19;
   }
 }
 
 /** 开火：生成子弹或近战判定 */
-function fire(p, ray, w, ctx) {
+export function fire(p, ray, w, ctx) {
   const py = p.y ?? terrainHeightAt(p.x, p.z);
   const dir = ray.ray.direction.clone();
 
@@ -1109,6 +1229,8 @@ export function updateDriveBy(p, input, camera, canvas, ctx) {
  */
 export function damagePlayer(p, amount, ctx, src) {
   if (!p.alive) return;
+  /* 翻滚无敌帧：整个 0.42 秒里任何伤害都不结算（子弹、爆炸、撞车都一样） */
+  if (p.roll) return;
   const ignoreCd = src === 'blast' || src === 'crash';
   if (!ignoreCd && p.hurtCooldown > 0) return;
   p.hurtCooldown = 0.06;
@@ -1125,6 +1247,7 @@ export function damagePlayer(p, amount, ctx, src) {
   p.lastDamageAt = G.time;
   p.lastHit = { x: ctx?.hitX ?? p.x, z: ctx?.hitZ ?? p.z, at: G.time };
 
+  G.bloodBurst?.(p.x, (p.y ?? 0) + 1.15, p.z, 4);
   if (ctx?.audio) ctx.audio.sfx('hurt');
   if (p.health <= 0) {
     p.health = 0;
@@ -1144,6 +1267,9 @@ export function revivePlayer(p, x, z) {
   p.punchTimer = 0;
   p.aimHoldTimer = 0;
   p.hurtCooldown = 0;
+  p.roll = null;
+  p.rollCd = 0;
+  p.rollVisual = 0;
   p.obj.visible = true;
   p.health = 100;
   p.armor = 0;

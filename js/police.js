@@ -433,7 +433,7 @@ function shootAtPlayer(car, player, dmg) {
   dir.x /= dl; dir.y /= dl; dir.z /= dl;
 
   import('./combat.js').then((m) => {
-    m.spawnBullet(from.x, from.y, from.z, dir.x, dir.y, dir.z, dmg, 60, false);
+    m.spawnBullet(from.x, from.y, from.z, dir.x, dir.y, dir.z, dmg, 60, false, car);
   });
 }
 

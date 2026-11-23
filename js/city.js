@@ -10,6 +10,7 @@
 import * as THREE from '../vendor/three.module.js';
 import { MAP_W, MAP_H, CELL, DISTRICTS, LANDMARKS, START_CELL, cellToWorld } from './mapdata.js';
 import { DAY, DUSK, NIGHT, BLOOM, EXPOSURE, NEON_SHARE, WINDOW_NIGHT, LAMP } from './art/palette.js';
+import { ASPHALT_HALF } from './world/streets.js';
 
 // 静态网格按世界格分块，兼顾视锥裁剪和绘制次数。
 const CHUNK_CELLS = 30;
@@ -2663,38 +2664,60 @@ export function buildCity(scene, map, opts = {}) {
             // （非道路格的人行道已并入道路格的铺装里，这里不再重复铺）
 
             // 岸壁与吊脚楼支柱：临水且地势较高的陆地格
-            /* 道路格本身不立岸堤：路格也是 CELL_LAND，临水时这段代码会沿格边
-               立一道 30 m × 1.4 m 的岸堤，并压一个同尺寸碰撞盒。而路格边上就是
-               车道 —— 实测九龙坡沿江那排 (39/43/46/48, 72) 的岸堤碰撞盒正压在
-               车道中线上。人行道铺装已经有路缘，路面不需要再来一道混凝土堤。 */
-            const dirs = isRoad(cx, cy) ? [] : [[-1, 0, 0, -CELL / 2], [1, 0, 0, CELL / 2], [0, -1, -CELL / 2, 0], [0, 1, CELL / 2, 0]];
+            /* dir 表：dx/dy 是网格方向，ox/oz 是「该侧格边」在世界坐标里的偏移。
+               以前这张表把 X 向的偏移配到了 Z 向的邻居上（西邻→北边、北邻→东边），
+               于是整排崖面和岸堤绕格子转了 90°：**真正临水的那条边上既没有崖面
+               也没有岸堤**（从滨江路看过去是路肩下面一段空洞），而岸堤却横在
+               别的边上、有时正压在车道里（实测九龙坡沿江 (39/43/46/48, 72)）。
+               现在按方向对齐；崖面与倒影无条件生成，只有岸堤在滨江路上外移。 */
+            const dirs = [
+                { dx: -1, dy: 0, ox: -CELL / 2, oz: 0, horiz: false },   // 西：边线沿 z 走
+                { dx: 1, dy: 0, ox: CELL / 2, oz: 0, horiz: false },     // 东
+                { dx: 0, dy: -1, ox: 0, oz: -CELL / 2, horiz: true },    // 北：边线沿 x 走
+                { dx: 0, dy: 1, ox: 0, oz: CELL / 2, horiz: true },      // 南
+            ];
+            const roadCell = isRoad(cx, cy);
             for (const dir of dirs) {
-                const nx = cx + dir[0];
-                const ny = cy + dir[1];
+                const nx = cx + dir.dx;
+                const ny = cy + dir.dy;
                 if (!isWater(nx, ny)) continue;
                 if (isBridge(nx, ny)) continue;    // 留出桥口
-                const horiz = dir[1] === 0;
-                const lx = wc + dir[2];
-                const lz = zc + dir[3];
+                /* 路从水上过（堤道 / 高架）：邻格地形是水、但路面压在水上。
+                   这种格子不能立岸堤 —— 堤会横在自家车道上（实测 4 条车道）；
+                   崖面照旧，岸壁必须连续。 */
+                const horiz = dir.horiz;
+                const lx = wc + dir.ox;
+                const lz = zc + dir.oz;
                 const sx = horiz ? CELL : 1.4;
                 const sz = horiz ? 1.4 : CELL;
                 // 岸边地形高度（格边处）
                 const edgeA = horiz ? hAtWorld(lx - CELL / 2, lz) : hAtWorld(lx, lz - CELL / 2);
                 const edgeB = horiz ? hAtWorld(lx + CELL / 2, lz) : hAtWorld(lx, lz + CELL / 2);
                 const edgeY = (edgeA + edgeB) / 2;
-                // 岸堤：防止玩家走进水里
-                pushChunked(seawallGeos, boxGeo(sx, 0.55, sz, lx, edgeY + 0.27, lz, '#9a9a92'));
-                colliders.push({
-                    x: lx, z: lz,
-                    hw: horiz ? CELL / 2 : 0.7,
-                    hd: horiz ? 0.7 : CELL / 2,
-                    h: edgeY + 0.55,
-                });
-                // 崖面：江岸的竖直石壁，从水面下沿到岸顶
+                /* 岸堤：防止玩家走进水里。滨江路上再往水面方向外移 1.2 m，
+                   并保证碰撞盒内侧面离道路中线（= 格心）≥ ASPHALT_HALF + 0.8；
+                   实在挤不下就只留崖面 —— 崖面永远不能省。 */
+                const wx = lx + dir.dx * (roadCell ? 1.2 : 0);
+                const wz = lz + dir.dy * (roadCell ? 1.2 : 0);
+                let wallOk = !isRoad(nx, ny);
+                if (wallOk && roadCell) {
+                    const inner = Math.abs(horiz ? (wz - zc) : (wx - wc)) - 0.7;
+                    if (inner < ASPHALT_HALF + 0.8) wallOk = false;
+                }
+                if (wallOk) {
+                    pushChunked(seawallGeos, boxGeo(sx, 0.55, sz, wx, edgeY + 0.27, wz, '#9a9a92'));
+                    colliders.push({
+                        x: wx, z: wz,
+                        hw: horiz ? CELL / 2 : 0.7,
+                        hd: horiz ? 0.7 : CELL / 2,
+                        h: edgeY + 0.55,
+                    });
+                }
+                // 崖面：江岸的竖直石壁，从水面下沿到岸顶（无条件，路面也一样）
                 if (horiz) {
-                    cliffPatch(cliffBuf, lx - CELL / 2, lz, lx + CELL / 2, lz, WATER_Y - 2.5, edgeA, edgeB, cliffCol, [dir[0], 0]);
+                    cliffPatch(cliffBuf, lx - CELL / 2, lz, lx + CELL / 2, lz, WATER_Y - 2.5, edgeA, edgeB, cliffCol, [dir.dx, 0]);
                 } else {
-                    cliffPatch(cliffBuf, lx, lz - CELL / 2, lx, lz + CELL / 2, WATER_Y - 2.5, edgeA, edgeB, cliffCol, [0, dir[1]]);
+                    cliffPatch(cliffBuf, lx, lz - CELL / 2, lx, lz + CELL / 2, WATER_Y - 2.5, edgeA, edgeB, cliffCol, [0, dir.dy]);
                 }
                 // 吊脚楼 / 高架支柱：只在落差不大时用细柱撑，
                 // 落差大的地方靠崖壁表现（否则会出现几十米高的细柱，像骨架）
@@ -2708,14 +2731,14 @@ export function buildCity(scene, map, opts = {}) {
                     pushChunked(propGeos, boxGeo(CELL - 4, 0.5, CELL - 4, wc, edgeY - 0.35, zc, '#4e525a'));
                 } else if (cellHeight >= 14) {
                     // 高落差：加一道竖直崖面，从水面下沿一直拉到岸顶
-                    cliffPatch(cliffBuf, lx - CELL / 2, lz, lx + CELL / 2, lz, WATER_Y - 2.5, edgeA, edgeB, cliffCol, [dir[0], 0]);
-                    cliffPatch(cliffBuf, lx, lz - CELL / 2, lx, lz + CELL / 2, WATER_Y - 2.5, edgeA, edgeB, cliffCol, [0, dir[1]]);
+                    cliffPatch(cliffBuf, lx - CELL / 2, lz, lx + CELL / 2, lz, WATER_Y - 2.5, edgeA, edgeB, cliffCol, [dir.dx, 0]);
+                    cliffPatch(cliffBuf, lx, lz - CELL / 2, lx, lz + CELL / 2, WATER_Y - 2.5, edgeA, edgeB, cliffCol, [0, dir.dy]);
                 }
                 // 岸上霓虹在江面的倒影带（加色混合，贴在水面上）
                 if (d) {
                     const nCol = new THREE.Color(d.neon);
                     reflectGeos.push(quadGeo(CELL * 0.9, CELL * 0.9,
-                        lx + dir[0] * (CELL / 2), -0.45, lz + dir[1] * (CELL / 2), nCol.getHex()));
+                        lx + dir.dx * (CELL / 2), -0.45, lz + dir.dy * (CELL / 2), nCol.getHex()));
                 }
             }
         }

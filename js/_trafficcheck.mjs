@@ -226,6 +226,82 @@ if (process.env.DEBUG_BAD) {
 }
 
 /* ---- 判定 ---- */
+/* ============================================================
+   民用 AI 的「离车道」验收（parked 玩家版）
+   ------------------------------------------------------------
+   上面的主循环让玩家沿正弦轨迹扫街，车流几乎总在路段中段，量不到路口。
+   线上真正的失败配置是「玩家停在路口附近」：车在路口里换段、掉头。
+   这一段用同一套 updateVehicle 重跑 30 s，玩家钉在节点上，
+   并且只统计民用 AI（driver==='ai' 且非警车 / 路障 / 任务车）。
+   额外要求：trip 不许长期为 null（那等于「车不知道该去哪，就这么滑」）。
+   ============================================================ */
+async function measureCivilianJunction(seconds = 30) {
+  const node = G.roadnet.nodes.find((n) => n.deg === 4) || G.roadnet.nodes[0];
+  const saved = { x: G.player.x, z: G.player.z };
+  G.player.x = node.x;
+  G.player.z = node.z;
+  /* 先把现役车流清掉，按玩家新位置重新生成 —— 否则测到的全是上一段留下的车 */
+  for (let i = G.vehicles.length - 1; i >= 0; i--) vehicles.removeVehicle(G.vehicles[i]);
+  for (let i = 0; i < 40; i++) vehicles.spawnTraffic(28);
+
+  const isCivilian = (v) => v.driver === 'ai' && !v.destroyed && !v.isPolice && !v.roadblock
+    && !v.isFleeing && !v.isTailing && !v.isTarget && !v.isCriminal && !v.escort;
+
+  const nSteps = Math.round(seconds * 60);
+  let max = 0, frames = 0, overFrames = 0, nullTripFrames = 0, spurFrames = 0;
+  let speedSum = 0;
+  const spurCars = new Set();
+  const worst = new Map();
+  /* 「车真的在动」的自检：起点位置，最后统计有多少辆挪了 5 m 以上。
+     没有这一步，0.00 m 的读数可能只是「车都没跑」。 */
+  const startPos = new Map();
+  for (const v of G.vehicles) if (isCivilian(v)) startPos.set(v, [v.x, v.z]);
+  for (let s = 0; s < nSteps; s++) {
+    G.time += DT;
+    for (const v of G.vehicles) { if (!v.destroyed) vehicles.updateVehicle(v, DT, null); }
+    vehicles.resolveVehicleCollisions();
+    if (s % 6 === 0) { vehicles.despawnFarVehicles(); vehicles.spawnTraffic(28); }
+    for (const v of G.vehicles) {
+      if (!isCivilian(v)) continue;
+      const d = G.roadnet.laneDistance(v.x, v.z);
+      frames++;
+      speedSum += Math.abs(v.speed);
+      if (d > 1.2) overFrames++;
+      if (!v.trip) nullTripFrames++;
+      if (v.lane && v.lane.spur) { spurFrames++; spurCars.add(v); }
+      if (d > max) max = d;
+      if (d > 1.2) {
+        const l = v.lane;
+        const k = !l ? 'nullLane' : l.isLink ? (l.uTurn ? 'uTurnLink' : 'link') : l.spur ? 'spurLane' : 'lane';
+        const cur = worst.get(k);
+        if (!cur || d > cur.dev) worst.set(k, { dev: d, type: v.type });
+      }
+    }
+  }
+  let movedCars = 0;
+  for (const [v, p0] of startPos) {
+    if (!G.vehicles.includes(v) || v.destroyed) continue;
+    if (Math.hypot(v.x - p0[0], v.z - p0[1]) > 5) movedCars++;
+  }
+  G.player.x = saved.x;
+  G.player.z = saved.z;
+  return {
+    seconds, max: +max.toFixed(2), max4: +max.toFixed(4),
+    frames, overFrames, overShare: +(overFrames / Math.max(1, frames) * 100).toFixed(3),
+    nullTripFrames, spurFrames, spurCars: spurCars.size,
+    movedCars, avgSpeed: +(speedSum / Math.max(1, frames)).toFixed(1),
+    worst: [...worst.entries()].map(([k, w]) => `${k}=${w.dev.toFixed(2)}(${w.type})`).join(' '),
+  };
+}
+
+const civil = await measureCivilianJunction(30);
+if (process.env.VERBOSE) {
+  console.log(`\n民用 AI @路口 ${civil.seconds}s：最大离车道 ${civil.max} m（${civil.max4} m）`
+    + `，>1.2 m 帧 ${civil.overFrames}/${civil.frames}（${civil.overShare}%）`
+    + `，trip 为 null 的帧 ${civil.nullTripFrames}，spur 车道帧 ${civil.spurFrames}（${civil.spurCars} 辆），行驶 ${civil.movedCars} 辆，均速 ${civil.avgSpeed} m/s`);
+  if (civil.worst) console.log('  按车道分类的最差值:', civil.worst);
+}
+
 const fails = [];
 if (ai.length < 20) fails.push(`AI 车只有 ${ai.length} 辆（期望 ≥20）`);
 /* 票面目标 <1.2 m（路段中线上）。实测：路段内几乎恒为 0.00，
@@ -242,8 +318,13 @@ if (offroadCars.length > 0) fails.push(`${offroadCars.length} 辆车驶出路面
 if (bldgCars.length > 0) fails.push(`${bldgCars.length} 辆车与建筑重叠`);
 if (avgSpeed < 5) fails.push(`平均速度只有 ${avgSpeed.toFixed(2)} m/s`);
 if (wheelMax > 0.031) fails.push(`车轮接地残差 ${wheelMax.toFixed(3)} m > 3 cm`);
+/* ---- 民用 AI @路口（线上真实失败配置）---- */
+if (civil.frames > 0) {
+  if (civil.max >= 1.2) fails.push(`民用 AI@路口 最大离车道 ${civil.max} m ≥ 1.2`);
+  if (civil.overShare >= 0.5) fails.push(`民用 AI@路口 >1.2 m 的帧占 ${civil.overShare}% ≥ 0.5%`);
+} else fails.push('民用 AI@路口 没有采到样本');
 
-const summary = `trafficcheck ${secs}s: ${ai.length} AI · dev ${maxDev.toFixed(2)}m · stuck20 ${stuck20} · offroad ${offroadCars.length} · bldg ${bldgCars.length} · wheel ${wheelMax.toFixed(3)}m · ${avgSpeed.toFixed(1)} m/s`;
+const summary = `trafficcheck ${secs}s: ${ai.length} AI · dev ${maxDev.toFixed(2)}m · stuck20 ${stuck20} · offroad ${offroadCars.length} · bldg ${bldgCars.length} · wheel ${wheelMax.toFixed(3)}m · ${avgSpeed.toFixed(1)} m/s · civ@junction max ${civil.max}m / ${civil.overShare}% >1.2m`;
 if (fails.length) {
   console.log(`\nFAIL ${summary}`);
   for (const f of fails) console.log(`  - ${f}`);

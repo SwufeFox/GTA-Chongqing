@@ -1955,8 +1955,27 @@ function adoptLane(v, net, excludeSelf = false) {
 }
 
 /**
+ * 从某条车道挑下一步的去向。
+ * allowFallback=false：只走「正常交通」的出口（不进退死胡同、不走掉头弧）；
+ * allowFallback=true：没得选时退而求其次 —— 掉头弧 / 死胡同车道都可以，
+ * 因为「停在路上不动」比「慢慢掉个头」更糟（实测车会在路段尽头漂出去）。
+ */
+function nextLaneOptions(net, cur, allowFallback) {
+  const out = [];
+  for (const o of net.laneNext[cur.id] || []) {
+    const target = o.isLink ? o.next : o;
+    if (!target || target.isLink) continue;
+    if (!allowFallback && (o.noTraffic || target.spur)) continue;
+    out.push({ lane: target, straight: Math.cos(angleDiff(target.angle, cur.angle)) });
+  }
+  return out;
+}
+
+/**
  * 规划下一段行程：从当前车道的出口出发，随机走 3–6 段。
  * 结果存进 v.trip = { route: [lane...], idx }。
+ * **只要能开出去就一定有行程**：`trip === null` 只允许出现在「连一条出口
+ * 车道都找不到」的极端情形，调用方必须当帧重投，不能就这么滑过路口。
  */
 function planTrip(v, net) {
   const from = v.lane;
@@ -1969,34 +1988,39 @@ function planTrip(v, net) {
     const uLink = (net.laneNext[from.id] || []).find((l) => l.isLink && l.uTurn);
     const uLane = uLink ? uLink.next
       : net.lanes.find((l) => l.seg === from.seg && l.dir !== from.dir);
-    if (!uLane) { v.trip = null; return; }
-    v.trip = { route: [uLane], idx: 0 };
+    v.trip = uLane ? { route: [uLane], idx: 0 } : null;
     return;
   }
-  /* ---- 断头路（1 度节点）：交通车不往里开 ----
-     死胡同尽头只有一条掉头连接段，半径 2.5 m —— 4.4 m 长的轿车根本转不过来，
-     实测掉头时被甩到 4~14 m 外，而「离车道多远」量到的正是这一段。真实交通
-     也不会没事开进死胡同再倒头：行程只在「从断头开出来」时才用得上这些车道。 */
   const want = 3 + Math.floor(rng() * 4);       // 3..6 段
   const route = [];
   let cur = from;
   for (let k = 0; k < want; k++) {
-    const options = net.laneNext[cur.id];
-    if (!options || !options.length) break;
-    // 偏好直行（cos 越大越可能），再加一点随机；死胡同与掉头弧一律不选
+    const options = nextLaneOptions(net, cur, false);
+    if (!options.length) break;
+    // 偏好直行（cos 越大越可能），再加一点随机
     let best = null, bestScore = -Infinity;
     for (const o of options) {
-      const target = o.isLink ? o.next : o;
-      if (!target || target.isLink) continue;
-      if (o.isLink && o.noTraffic) continue;
-      if (target.spur) continue;
-      const straight = Math.cos(angleDiff(target.angle, cur.angle));
-      const score = straight * 1.6 + rng() * 1.1;
-      if (score > bestScore) { bestScore = score; best = target; }
+      const score = o.straight * 1.6 + rng() * 1.1;
+      if (score > bestScore) { bestScore = score; best = o.lane; }
     }
     if (!best) break;
     route.push(best);
     cur = best;
+  }
+  /* 一段都排不出来（例如整条路口都只通向死胡同）：退到「随便能开出去的那条」。
+     单段行程是合法的 —— 最后一步允许是掉头，总比原地滑出车道强。 */
+  if (!route.length) {
+    const any = nextLaneOptions(net, from, true);
+    let best = null, bestScore = -Infinity;
+    for (const o of any) {
+      const score = o.straight * 1.6 + rng() * 1.1;
+      if (score > bestScore) { bestScore = score; best = o.lane; }
+    }
+    if (best) route.push(best);
+    else {
+      const uLane = net.lanes.find((l) => l.seg === from.seg && l.dir !== from.dir);
+      if (uLane) route.push(uLane);
+    }
   }
   v.trip = route.length ? { route, idx: 0 } : null;
 }
@@ -2010,15 +2034,27 @@ function advanceTrip(v, net) {
   const proj = net.laneProject(v.lane, v.x, v.z);
   const p = proj.t;
   const off = Math.abs(proj.off);
+  /* 死胡同车道的尽头只有一条掉头弧：车会顶着弯道口排队，永远吃不满到 98%
+     （实测卡在 p≈0.87、还开始倒车）。这类车道在 80% 就交棒，把最后 20%
+     留给掉头弧本身 —— 早点进弧，车才不会在尽头反复起步/倒车。 */
+  const endAt = v.lane.spur ? 0.8 : 0.98;
   /* 走到车道终点前 2%（30 m 车道上是 0.6 m；远处 AI 车按 0.25 s 降频更新，
      一步能走好几米，必须提前换段，否则会冲过出口再回来找路），
      或（被撞 / 堵车推到）退到起点之前 —— 两种情况都说明车已经不在自己的
      车道上，必须重新接管，否则它会一直照着一条过期的中线开车。 */
-  if (p < -0.02 || p > 0.98) {
+  if (p < -0.02 || p > endAt) {
     /* 让车真的开到车道尽头才换：降频的远处车一步能跨好几米，
        光看投影参数会提前把车「传送」到下一段上，误差会一段段累积。
        （只在「冲过出口」时这样卡；被撞到起点之前要允许它重投。） */
     if (p > 0.98 && p <= 1.1 && distToPoint(v.x, v.z, v.lane.bx, v.lane.bz) > 2.0) return v.lane;
+    /* 死胡同车道的唯一出路就是尽头那条掉头弧：这里不设「必须开到端点 2.5 m
+       内」的护栏 —— 那个护栏是防「连接段↔出口车道」空转的，而掉头弧的起点
+       就是本条车道的终点，车本来就该沿这条车道一直开到那里。设了护栏车会
+       在 p≈0.88 反复起步/倒车（实测 40 s 都出不去）。 */
+    if (v.lane.spur) {
+      const uLink = (net.laneNext[v.lane.id] || []).find((l) => l.isLink && l.uTurn);
+      if (uLink) { v.lane = uLink; v.trip = { route: [uLink.next], idx: 0 }; return uLink; }
+    }
     if (v.lane.isLink && v.lane.next) {
       /* 连接段的末点就是出口车道的起点，走完就接上。 */
       const nxt = v.lane.next;
@@ -2053,6 +2089,8 @@ function advanceTrip(v, net) {
     /* 换不过去也不要把车横着挪到邻居车道上：只要还在本车道附近，
        就继续沿它开到出口，下一次再换。真走丢了（>3.5 m）才重投。 */
     if (p <= 1.15 && off <= 3.5 && nextLane) return v.lane;
+    /* 没有下一条（行程吃光了）就当场重投：宁可慢一秒，也不能照着一条
+       已经开完的中线继续滑（这是「路段尽头漂出车道」的直接来源）。 */
     return adoptLane(v, net, true) ? v.lane : null;
   }
   /* 偏离车道中线太远（被挤出去 / 卡在路口）：只有「确实有更近的车道」才重投。
@@ -2172,6 +2210,18 @@ function aiControl(v, dt, ctx) {
     v.aiTimer = 0.12;
     advanceTrip(v, net);
   }
+  /* 没有行程 = 不许「就这么开着」。以前 trip 为 null 时 aiControl 照常按
+     旧车道中线继续开，车会在路段尽头、路口里一路漂出去（实测这是 4061/4207
+     帧越界的主要来源）。这里当帧兜底：先按航向重投最近的非死胡同车道，
+     投不上就走掉头弧，再不行就刹停等下一帧 —— trip === null 只允许存在一帧。 */
+  if (!v.trip) {
+    if (v.lane) planTrip(v, net);
+    if (!v.trip && (!adoptLane(v, net, true) || !v.trip)) {
+      const uLink = v.lane ? (net.laneNext[v.lane.id] || []).find((l) => l.isLink && l.uTurn) : null;
+      if (uLink) { v.lane = uLink; v.trip = { route: [uLink.next], idx: 0 }; }
+      else { v.throttle = 0; v.brake = 0.6; v.steer = 0; return; }
+    }
+  }
   if (!v.lane) { v.throttle = 0; v.steer = 0; return; }
 
   // 护送目标车到达终点后停稳等玩家汇合，不冲过头
@@ -2205,11 +2255,11 @@ function aiControl(v, dt, ctx) {
     ? null
     : (net.laneNext[lane.id] || []).find((l) => l.isLink && l.next === nextLane);
   /* 弧线上的前视距离必须随半径缩：纯追踪的弦向偏差是「前视弧长 / 2R」，
-     2.5 m 半径上取 3.5 m 前视要 40° 的航向差，方向盘直接打满、车切进弯内
-     （实测掉头出弯时 off 到 2 m）。取 0.6×R（≈ 20° 需求）车才跟得住弧。 */
+     2.5 m 半径上取 3.5 m 前视要 40° 的航向差，方向盘直接打满、车切进弯内。
+     取 0.45×R（≈ 13° 需求）车才跟得住弧；剩下的靠下面的横向回正补。 */
   let lookUse;
   if (lane.isLink && Number.isFinite(lane.radius)) {
-    lookUse = clamp(lane.radius * 0.6, 1.2, 4);
+    lookUse = clamp(lane.radius * 0.45, 1.0, 3);
   } else {
     lookUse = Math.min(look, Math.max(1, remain));
   }
@@ -2220,11 +2270,19 @@ function aiControl(v, dt, ctx) {
      方向」混进目标角（否则前视点几乎在正侧方，方向盘打满、车原地画圈），
      再叠一项小的横向回正。三项一起才稳：只留航向差时车会在弯里甩出去
      （实测最大 5.7 m），只留前两项时又会贴着外缘不回来。 */
+  /* 两个转向项的符号约定（一次说清，别再互相抵消）：
+     · 角度增大 = 朝右侧转（航向 +x 时右向量 = (0,1) = +z，正是角度增大的方向）；
+     · `diff = want − v.angle`：前视点在车头右侧 → 正 → 该右转 → steer 取正，✓
+     · `proj.off`：右正左负 → 车在车道右侧时该左转 → 取负，±号也 ✓
+     但两项量级相近时会互相抵消（实测 off=2.92 m 时 +0.265 与 −0.263 恰好抵消，
+     方向盘停在 0，车歪着直行）。所以：横向项加死区（小偏差一律不介入，交给
+     航向项），并把航向混合权重压低 —— 大偏差时让「指回车道的方位角」说了算。 */
   const aimAngle = Math.atan2(aimZ - v.z, aimX - v.x);
-  const headingMix = lane.isLink ? 0 : clamp(Math.abs(proj.off) / 5, 0, 0.7);
+  const headingMix = lane.isLink ? 0 : clamp(Math.abs(proj.off) / 6, 0, 0.5);
   const want = aimAngle + angleDiff(Math.atan2(uz, ux), aimAngle) * headingMix;
   const diff = angleDiff(want, v.angle);
-  const correction = clamp(-proj.off * 0.09, -0.45, 0.45);
+  const crossTrack = Math.abs(proj.off) < 0.15 ? 0 : proj.off;
+  const correction = clamp(-crossTrack * 0.09, -0.45, 0.45);
   /* 倒车时物理侧会把转向取反（dirSign = -1），所以 AI 也要跟着取反，
      否则它会朝错误的方向修正，一路打着方向盘原地画圈。 */
   const steerSign = v.speed < -0.15 ? -1 : 1;

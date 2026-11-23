@@ -336,6 +336,7 @@ function shoveTest(seconds = 12) {
       if (d > 26 || d < 0.05) continue;
       if ((dx * c + dz * s) / d < 0.5) continue;
       if (Math.abs(-dx * s + dz * c) > 3.4) continue;
+      if (Math.cos(o.angle) * c + Math.sin(o.angle) * s < 0.5) continue;
       const g = d - (v.len + o.len) * 0.5;
       if (g < best) best = g;
     }
@@ -427,7 +428,8 @@ function shoveTest(seconds = 12) {
       r.lastSpd = Math.abs(v.speed);
       if (Math.hypot(v.x - r.x0, v.z - r.z0) >= 2) r.moved = true;
       if (Math.abs(v.speed) < 0.6) r.still += DT; else r.still = 0;
-      r.space = spaceAhead(v);
+      /* 「不堵箱」有意让车停在停止线后：那不是死锁 */
+      r.space = spaceAhead(v) && !v.boxBlocked;
       if (v.creepOn && !r.wasCreeping) { creepEngaged++; r.wasCreeping = true; }
       if (!v.creepOn) r.wasCreeping = false;
     }
@@ -450,6 +452,85 @@ const shove = shoveTest(12);
 if (process.env.VERBOSE) {
   console.log(`\n挤偏回正 ${shove.shoved} 辆：回正 ${shove.recovered} 辆，最终最大 |off| ${shove.maxFinal} m，`
     + `最长连续静止 ${shove.worstStill}s，仍有空间却停着 ${shove.deadlocked} 辆，蠕行触发 ${shove.creepEngaged} 次`);
+}
+
+/* ============================================================
+   路口「不堵箱」：出口被占时不许开进路口
+   ------------------------------------------------------------
+   线上最严重的那类偏差（2.49 m）不是「跟不住线」，而是车开进了路口、
+   出口却被堵住，于是横在箱子里被挤到 laneT<0（投影钳在端点，读数虚高）。
+   这里直接构造这个场面：挑一条 90° 转弯的进口车道，在出口车道头段放一辆
+   永久静止车，再在进口车道排一列车。检查：
+     (a) 队列不会开进箱子里（入口车进入连接段、且出口头段被占 = 堵箱）；
+     (b) 该规则确实生效过（boxHeld > 0），否则这个场景没测到东西。
+   断言用「无规则时会失败」来验证 —— 见提交说明里的 with/without 两组读数。
+   ============================================================ */
+function boxTest(seconds = 20) {
+  const net = G.roadnet;
+  let pick = null;
+  for (const lane of net.lanes) {
+    if (lane.isLink || lane.spur || lane.length < 50) continue;
+    const lk = (net.laneNext[lane.id] || []).find(
+      (l) => l.isLink && !l.uTurn && l.radius < 10 && l.next && !l.next.spur && l.next.length > 50);
+    if (lk) { pick = { appr: lane, exit: lk.next }; break; }
+  }
+  if (!pick) return { skip: true };
+
+  const ex = pick.exit, ap = pick.appr;
+  const ux = (ex.bx - ex.ax) / ex.length, uz = (ex.bz - ex.az) / ex.length;
+  G.player.x = ap.ax;
+  G.player.z = ap.az;
+  for (let i = G.vehicles.length - 1; i >= 0; i--) vehicles.removeVehicle(G.vehicles[i]);
+  G.time = 0;
+
+  /* 出口车道头段：一辆永久静止车（等于「出口堵死」） */
+  const block = vehicles.createVehicle('sedan', ex.ax + ux * 4, ex.az + uz * 4, ex.angle, { driver: 'ai' });
+  G.vehicles.push(block);
+  block.lane = ex; block.speed = 0; block.vx = 0; block.vz = 0; block.parked = true;
+
+  /* 进口车道：一列车，一路排到停止线前 */
+  const queued = [];
+  for (let k = 0; k < 6; k++) {
+    const d = ap.length - 3 - k * 7;
+    const v = vehicles.createVehicle('sedan',
+      ap.ax + ((ap.bx - ap.ax) / ap.length) * d,
+      ap.az + ((ap.bz - ap.az) / ap.length) * d,
+      ap.angle, { driver: 'ai' });
+    G.vehicles.push(v);
+    v.lane = ap; v.speed = 0; v.vx = 0; v.vz = 0;
+    queued.push(v);
+  }
+
+  let inBox = 0, frames = 0, boxHeld = 0;
+  for (let s = 0; s < Math.round(seconds * 60); s++) {
+    G.time += DT;
+    block.parked = true; block.speed = 0; block.vx = 0; block.vz = 0;
+    for (const v of G.vehicles) { if (!v.destroyed) vehicles.updateVehicle(v, DT, null); }
+    vehicles.resolveVehicleCollisions();
+    for (const v of queued) {
+      if (v.destroyed || !v.lane) continue;
+      frames++;
+      if (v.boxBlocked) boxHeld++;
+      /* 堵箱判定：车已经进了连接段，而它出口的头段还被静止车占着。
+         必须带横向约束 —— 只投影纵向的话，几十米外任何一条车道都会把
+         这辆车投成 t≈0，于是「每条连接段都算堵箱」（实测假阳性）。 */
+      if (v.lane.isLink && v.lane.next) {
+        const E = v.lane.next;
+        const dxe = E.bx - E.ax, dze = E.bz - E.az;
+        const l2 = dxe * dxe + dze * dze || 1;
+        const bx = block.x - E.ax, bz = block.z - E.az;
+        const t = (bx * dxe + bz * dze) / l2;
+        const lat = Math.abs(-bx * dze + bz * dxe) / Math.sqrt(l2);
+        if (lat <= 3.4 && t <= (v.len + 6) / (E.length || 1) && Math.abs(block.speed) < 2) inBox++;
+      }
+    }
+  }
+  return { inBox, frames, boxHeld };
+}
+
+const box = boxTest(20);
+if (process.env.VERBOSE && !box.skip) {
+  console.log(`\n不堵箱 20s：堵箱帧 ${box.inBox}/${box.frames}，出口受阻让行帧 ${box.boxHeld}`);
 }
 
 const civil = await measureCivilianJunction(30);
@@ -487,8 +568,13 @@ if (shove.shoved === 0) fails.push('挤偏回正：没有挑到「停着且偏�
 if (shove.badOff.length) fails.push(`挤偏回正：${shove.badOff.length} 辆车回正后仍 ≥1.2 m（${shove.badOff.join(', ')}）`);
 if (shove.worstStill > 20) fails.push(`挤偏回正：有车连续静止 ${shove.worstStill}s > 20s`);
 if (shove.deadlocked > 0) fails.push(`挤偏回正：${shove.deadlocked} 辆车前面有空间却停着不动`);
+/* ---- 不堵箱：出口被占时不许开进路口 ---- */
+if (!box.skip) {
+  if (box.boxHeld === 0) fails.push('不堵箱：规则在整个场景里从未生效（场景没测到东西）');
+  if (box.inBox > box.frames * 0.01) fails.push(`不堵箱：堵箱帧 ${box.inBox}/${box.frames} > 1%`);
+}
 
-const summary = `trafficcheck ${secs}s: ${ai.length} AI · dev ${maxDev.toFixed(2)}m · stuck20 ${stuck20} · offroad ${offroadCars.length} · bldg ${bldgCars.length} · wheel ${wheelMax.toFixed(3)}m · ${avgSpeed.toFixed(1)} m/s · civ@junction max ${civil.max}m / ${civil.overShare}% >1.2m · shoved ${shove.shoved} · recovered ${shove.recovered} · maxFinal ${shove.maxFinal}m`;
+const summary = `trafficcheck ${secs}s: ${ai.length} AI · dev ${maxDev.toFixed(2)}m · stuck20 ${stuck20} · offroad ${offroadCars.length} · bldg ${bldgCars.length} · wheel ${wheelMax.toFixed(3)}m · ${avgSpeed.toFixed(1)} m/s · civ@junction max ${civil.max}m / ${civil.overShare}% >1.2m · shoved ${shove.shoved} · recovered ${shove.recovered} · maxFinal ${shove.maxFinal}m · box jams ${box.skip ? 'n/a' : box.inBox} · queued ${box.skip ? 0 : 6}`;
 if (fails.length) {
   console.log(`\nFAIL ${summary}`);
   for (const f of fails) console.log(`  - ${f}`);

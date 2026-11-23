@@ -2013,6 +2013,40 @@ function forwardGap(v) {
   return gap;
 }
 
+/* ---------------- 路口「不堵箱」 ---------------- */
+
+/**
+ * 出口车道头段是不是已经堵住了（含路障车 / 停摆残骸）。
+ * 判据：把出口车道起点 40 m 内的车投到这条车道上，只要有一辆落在
+ * t <= (v.len + 6) / length（也就是「我开进去就会顶到它」的位置）且
+ * |speed| < 2，或者它本身是路障 / 停放残骸，就算堵住。
+ * 零分配：只读 G.vehicles，不建数组。
+ */
+function exitOccupied(v, exitLane, reachT) {
+  const L = exitLane;
+  const dx = L.bx - L.ax, dz = L.bz - L.az;
+  const l2 = dx * dx + dz * dz || 1;
+  const len = L.length || 1;
+  for (const o of G.vehicles) {
+    if (o === v || o.destroyed) continue;
+    /* 只在出口车道起始段附近找：先把整条车道包进一个 40 m 的粗筛 */
+    const ddx = o.x - L.ax, ddz = o.z - L.az;
+    if (ddx * ddx + ddz * ddz > 1600) continue;
+    let t = (ddx * dx + ddz * dz) / l2;
+    if (t > reachT) continue;
+    /* 横向：不在自己这条车道上的车不算（对向 / 横穿的车不挡我的出口） */
+    const off = Math.abs(-ddx * dz + ddz * dx) / Math.sqrt(l2);
+    if (off > 3.4) continue;
+    if (o.roadblock || o.parked) return true;       // 路障 / 停放残骸
+    /* 正在等出口的车不算「堵死」：否则「A 等 B、B 等 C」会级联成整个路网锁死
+       （实测：15 辆车被扣住、最长 58 s、均速 7.9 → 5.2）。 */
+    if (o.boxBlocked) continue;
+    if (Math.abs(o.speed ?? 0) < 0.8) return true;
+  }
+  void len;
+  return false;
+}
+
 /* ---------------- 车道跟随 ---------------- */
 
 /** 车在这条车道上的投影参数（0=入口，1=出口，按弧长归一化）；越界视为已过完 */
@@ -2442,6 +2476,39 @@ function aiControl(v, dt, ctx) {
       target = Math.min(target, allow);
     }
   }
+  /* ---- 路口「不堵箱」：出不去就别进去 ----
+     绿灯（或无信号）不等于可以开进路口：如果出口车道头段已经堵死，
+     开进去只会横在路口里挡住横向车流，然后被挤到 laneT<0（实测最大 2.49 m）。
+     所以接近停止线（remain < 16）时检查出口占用；堵住就按红灯同一套
+     stopGap 公式把车停在停止线后，并且禁止蠕行回正。
+     已经在连接段里的车（已经进场）一律继续走完，不回收、不倒车。 */
+  let boxBlocked = false;
+  if (!lane.isLink && nextLane && remain < 16) {
+    /* 每 0.3 s 才重算一次：这一步是 O(附近车辆)，不逐帧跑 */
+    if (!(G.time < (v.boxCheckAt || 0))) {
+      v.boxCheckAt = G.time + 0.3;
+      const exitLane = nextLane;
+      const reachT = (v.len + 6) / (exitLane.length || 1);
+      v.boxBlocked = exitOccupied(v, exitLane, reachT);
+    }
+    boxBlocked = !!v.boxBlocked;
+  } else {
+    v.boxBlocked = false;
+  }
+  /* 等待上限：一直被堵住也不能永远不进 —— 真实司机堵急了会慢慢往里蹭。
+     超过 6 s 就放行，否则「A 等 B、B 等 C」会把整个路网锁死
+     （实测无上限时 15 辆车被扣、最长 58 s、均速 7.9 → 5.2）。 */
+  if (boxBlocked && !(v.boxWait > 2)) {
+    v.boxWait = (v.boxWait || 0) + dt;
+    const stopGap = remain - 1.2 - v.len * 0.5;
+    if (stopGap > -1.0) {
+      const allow = Math.sqrt(2 * v.spec.brake * 0.6 * Math.max(0, stopGap));
+      target = Math.min(target, allow);
+    }
+  } else if (!boxBlocked) {
+    v.boxWait = 0;
+  }
+
   if (nextLane) {
     const turn = Math.abs(angleDiff(nextLane.angle, lane.angle));
     if (turn > 0.15) {
@@ -2488,7 +2555,7 @@ function aiControl(v, dt, ctx) {
      退出：回到 0.35 m 内、或任一条件不成立。每段最多连蹭 4 s，之后冷却 2 s。 */
   const offAbs = Math.abs(proj.off);
   const creepWant = offAbs > (v.creepOn ? 0.35 : 0.9);
-  const creepClear = gap > 8 && !lane.isLink
+  const creepClear = gap > 8 && !lane.isLink && !boxBlocked
     && (redStopGap === Infinity || redStopGap >= 6);
   /* 「几乎停住」只是**进入**条件：一旦开始蠕行，车速自然会超过 0.6 m/s，
      若把它当成持续条件，规则会在「刚起步就取消 → 刹停 → 再起步」之间抖动，

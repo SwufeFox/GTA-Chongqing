@@ -48,6 +48,11 @@ const LANE_OFFSET = 2.5;      // 靠右行驶的车道偏移（单位：米）
 const MAX_TRAFFIC = 28;       // 交通车总数上限（与 main.js 的 civilian 上限一致）
 const FAR_LOD = 80;           // 超过该距离的 AI 车降频更新
 const WHEEL_R = 0.42;
+/* 车身倾角只跟随「路面」：四角采样先夹到中心 ±0.12 m（路缘 0.13 m 的量级），
+   再由这两个上限兜底。见 updateVehiclePose 的四轮贴地段。 */
+const MAX_CORNER_STEP = 0.12;
+const MAX_ROLL = 0.12;    // 6.9°
+const MAX_PITCH = 0.16;   // 9.2°：重庆最陡的街约 15% = 8.5°
 const GRAVITY = 9.81;         // 重力加速度（坡度阻力用）
 const SLOPE_DRAG = 0.55;      // 坡度阻力系数：1.0 = 真实重力分量，0.55 让山城还能开得动
 const ROLL_LINEAR = 0.12;     // 滚阻（线性项，单位 1/s）
@@ -1766,12 +1771,50 @@ export function updateVehicle(v, dt, ctx) {
     /* 车轮必须落地：车身原点就是接地高度（轮胎外径 0.425、轮轴在 0.42），
        所以 v.y 直接缓到四轮平均路面高度 —— 不减 0.04，也不加余量。
        残差夹 3 cm：斜坡上四轮平均与中心点本来就有几厘米差。 */
+    /* restY 用**未夹取**的四角均值：车还要能爬上真正的坡 / 路缘坡道。
+       倾角只用夹取后的高度 —— 车身应当跟随「路面」，不该被某个轮下的
+       台阶细节（花坛、基座、桥唇、陡坎）整体掀起来：
+       一侧轮压在 0.13 m 人行道上、另一侧在沥青上时，raw roll 只有约 4°，
+       实测却会歪到 20–25°，说明某个角采到了比路缘高得多的东西。 */
     const restY = Math.max(surfaceHeightAt(v.x, v.z), (hFL + hFR + hBL + hBR) * 0.25);
     v.y = clamp(damp(v.y, restY, 14, dt), restY - 0.03, restY + 0.03);
-    const frontH = (hFL + hFR) * 0.5, rearH = (hBL + hBR) * 0.5;
-    const leftH = (hFL + hBL) * 0.5, rightH = (hFR + hBR) * 0.5;
-    v.pitch = damp(v.pitch, Math.atan2(frontH - rearH, 2 * halfL), 10, dt);
-    v.terrainRoll = damp(v.terrainRoll || 0, -Math.atan2(rightH - leftH, 2 * halfW), 10, dt);
+    /* 拟合平面 → 剔除偏离平面超过 MAX_CORNER_STEP 的角 → 重拟合。
+       注意不能「夹到四角均值 ±0.12」：真实 15% 的纵坡在 3.7 m 轴距上
+       两端就差 0.55 m，每角偏离均值 ±0.28 m，那样会把整条坡道也压平
+       （实测 15% 纵坡只剩 3.7°）。偏离**平面**才是台阶细节的特征：
+       真正的坡四角本来就在一个平面上，残差≈0；某个轮压在花坛/桥唇/
+       陡坎上时，那个角的残差会是半米级。 */
+    const plane = (a, b, c, d) => {
+      const mean = (a + b + c + d) * 0.25;
+      const dLong = ((a + b) - (c + d)) * 0.25 / halfL;   // 每米纵向梯度
+      const dLat = ((b + d) - (a + c)) * 0.25 / halfW;    // 每米横向梯度
+      return { mean, dLong, dLat };
+    };
+    let pf = plane(hFL, hFR, hBL, hBR);
+    const predFL = pf.mean + pf.dLong * halfL - pf.dLat * halfW;
+    const predFR = pf.mean + pf.dLong * halfL + pf.dLat * halfW;
+    const predBL = pf.mean - pf.dLong * halfL - pf.dLat * halfW;
+    const predBR = pf.mean - pf.dLong * halfL + pf.dLat * halfW;
+    let cFL = hFL, cFR = hFR, cBL = hBL, cBR = hBR;
+    const off = (h, p) => h - p;
+    const bad = (h, p) => Math.abs(off(h, p)) > MAX_CORNER_STEP;
+    if (bad(hFL, predFL) || bad(hFR, predFR) || bad(hBL, predBL) || bad(hBR, predBR)) {
+      cFL = clamp(hFL, predFL - MAX_CORNER_STEP, predFL + MAX_CORNER_STEP);
+      cFR = clamp(hFR, predFR - MAX_CORNER_STEP, predFR + MAX_CORNER_STEP);
+      cBL = clamp(hBL, predBL - MAX_CORNER_STEP, predBL + MAX_CORNER_STEP);
+      cBR = clamp(hBR, predBR - MAX_CORNER_STEP, predBR + MAX_CORNER_STEP);
+      pf = plane(cFL, cFR, cBL, cBR);
+    }
+    const frontH = pf.mean + pf.dLong * halfL, rearH = pf.mean - pf.dLong * halfL;
+    const leftH = (cFL + cBL) * 0.5, rightH = (cFR + cBR) * 0.5;
+    /* 终值再夹一道：坡地上的极限倾角。重庆最陡的街约 15%（8.5°），
+       俯仰留到 0.16 rad（9.2°）让陡坡读得出来；侧倾 0.12 rad（6.9°）
+       —— 横坡不会有 15%，超过这个量只可能是轮下的台阶细节。 */
+    const rawPitch = Math.atan2(pf.dLong * 2 * halfL, 2 * halfL);
+    const rawRoll = -Math.atan2(pf.dLat * 2 * halfW, 2 * halfW);
+    v.pitch = clamp(damp(v.pitch, rawPitch, 10, dt), -MAX_PITCH, MAX_PITCH);
+    v.terrainRoll = clamp(damp(v.terrainRoll || 0, rawRoll, 10, dt), -MAX_ROLL, MAX_ROLL);
+    void frontH; void rearH;
   }
 
   /* ---------- 三段车损视觉与起火倒计时（<60% 水汽 / <35% 黑烟 / <18% 起火 3.5 秒爆炸） ---------- */

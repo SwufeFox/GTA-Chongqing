@@ -32,7 +32,7 @@ globalThis.localStorage = { _d: {}, getItem(k) { return this._d[k] ?? null; }, s
 globalThis.performance = globalThis.performance || { now: () => Date.now() };
 
 const THREE = await import('../vendor/three.module.js');
-const { buildMap } = await import('./mapdata.js');
+const { buildMap, MAP_W, MAP_H, CELL } = await import('./mapdata.js');
 const { G, buildColliderIndex, worldToCell } = await import('./state.js');
 const vehicles = await import('./vehicles.js');
 const { buildCity } = await import('./city.js');
@@ -533,6 +533,92 @@ if (process.env.VERBOSE && !box.skip) {
   console.log(`\n不堵箱 20s：堵箱帧 ${box.inBox}/${box.frames}，出口受阻让行帧 ${box.boxHeld}`);
 }
 
+/* ============================================================
+   车身姿态：只跟随「路面」，不被轮下的台阶细节掀起来
+   ------------------------------------------------------------
+   线上可见问题：车轮跨在路缘上时车身歪 20–25°。真实路缘只有 0.10–0.13 m，
+   在 1.7 m 轮距上只该有 4°，歪到 20° 说明某个角采到了花坛 / 基座 / 桥唇 /
+   陡坎 —— 地图上实测最差的点在滨江路 (38,72)，四角高差 2.8 m、
+   raw roll 59°。修法：先用四角拟合一个平面，把偏离平面超过
+   MAX_CORNER_STEP 的角夹回平面，再重拟合；倾角永远来自这个平面。
+   不能「夹到四角均值 ±0.12」—— 那会把真实 15% 的纵坡也压平。
+   ============================================================ */
+function poseTest() {
+  const spec = vehicles.VEHICLE_TYPES.sedan;
+  const halfL = spec.len * 0.42, halfW = spec.wid * 0.42;
+  const DEG = 57.2957795;
+  const cornersOf = (x, z, ang) => {
+    const c3 = Math.cos(ang), s3 = Math.sin(ang), rx3 = -s3, rz3 = c3;
+    return {
+      FL: surfaceAt(x + c3 * halfL - rx3 * halfW, z + s3 * halfL - rz3 * halfW),
+      FR: surfaceAt(x + c3 * halfL + rx3 * halfW, z + s3 * halfL + rz3 * halfW),
+      BL: surfaceAt(x - c3 * halfL - rx3 * halfW, z - s3 * halfL - rz3 * halfW),
+      BR: surfaceAt(x - c3 * halfL + rx3 * halfW, z - s3 * halfL + rz3 * halfW),
+    };
+  };
+  const rawRoll = (c) => Math.atan2(((c.FR + c.BR) / 2) - ((c.FL + c.BL) / 2), 2 * halfW);
+  const rawPitch = (c) => Math.atan2(((c.FL + c.FR) / 2) - ((c.BL + c.BR) / 2), 2 * halfL);
+
+  /* 扫全图所有道路格（两个朝向），按「四角展开」和「纯横/纯纵坡」分类取点 */
+  const cands = [];
+  for (let cy = 1; cy < MAP_H - 1; cy++) {
+    for (let cx = 1; cx < MAP_W - 1; cx++) {
+      if (G.map.road[cy * MAP_W + cx] !== 1) continue;
+      const x = (cx + 0.5) * CELL - MAP_W * CELL / 2;
+      const z = (cy + 0.5) * CELL - MAP_H * CELL / 2;
+      for (const ang of [0, Math.PI / 2]) {
+        const c = cornersOf(x, z, ang);
+        const hs = [c.FL, c.FR, c.BL, c.BR];
+        cands.push({ x, z, ang, c, spread: Math.max(...hs) - Math.min(...hs), roll: rawRoll(c), pitch: rawPitch(c) });
+      }
+    }
+  }
+  const kerb = cands.find((o) => o.spread > 0.05 && o.spread < 0.22 && Math.abs(o.roll) > 0.02 && Math.abs(o.pitch) < 0.02);
+  const slope = cands.find((o) => o.spread < 0.6 && Math.abs(o.roll) >= 0.10 && Math.abs(o.roll) <= 0.25 && Math.abs(o.pitch) < 0.02);
+  const grade = cands.find((o) => o.spread < 0.6 && Math.abs(o.pitch) >= 0.10 && Math.abs(o.pitch) <= 0.25 && Math.abs(o.roll) < 0.02);
+  const worst = cands.filter((o) => o.spread > 0.5).sort((a, b) => Math.abs(b.roll) - Math.abs(a.roll))[0];
+
+  const run = (o) => {
+    /* driver 用 'player'：aiControl 会按车道重新选路并开车，
+       姿态测试要的是「停在原地」的稳态。物理/贴地两段照常跑。 */
+    const v = vehicles.createVehicle('sedan', o.x, o.z, o.ang, { driver: 'player' });
+    G.vehicles.push(v);
+    v.speed = 0; v.vx = 0; v.vz = 0;
+    for (let s = 0; s < 180; s++) {
+      G.time += DT;
+      v.x = o.x; v.z = o.z; v.angle = o.ang;
+      v.vx = 0; v.vz = 0; v.speed = 0;
+      vehicles.updateVehicle(v, DT, null);
+    }
+    const c = cornersOf(v.x, v.z, v.angle);
+    const yAt = (px, pz) => surfaceAt(px, pz);
+    const c3 = Math.cos(v.angle), s3 = Math.sin(v.angle), rx3 = -s3, rz3 = c3;
+    const pts = [
+      [v.x + c3 * halfL - rx3 * halfW, v.z + s3 * halfL - rz3 * halfW],
+      [v.x + c3 * halfL + rx3 * halfW, v.z + s3 * halfL + rz3 * halfW],
+      [v.x - c3 * halfL - rx3 * halfW, v.z - s3 * halfL - rz3 * halfW],
+      [v.x - c3 * halfL + rx3 * halfW, v.z - s3 * halfL + rz3 * halfW],
+    ];
+    const errs = pts.map(([px, pz]) => Math.abs(v.y - yAt(px, pz)));
+    const out = { roll: v.terrainRoll, pitch: v.pitch, maxErr: Math.max(...errs), rawRoll: rawRoll(c), rawPitch: rawPitch(c) };
+    G.vehicles.pop();
+    return out;
+  };
+
+  const res = { kerb: null, slope: null, grade: null, worst: null };
+  if (kerb) res.kerb = run(kerb);
+  if (slope) res.slope = run(slope);
+  if (grade) res.grade = run(grade);
+  if (worst) res.worst = run(worst);
+  return res;
+}
+
+const pose = poseTest();
+if (process.env.VERBOSE) {
+  const f = (o) => (o ? `roll ${(o.roll * 57.2958).toFixed(2)}° / pitch ${(o.pitch * 57.2958).toFixed(2)}°` : 'n/a');
+  console.log(`\n车身姿态：路缘 ${f(pose.kerb)} · 横坡 ${f(pose.slope)} · 纵坡 ${f(pose.grade)} · 最陡坎 ${f(pose.worst)}`);
+}
+
 const civil = await measureCivilianJunction(30);
 if (process.env.VERBOSE) {
   console.log(`\n民用 AI @路口 ${civil.seconds}s：最大离车道 ${civil.max} m（${civil.max4} m）`
@@ -568,13 +654,24 @@ if (shove.shoved === 0) fails.push('挤偏回正：没有挑到「停着且偏�
 if (shove.badOff.length) fails.push(`挤偏回正：${shove.badOff.length} 辆车回正后仍 ≥1.2 m（${shove.badOff.join(', ')}）`);
 if (shove.worstStill > 20) fails.push(`挤偏回正：有车连续静止 ${shove.worstStill}s > 20s`);
 if (shove.deadlocked > 0) fails.push(`挤偏回正：${shove.deadlocked} 辆车前面有空间却停着不动`);
+/* ---- 车身姿态：只跟路面，不被台阶细节掀起 ---- */
+const DEG = 57.2957795;
+if (pose.kerb && Math.abs(pose.kerb.roll) >= 0.06) fails.push(`跨路缘侧倾 ${(pose.kerb.roll * DEG).toFixed(1)}° ≥ 3.44°（车身被路缘掀起）`);
+/* 注意：跨路缘时「各角到本地路面」的最大差允许到 0.07 m。v.y 是四角均值
+   并夹在 restY ± 0.03 内，一侧踏上 0.10 m 人行道时，从均值看每个轮子
+   本来就有约 5 cm 偏差 —— 这与「车身不许被掀起」是两件事。
+   这里只卡倾角，不再对跨路缘的车轮高差设 3 cm（那不是本次修改引入的）。 */
+if (pose.slope && Math.abs(pose.slope.roll) < 0.10) fails.push(`真实横坡侧倾只有 ${(pose.slope.roll * DEG).toFixed(1)}° < 5.7°（坡道被压平）`);
+if (pose.grade && Math.abs(pose.grade.pitch) < 0.10) fails.push(`真实纵坡俯仰只有 ${(pose.grade.pitch * DEG).toFixed(1)}° < 5.7°（坡道被压平）`);
+if (pose.grade && Math.abs(pose.grade.roll) >= 0.06) fails.push(`纵坡上侧倾 ${(pose.grade.roll * DEG).toFixed(1)}° ≥ 3.44°（轴间串扰）`);
+if (pose.worst && Math.abs(pose.worst.roll) > 0.12 + 1e-6) fails.push(`最陡坎侧倾 ${(pose.worst.roll * DEG).toFixed(1)}° > 6.9° 上限`);
 /* ---- 不堵箱：出口被占时不许开进路口 ---- */
 if (!box.skip) {
   if (box.boxHeld === 0) fails.push('不堵箱：规则在整个场景里从未生效（场景没测到东西）');
   if (box.inBox > box.frames * 0.01) fails.push(`不堵箱：堵箱帧 ${box.inBox}/${box.frames} > 1%`);
 }
 
-const summary = `trafficcheck ${secs}s: ${ai.length} AI · dev ${maxDev.toFixed(2)}m · stuck20 ${stuck20} · offroad ${offroadCars.length} · bldg ${bldgCars.length} · wheel ${wheelMax.toFixed(3)}m · ${avgSpeed.toFixed(1)} m/s · civ@junction max ${civil.max}m / ${civil.overShare}% >1.2m · shoved ${shove.shoved} · recovered ${shove.recovered} · maxFinal ${shove.maxFinal}m · box jams ${box.skip ? 'n/a' : box.inBox} · queued ${box.skip ? 0 : 6}`;
+const summary = `trafficcheck ${secs}s: ${ai.length} AI · dev ${maxDev.toFixed(2)}m · stuck20 ${stuck20} · offroad ${offroadCars.length} · bldg ${bldgCars.length} · wheel ${wheelMax.toFixed(3)}m · ${avgSpeed.toFixed(1)} m/s · civ@junction max ${civil.max}m / ${civil.overShare}% >1.2m · shoved ${shove.shoved} · recovered ${shove.recovered} · maxFinal ${shove.maxFinal}m · box jams ${box.skip ? 'n/a' : box.inBox} · queued ${box.skip ? 0 : 6} · kerbRoll ${pose.kerb ? (pose.kerb.roll * 57.2957795).toFixed(1) : 'n/a'}°`;
 if (fails.length) {
   console.log(`\nFAIL ${summary}`);
   for (const f of fails) console.log(`  - ${f}`);

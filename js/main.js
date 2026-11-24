@@ -92,6 +92,64 @@ function resize() {
 resize();
 addEventListener('resize', resize);
 
+/* ============================================================
+   WebGL 上下文丢失 / 恢复
+   ------------------------------------------------------------
+   驱动重置、iGPU 显存吃紧、切换显卡时浏览器会回收 WebGL 上下文。
+   没有处理的话画布会永久变白、也没有任何异常（实测）。这里只做三件事：
+     · 冻结模拟（loop 里提前 return，不 step、不渲染，但仍然排帧等事件）
+     · 盖一层中文遮罩 + toast，暂停音频
+     · restored 后让 THREE 自己重建状态，再把窗口尺寸 / 渲染缩放重新灌一遍
+   不主动 lose/restore，也不 dispose 渲染器。
+   ============================================================ */
+let contextLost = false;
+let loseCtxExt = null;       // 调试入口缓存 WEBGL_lose_context（上下文丢失后 getExtension 可能返回 null）
+
+function setContextOverlay(on) {
+  const el = UI.fade;
+  if (!el) return;
+  if (on) {
+    if (!el.querySelector('.gl-lost')) {
+      const box = document.createElement('div');
+      box.className = 'gl-lost';
+      box.style.cssText = 'position:absolute;inset:0;display:flex;flex-direction:column;'
+        + 'align-items:center;justify-content:center;gap:10px;color:#e8eefc;text-align:center;'
+        + 'letter-spacing:.06em;padding:24px';
+      box.innerHTML = '<b style="font-size:22px">渲染中断</b>'
+        + '<span style="font-size:13px;opacity:.78">显卡驱动重置了渲染上下文，正在尝试恢复…</span>';
+      el.appendChild(box);
+    }
+    el.classList.add('on');
+  } else {
+    el.querySelector('.gl-lost')?.remove();
+    el.classList.remove('on');
+  }
+}
+
+canvas.addEventListener('webglcontextlost', (e) => {
+  // preventDefault 是恢复的前提：不阻止默认行为浏览器不会派发 restored
+  e.preventDefault();
+  if (contextLost) return;
+  contextLost = true;
+  Audio?.suspend?.();
+  setContextOverlay(true);
+  showToast('渲染中断', '正在尝试恢复…', 8);
+});
+
+canvas.addEventListener('webglcontextrestored', () => {
+  if (!contextLost) return;
+  contextLost = false;
+  setContextOverlay(false);
+  // THREE 自己重建 GL 资源；这里补回像素比 / 尺寸（composer 的 pixelRatio 也得同步）
+  renderer.resetState?.();
+  resize();
+  applyRenderScale();
+  acc = 0;
+  clock.getDelta();          // 丢掉丢失期间累积的时钟
+  Audio?.resume?.();
+  showToast('画面已恢复', '', 3);
+});
+
 /* 程序化 512×256 赛博山城天际线 PMREM：给湿滑路面、车漆和玻璃提供霓虹城市反射 */
 (function buildEnvironment() {
   const W = 512, H = 256;
@@ -2095,6 +2153,8 @@ function render(dtReal, simSteps) {
 function loop() {
   requestAnimationFrame(loop);
   const frameDt = Math.min(clock.getDelta(), MAX_FRAME_DT);
+  /* 上下文丢失：世界冻结（不 step、不渲染），但继续排帧，好让 restored 事件能接上 */
+  if (contextLost) return;
   // 真实帧时长 → 自适应渲染分辨率（后台节流帧在函数内部过滤）
   adaptResolution(frameDt * 1000);
 
@@ -2507,6 +2567,27 @@ window.NBGame = {
         bloom: bloomPass.enabled,
         quality: settings.quality,
       };
+    },
+
+    /** 调试：强制丢失 WebGL 上下文（验证「渲染中断」遮罩与恢复流程） */
+    loseContext() {
+      loseCtxExt = loseCtxExt || renderer.getContext().getExtension('WEBGL_lose_context');
+      if (!loseCtxExt) return false;
+      loseCtxExt.loseContext();
+      return true;
+    },
+
+    /** 调试：让浏览器恢复上下文（必须紧随 loseContext） */
+    restoreContext() {
+      loseCtxExt = loseCtxExt || renderer.getContext().getExtension('WEBGL_lose_context');
+      if (!loseCtxExt) return false;
+      loseCtxExt.restoreContext();
+      return true;
+    },
+
+    /** 调试：上下文当前是否处于丢失状态 */
+    contextLost() {
+      return contextLost;
     },
 
     /** 采样一段时间内每帧的垂直位移（楼梯/台阶手感） */

@@ -1048,9 +1048,202 @@ function addEntrance(geos, face, x, y, z, w, d, projection, accent) {
     }
 }
 
-function addBalcony(geos, face, x, y, z, w, d, along, slabColor) {
+/* ------------------------------------------------------------
+   立面临街细节（全部并进各格块的合并缓冲：新增 0 次 draw call）
+   ------------------------------------------------------------
+   面片集按"看得见的面"裁剪：一个薄斗只写朝外 + 顶 + 底，一根立杆只写
+   朝外 + 两侧。10~30 米的观察距离上，箱体的背面永远在墙里。
+   ------------------------------------------------------------ */
+const STRIP_FACES = { r: [0, 4, 5], l: [1, 4, 5], u: [5, 0, 1], d: [4, 0, 1] };  // 竖条 / 落水管
+const POST_FACES = { r: [0, 4], l: [1, 5], u: [5, 1], d: [4, 0] };               // 细圆杆 / 支撑杆
+const AC_FACES = { r: [0, 2, 3, 4, 5], l: [1, 2, 3, 4, 5], u: [5, 2, 3, 0, 1], d: [4, 2, 3, 0, 1] };
+
+/**
+ * 阳台：挑板 + 栏杆。opts.open 为真时做开放式铁栏杆（3~5 根竖杆 + 扶手），
+ * 住宅区还会挂一根晾衣杆与两件衣物；否则退回原来的实心栏板（办公 / 玻璃楼）。
+ */
+function addBalcony(geos, face, x, y, z, w, d, along, slabColor, opts) {
     pushChunked(geos, facadeBox(face, x, y, z, w, d, along, 0.51, 2.8, 0.21, 1.1, slabColor));
-    pushChunked(geos, facadeBox(face, x, y + 0.49, z, w, d, along, 1.0, 2.68, 0.77, 0.065, '#49434a'));
+    if (!opts || !opts.open) {
+        pushChunked(geos, facadeBox(face, x, y + 0.49, z, w, d, along, 1.0, 2.68, 0.77, 0.065, '#49434a'));
+        return;
+    }
+    // 扶手 + 竖杆（扶手在 y+1.16，杆根落在挑板上，杆顶顶住扶手）
+    pushChunked(geos, facadeBox(face, x, y + 1.16, z, w, d, along, 0.99, 2.72, 0.07, 0.10, opts.rail));
+    const bars = opts.bars || 4;
+    for (let k = 0; k < bars; k++) {
+        const a = along + (bars > 1 ? (k / (bars - 1) - 0.5) : 0) * 2.5;
+        pushChunked(geos, facadeBox(face, x, y + 0.66, z, w, d, a, 0.99, 0.06, 0.86, 0.06,
+            opts.rail, POST_FACES[face]));
+    }
+    if (opts.laundry) {
+        // 晾衣杆横在栏杆外侧上方，两件衣物贴着杆垂下
+        pushChunked(geos, facadeBox(face, x, y + 1.62, z, w, d, along, 0.52, 3.3, 0.05, 0.05,
+            opts.rail, POST_FACES[face]));
+        for (let k = 0; k < 2; k++) {
+            pushChunked(geos, facadeBox(face, x, y + 1.27, z, w, d, along + (k ? 0.62 : -0.55), 0.50,
+                k ? 0.46 : 0.34, 0.66, 0.03, k ? opts.clothA : opts.clothB));
+        }
+    }
+}
+
+/** 窗台 / 窗楣：每列窗一道 1.9 米的薄挑斗（不是铺满整层的连续腰线） */
+function addWindowSills(geos, face, x, z, w, d, sillY, color, cols) {
+    for (let k = 0; k < cols; k++) {
+        const along = (k - (cols - 1) / 2) * 3.2;
+        pushChunked(geos, facadeBox(face, x, sillY, z, w, d, along, 0.06, 1.9, 0.11, 0.17,
+            color, SILL_FACES[face]));
+    }
+}
+
+/** 中梃 / 壁柱：窗列之间的竖线，把平整立面切成一段段开间 */
+function addPilasters(geos, face, x, y0, z, w, d, span, height, color) {
+    const n = Math.max(1, Math.floor(span / 3.2));
+    for (let k = 0; k <= n; k++) {
+        const along = (k - n / 2) * 3.2;
+        if (Math.abs(along) > span / 2 - 0.3) continue;
+        pushChunked(geos, facadeBox(face, x, y0 + height / 2, z, w, d, along, 0.055,
+            0.17, height, 0.13, color, STRIP_FACES[face]));
+    }
+}
+
+/** 外挂空调机：墙体挑出的机箱 + 支架 + 一路落到底的冷凝水管 */
+function addACUnit(geos, face, x, y, z, w, d, along, groundY, body, pipe) {
+    pushChunked(geos, facadeBox(face, x, y, z, w, d, along, 0.31, 0.80, 0.56, 0.52,
+        body, AC_FACES[face]));
+    // 机箱下方的三角支架（两根短杆）
+    pushChunked(geos, facadeBox(face, x, y - 0.32, z, w, d, along, 0.24, 0.9, 0.05, 0.10,
+        pipe, POST_FACES[face]));
+    const drop = Math.max(0.5, y - 0.3 - groundY);
+    pushChunked(geos, facadeBox(face, x, groundY + drop / 2, z, w, d, along + 0.46, 0.16,
+        0.06, drop, 0.06, pipe, POST_FACES[face]));
+}
+
+/** 落水管：贴墙从檐口落到基座，底部一个弯头 */
+function addDrainPipe(geos, face, x, baseY, z, w, d, along, top, color) {
+    const h = Math.max(1, top - baseY);
+    pushChunked(geos, facadeBox(face, x, baseY + h / 2, z, w, d, along, 0.10,
+        0.18, h, 0.15, color, STRIP_FACES[face]));
+    pushChunked(geos, facadeBox(face, x, baseY + 0.12, z, w, d, along + 0.16, 0.10,
+        0.34, 0.2, 0.18, color, STRIP_FACES[face]));
+}
+
+/** 店面雨棚：斜面棚布 + 两根落到人行道的细撑杆 */
+function addShopAwning(geos, face, x, y, z, w, d, along, width, groundY, cloth, pole) {
+    const xFace = face === 'l' || face === 'r';
+    const sign = face === 'l' || face === 'u' ? -1 : 1;
+    const reach = 1.9;
+    const out = 0.30 + reach / 2;
+    const tilt = xFace ? (face === 'r' ? -0.13 : 0.13) : (face === 'd' ? 0.13 : -0.13);
+    const cx = xFace ? x + sign * (w / 2 + out) : x + along;
+    const cz = xFace ? z + along : z + sign * (d / 2 + out);
+    pushChunked(geos, xFace
+        ? boxGeo(reach, 0.09, width, cx, y, cz, cloth, { z: tilt })
+        : boxGeo(width, 0.09, reach, cx, y, cz, cloth, { x: tilt }));
+    const poleH = Math.max(0.7, y - groundY - 0.1);
+    for (const side of [-1, 1]) {
+        pushChunked(geos, facadeBox(face, x, groundY + poleH / 2, z, w, d,
+            along + side * (width / 2 - 0.22), 0.30 + reach - 0.12,
+            0.07, poleH, 0.07, pole, POST_FACES[face]));
+    }
+}
+
+/** 外挂楼梯：山城常见的贴墙铁梯，一级一级挑出墙面升到楼层标高 */
+function addExternalStair(geos, face, x, baseY, z, w, d, along, rise, stepColor, railColor) {
+    const n = clamp(Math.round(rise / 0.30), 6, 20);
+    const run = 0.32;
+    const RISE = 0.30;
+    for (let k = 0; k < n; k++) {
+        const y = baseY - (n - k) * RISE;
+        pushChunked(geos, facadeBox(face, x, y, z, w, d, along + (k - (n - 1) / 2) * run,
+            0.55, run + 0.02, 0.42, 1.05, stepColor, SILL_FACES[face]));
+    }
+    // 斜扶手：与梯段同坡（xFace 绕 x 轴、其余绕 z 轴，符号由"往哪头升"决定）
+    const xFace = face === 'l' || face === 'r';
+    const sign = face === 'l' || face === 'u' ? -1 : 1;
+    const slope = Math.atan2(RISE, run);
+    const len = Math.hypot(n * run, n * RISE) * 1.04;
+    const midY = baseY - (n - 1) * RISE / 2 + 0.98;
+    const cx = xFace ? x + sign * (w / 2 + 1.02) : x + along;
+    const cz = xFace ? z + along : z + sign * (d / 2 + 1.02);
+    pushChunked(geos, xFace
+        ? boxGeo(0.07, 0.07, len, cx, midY, cz, railColor, { x: -slope })
+        : boxGeo(len, 0.07, 0.07, cx, midY, cz, railColor, { z: slope }));
+    // 扶手两端的立柱
+    for (const side of [-1, 1]) {
+        pushChunked(geos, facadeBox(face, x, midY - 0.55, z, w, d,
+            along + side * (n * run) / 2, 1.02, 0.07, 1.1, 0.07, railColor, POST_FACES[face]));
+    }
+}
+
+const SIDE_FACES = [0, 1, 4, 5];   // 只有四周的面片（立杆 / 腿 / 电缆段，不需要顶底）
+
+/**
+ * 屋顶杂件：钢水箱 / 电视天线 / 卫星锅 / 晾衣架 / 花盆。
+ * 每栋楼只抽 1 件，位置全部由哈希决定（不动主随机流，城市布局不变）。
+ */
+function addRoofClutter(geos, x, roofY, z, bw, bd, seed, avoid) {
+    const h = (k) => hash01(seed * 131 + k);
+    const spanX = Math.max(0.6, bw / 2 - 1.6);
+    const spanZ = Math.max(0.6, bd / 2 - 1.6);
+    let px = x + (h(1) - 0.5) * spanX;
+    let pz = z + (h(2) - 0.5) * spanZ;
+    // 楼梯出口占着的那半边就翻到对面去，别把门堵上
+    if (avoid && Math.abs(px - avoid.x) < 2.6 && Math.abs(pz - avoid.z) < 2.4) {
+        px = x - (px - x);
+        pz = z - (pz - z);
+    }
+    const kind = Math.floor(h(3) * 100) % 5;
+    if (kind === 0) {
+        // 钢水箱：6 面圆筒 + 三条腿（重庆楼顶最常见的一件东西）
+        const r = 0.75 + h(4) * 0.35;
+        const th = 1.05 + h(5) * 0.5;
+        pushChunked(geos, cylGeo(r, r, th, 6, px, roofY + 0.75 + th / 2, pz, '#9aa0a8'));
+        pushChunked(geos, cylGeo(r * 0.55, r, 0.28, 6, px, roofY + 0.75 + th + 0.14, pz, '#8a9098'));
+        for (let k = 0; k < 3; k++) {
+            const a = (k / 3) * Math.PI * 2 + 0.5;
+            pushChunked(geos, detailGeo(0.10, 0.75, 0.10,
+                px + Math.cos(a) * r * 0.62, roofY + 0.37, pz + Math.sin(a) * r * 0.62,
+                '#6d747c', SIDE_FACES));
+        }
+    } else if (kind === 1) {
+        // 电视天线：一根杆 + 三根横担
+        pushChunked(geos, detailGeo(0.07, 2.5, 0.07, px, roofY + 1.25, pz, '#596069', SIDE_FACES));
+        for (let k = 0; k < 3; k++) {
+            pushChunked(geos, detailGeo(1.15 - k * 0.22, 0.05, 0.05,
+                px, roofY + 2.42 - k * 0.34, pz, '#6b727b', SIDE_FACES));
+        }
+    } else if (kind === 2) {
+        // 卫星锅：斜锅面 + 支杆
+        const dish = cylGeo(0.52, 0.34, 0.10, 8, 0, 0, 0, '#b8bec6');
+        dish.rotateX(0.85);
+        dish.rotateY(h(6) * Math.PI * 2);
+        dish.translate(px, roofY + 1.55, pz);
+        pushChunked(geos, dish);
+        pushChunked(geos, detailGeo(0.08, 1.6, 0.08, px, roofY + 0.8, pz, '#6d747c', SIDE_FACES));
+    } else if (kind === 3) {
+        // 晾衣架：两根立柱 + 一道横杆 + 三件衣服
+        const len = 2.2 + h(7) * 1.4;
+        for (const s of [-1, 1]) {
+            pushChunked(geos, detailGeo(0.07, 1.85, 0.07,
+                px + s * len / 2, roofY + 0.92, pz, '#6d747c', SIDE_FACES));
+        }
+        pushChunked(geos, detailGeo(len, 0.05, 0.05, px, roofY + 1.8, pz, '#7b828b', SIDE_FACES));
+        for (let k = 0; k < 3; k++) {
+            pushChunked(geos, detailGeo(0.42, 0.66, 0.03,
+                px + (k - 1) * len * 0.28, roofY + 1.44, pz, k ? '#b9c2cc' : '#c9b9a8',
+                [4, 5]));
+        }
+    } else {
+        // 花盆：三只小盆 + 一丛低矮灌木
+        for (let k = 0; k < 3; k++) {
+            const ox = (k - 1) * 0.62;
+            pushChunked(geos, detailGeo(0.42, 0.36, 0.42, px + ox, roofY + 0.18, pz,
+                '#8a6a52', SIDE_FACES));
+            pushChunked(geos, detailGeo(0.46, 0.34, 0.46, px + ox, roofY + 0.52, pz,
+                k === 1 ? '#3a7d46' : '#2f6a3c', SIDE_FACES));
+        }
+    }
 }
 
 function streetFaces(inset) {
@@ -2244,6 +2437,19 @@ export function buildCity(scene, map, opts = {}) {
         if (!c) { c = new THREE.Color(hex); _baseCache.set(hex, c); }
         return c;
     }
+    // 立面粉刷的深浅变体：同一分区的墙色加减明度，得到窗台 / 腰线 / 落水管
+    const _shadeCache = new Map();
+    function shadeHex(hex, dl) {
+        const key = hex + '|' + dl;
+        let s = _shadeCache.get(key);
+        if (!s) {
+            const c = baseColor(hex).clone();
+            c.offsetHSL(0, 0, dl);
+            s = '#' + c.getHexString();
+            _shadeCache.set(key, s);
+        }
+        return s;
+    }
     const cliffTint = baseColor('#3a3a44');
     const cliffCol = (x, z, y) => terrainColor(x, y, z, cliffTint);
     function terrainColor(x, y, z, base) {
@@ -2885,6 +3091,15 @@ export function buildCity(scene, map, opts = {}) {
     let neonBuildingCount = 0;
     let palmCount = 0;
     let lampCount = 0;
+    // 路灯灯头位置（世界坐标 + 道路走向），给 render/lightpools.js 铺地面光池用。
+    // alongX = true 表示路灯所在的路面沿 X 延伸（光池在 X 方向拉长）。
+    const lampSpots = [];
+    // 街面家具要用的两张小表：临街立面锚点（挂电缆 / 横幅）与灯杆落点（电缆的另一头）。
+    const facadeAnchors = new Map();
+    const poleSpots = [];
+    // 街面细节计数（报告 / 调密度用，不参与逻辑）
+    const facadeStats = { pilasters: 0, lintels: 0, ac: 0, pipes: 0, awnings: 0, stairs: 0, balconies: 0 };
+    let roofCount = 0;
     // B8：每栋建筑的 { x, z, h }（世界坐标 + 高度米），供 NBGame.debug.tallest 使用
     const buildingHeights = [];
 
@@ -3143,7 +3358,22 @@ export function buildCity(scene, map, opts = {}) {
                         hash01(i * 3 + 13) < 0.55 ? d.accent : null);
                     if (h > 4.8 && hash01(i * 3 + 17) < 0.66) {
                         addBalcony(propGeos, front, bx, gy + 2.6, bz, bw, bd,
-                            -2.2, '#80624d');
+                            -2.2, '#80624d', {
+                                open: true, rail: '#5c4436', bars: 3,
+                                laundry: hash01(i * 37 + 155) < 0.6,
+                                clothA: '#c4b6a2', clothB: '#9aa8b4',
+                            });
+                    }
+                    // 老街铺面：挑出一顶布棚，撑杆落在青石板上
+                    if (hash01(i * 37 + 131) < 0.5) {
+                        const oSpan = front === 'l' || front === 'r' ? bd : bw;
+                        const cloth = hash01(i * 37 + 132) < 0.5
+                            ? shadeHex(d.accent, -0.34) : shadeHex(d.roof, 0.12);
+                        const ofx = front === 'l' ? bx - bw / 2 : front === 'r' ? bx + bw / 2 : bx;
+                        const ofz = front === 'u' ? bz - bd / 2 : front === 'd' ? bz + bd / 2 : bz;
+                        addShopAwning(propGeos, front, bx, gy + 2.92, bz, bw, bd,
+                            (hash01(i * 37 + 133) - 0.5) * Math.max(0, oSpan - 9),
+                            3.2, hAtWorld(ofx, ofz) + 0.10, cloth, '#4a3a30');
                     }
                 }
                 // 斜屋顶（两坡）
@@ -3328,9 +3558,9 @@ export function buildCity(scene, map, opts = {}) {
                     addEntrance(propGeos, front, bx, baseY, bz, bw, bd, hasPodium ? 0.35 : 0,
                         hash01(i * 3 + 13) < 0.38 ? d?.accent ?? '#85718a' : null);
                 }
+                const firstSill = glassy ? 4.04 : 4.17;
                 if (h > 8) {
                     // 每 3.2 米的贴图含四排窗；挑出同一位置的窗台线。
-                    const firstSill = glassy ? 4.04 : 4.17;
                     const floors = Math.min(4, 1 + Math.floor((h - firstSill - 0.3) / 3.2));
                     for (let f = 0; f < Math.min(2, frontage.length); f++) {
                         const face = frontage[(firstFace + f) % frontage.length];
@@ -3340,10 +3570,109 @@ export function buildCity(scene, map, opts = {}) {
                     }
                 }
                 if (d && !glassy && !st.dense && h > 6.4 && hash01(i * 3 + 17) < 0.52) {
-                    addBalcony(propGeos, front, bx, baseY + 4.12, bz, bw, bd, -2.2, '#797078');
+                    // 住宅阳台：开放式铁栏杆 + 晾衣杆（比实心栏板更像住人的楼）
+                    const bOpts = {
+                        open: true,
+                        rail: shadeHex(roofCol, 0.14),
+                        bars: hash01(i * 37 + 151) < 0.5 ? 3 : 5,
+                        laundry: hash01(i * 37 + 153) < 0.5,
+                        clothA: shadeHex(wallCol, 0.28),
+                        clothB: shadeHex(roofCol, 0.22),
+                    };
+                    addBalcony(propGeos, front, bx, baseY + 4.12, bz, bw, bd, -2.2, '#797078', bOpts);
+                    facadeStats.balconies++;
                     if (h > 12 && hash01(i * 3 + 23) < 0.55) {
-                        addBalcony(propGeos, front, bx, baseY + 7.32, bz, bw, bd, -2.2, '#797078');
+                        addBalcony(propGeos, front, bx, baseY + 7.32, bz, bw, bd, -2.2, '#797078', bOpts);
+                        facadeStats.balconies++;
                     }
+                }
+
+                /* ---- 临街立面细节：壁柱 / 窗楣 / 空调 / 落水管 / 雨棚 / 外挂梯 ----
+                   全部并进本格的 propGeos 缓冲（新增 0 次 draw call）；每种构件由
+                   hash01 抽签，只有三到六成立面长得出东西，同一条街才不会变成
+                   复制粘贴的装饰。颜色一律取分区调色板的明度变体。 */
+                const dSpan = front === 'l' || front === 'r' ? bd : bw;
+                const cols = clamp(Math.floor((dSpan - 1.4) / 3.2), 2, 6);
+                const trim = shadeHex(wallCol, -0.06);
+                const pipeCol = shadeHex(wallCol, -0.20);
+                const fx = front === 'l' ? bx - bw / 2 : front === 'r' ? bx + bw / 2 : bx;
+                const fz = front === 'u' ? bz - bd / 2 : front === 'd' ? bz + bd / 2 : bz;
+                const frontGround = hAtWorld(fx, fz) + 0.10;
+                if (h > 9 && hash01(i * 37 + 101) < 0.40) {
+                    addPilasters(propGeos, front, bx, baseY + 6.2, bz, bw, bd, dSpan,
+                        Math.max(2.4, h - 6.6), trim);
+                    facadeStats.pilasters++;
+                }
+                if (h > 7.5 && hash01(i * 37 + 103) < 0.42) {
+                    // 窗楣：贴窗头一道细挑，只占 1~2 层（避开通长窗台线）
+                    const lanes = Math.min(3, Math.floor((h - firstSill - 2.6) / 3.2));
+                    if (lanes >= 1) {
+                        const f0 = Math.floor(hash01(i * 37 + 104) * lanes);
+                        const n = (hash01(i * 37 + 105) < 0.45 && f0 + 1 < lanes) ? 2 : 1;
+                        for (let k = 0; k < n; k++) {
+                            addWindowSills(propGeos, front, bx, bz, bw, bd,
+                                baseY + firstSill + 2.42 + (f0 + k) * 3.2, trim, cols);
+                            facadeStats.lintels++;
+                        }
+                    }
+                }
+                if (h > 6 && hash01(i * 37 + 107) < 0.56) {
+                    // 外挂空调机 + 冷凝水管：重庆立面上最抢眼的零件
+                    const units = hash01(i * 37 + 108) < 0.35 ? 2 : 1;
+                    const top = baseY + h - 1.0;
+                    for (let k = 0; k < units; k++) {
+                        const ay = Math.min(top, baseY + 4.9 +
+                            hash01(i * 37 + 109 + k * 7) * Math.max(1, h - 7.2));
+                        const along = (hash01(i * 37 + 111 + k * 7) - 0.5) * (dSpan - 2.6);
+                        addACUnit(propGeos, front, bx, ay, bz, bw, bd, along, frontGround - 0.2,
+                            '#aab2bc', pipeCol);
+                        facadeStats.ac++;
+                    }
+                }
+                if (h > 5 && hash01(i * 37 + 121) < 0.62) {
+                    const side = hash01(i * 37 + 122) < 0.5 ? -1 : 1;
+                    addDrainPipe(propGeos, front, bx, baseY, bz, bw, bd,
+                        side * (dSpan / 2 - 0.30), baseY + h + 0.10, pipeCol);
+                    facadeStats.pipes++;
+                }
+                if ((hasPodium || st.oldtown) && h > 4.4 && hash01(i * 37 + 131) < 0.50) {
+                    // 店面雨棚：撑杆落在人行道上（离路缘 2.5 米以外，不占车行道）
+                    const bays = dSpan > 19 ? 2 : 1;
+                    const ow = hasPodium ? 0.35 : 0;
+                    const cloth = hash01(i * 37 + 132) < 0.55
+                        ? shadeHex(d ? d.accent : roofCol, -0.34)
+                        : shadeHex(roofCol, 0.10);
+                    for (let k = 0; k < bays; k++) {
+                        const a = bays === 1
+                            ? (hash01(i * 37 + 133) - 0.5) * Math.max(0, dSpan - 9)
+                            : (k ? 1 : -1) * dSpan * 0.24;
+                        addShopAwning(propGeos, front, bx, baseY + 2.92, bz,
+                            bw + ow, bd + ow, a, 3.4, frontGround, cloth, '#4a4248');
+                        facadeStats.awnings++;
+                    }
+                }
+                if ((st.slope || st.stilt) && h > 4 && hash01(i * 37 + 141) < 0.34) {
+                    // 外挂楼梯：坡地 / 吊脚楼的楼层比街面高一截，铁梯贴墙上去
+                    const a0 = (hash01(i * 37 + 142) < 0.5 ? -1 : 1) * Math.max(1.2, dSpan / 2 - 3.6);
+                    const sx = front === 'l' ? bx - bw / 2 - 1 : front === 'r' ? bx + bw / 2 + 1 : bx + a0;
+                    const sz = front === 'u' ? bz - bd / 2 - 1 : front === 'd' ? bz + bd / 2 + 1 : bz + a0;
+                    const rise = baseY - hAtWorld(sx, sz);
+                    if (rise > 0.9) {
+                        addExternalStair(propGeos, front, bx, baseY, bz, bw, bd, a0, rise,
+                            '#6e6a74', '#4a4a54');
+                        facadeStats.stairs++;
+                    }
+                }
+                // 立面锚点：电缆 / 横幅从这一串点挂出去（贴墙、离地 6 米上下）
+                if (!lift && baseY + h > 5.2) {
+                    let anchors = facadeAnchors.get(i);
+                    if (!anchors) facadeAnchors.set(i, anchors = []);
+                    anchors.push({
+                        x: fx, z: fz,
+                        nx: front === 'l' ? -1 : front === 'r' ? 1 : 0,
+                        nz: front === 'u' ? -1 : front === 'd' ? 1 : 0,
+                        top: baseY + h,
+                    });
                 }
             }
 
@@ -3376,7 +3705,8 @@ export function buildCity(scene, map, opts = {}) {
             pushChunked(roofGeos, roof);
 
             // 屋顶设备分开摆放，留出楼梯出口前的通道。
-            if (rng() < 0.3) {
+            const hasRoofStair = rng() < 0.3;
+            if (hasRoofStair) {
                 const roofY = baseY + h + 0.4 + tierH;
                 const stairX = bx - bw * 0.24;
                 const stairZ = bz - bd * 0.23;
@@ -3402,6 +3732,16 @@ export function buildCity(scene, map, opts = {}) {
                 }
                 pushChunked(roofDetailGeos, cylGeo(tr, tr, th, 8, tx, roofY + 0.3 + th / 2, tz, '#9a8f80'));
                 pushChunked(roofDetailGeos, detailGeo(tr * 2.2, 0.3, tr * 2.2, tx, roofY + 0.15, tz, '#7d7367'));
+            }
+
+            // 屋顶杂件：水箱 / 天线 / 卫星锅 / 晾衣架 / 花盆。
+            // 只在 30% 的楼顶抽一件 —— 屋顶是俯瞰视角的信息量来源，但不是杂物堆。
+            if (hash01(i * 37 + 161) < 0.30) {
+                const rfY = baseY + h + 0.4 + tierH;
+                const tierK = tierH > 0 ? 0.72 : 1;
+                addRoofClutter(roofDetailGeos, bx, rfY, bz, bw * tierK, bd * tierK, i + 7,
+                    hasRoofStair ? { x: bx - bw * 0.24, z: bz - bd * 0.23 } : null);
+                roofCount++;
             }
 
             const colHw = (hasPodium ? bw + 0.9 : bw) / 2;
@@ -3538,11 +3878,330 @@ export function buildCity(scene, map, opts = {}) {
                 pushChunked(poleGeos, boxGeo(horiz ? 3.2 : 0.22, 0.22, horiz ? 0.22 : 3.2, lx + ax, gy + 7.1, lz + az, '#5c626b'));
                 const lamp = boxGeo(1.1, 0.34, horiz ? 0.6 : 1.1, lx + ax * 1.9, gy + 6.95, lz + az * 1.9, null);
                 lampCount++;
+                // 灯臂指向路面；臂沿 X 伸 → 路沿 Z 走，光池在 Z 方向拉长
+                lampSpots.push({ x: lx + ax * 1.9, z: lz + az * 1.9, alongX: !horiz });
                 setGlow(lamp, '#ffdca0', 1.0);
                 pushChunked(lampGeos, lamp);
                 colliders.push({ x: lx, z: lz, hw: 0.3, hd: 0.3, h: 7.2 });
+                poleSpots.push({ x: lx, z: lz, y: gy });
                 placed = true;
             }
+        }
+    }
+
+    /* ---------------- 街面家具（并进 propGeos：新增 0 次 draw call） ----------------
+       只落在人行道上：离路缘 0.9~4.2 米，车行道与车道中线一律不碰。
+       只有候车亭与配电柜带碰撞盒（都站在离路缘 2.4 米以上的步道内侧）；
+       垃圾桶 / 隔离柱 / 消防栓 / 花坛一律不带碰撞盒，免得绊住行人与车流。 */
+    const furn = {
+        bollards: 0, bins: 0, hydrants: 0, cabinets: 0, vending: 0,
+        planters: 0, shelters: 0, banners: 0, cables: 0,
+    };
+
+    // 现有碰撞盒铺成 30 米网格，摆家具时避开楼体 / 灯杆 / 树
+    const solidGrid = new Map();
+    for (const c of colliders) {
+        const x0 = clamp(Math.floor((c.x - c.hw + halfW) / CELL), 0, MAP_W - 1);
+        const x1 = clamp(Math.floor((c.x + c.hw + halfW) / CELL), 0, MAP_W - 1);
+        const z0 = clamp(Math.floor((c.z - c.hd + halfH) / CELL), 0, MAP_H - 1);
+        const z1 = clamp(Math.floor((c.z + c.hd + halfH) / CELL), 0, MAP_H - 1);
+        for (let z = z0; z <= z1; z++) {
+            for (let x = x0; x <= x1; x++) {
+                const k = z * MAP_W + x;
+                let arr = solidGrid.get(k);
+                if (!arr) solidGrid.set(k, arr = []);
+                arr.push(c);
+            }
+        }
+    }
+    function solidAt(x, z, pad) {
+        const cx = Math.floor((x + halfW) / CELL), cy = Math.floor((z + halfH) / CELL);
+        for (let dz = -1; dz <= 1; dz++) {
+            const row = cy + dz;
+            if (row < 0 || row >= MAP_H) continue;
+            for (let dx = -1; dx <= 1; dx++) {
+                const col = cx + dx;
+                if (col < 0 || col >= MAP_W) continue;
+                const arr = solidGrid.get(row * MAP_W + col);
+                if (!arr) continue;
+                for (let k = 0; k < arr.length; k++) {
+                    const c = arr[k];
+                    if (Math.abs(x - c.x) < c.hw + pad && Math.abs(z - c.z) < c.hd + pad) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    const facingDirs = (cx, cy) => {
+        const dirs = [];
+        if (isRoad(cx - 1, cy)) dirs.push([-1, 0]);
+        if (isRoad(cx + 1, cy)) dirs.push([1, 0]);
+        if (isRoad(cx, cy - 1)) dirs.push([0, -1]);
+        if (isRoad(cx, cy + 1)) dirs.push([0, 1]);
+        return dirs;
+    };
+
+    /* 公交站台：在商圈里按哈希挑 3 处"只有一面临街"的干净地块 */
+    const shelterCells = [];
+    {
+        const cand = [];
+        for (let cy = 1; cy < MAP_H - 1; cy++) {
+            for (let cx = 1; cx < MAP_W - 1; cx++) {
+                const i = cy * MAP_W + cx;
+                if (cells[i] !== 1 || roadMask[i] === 1) continue;
+                const d = districtAt(cx, cy);
+                if (!d || !(d.dense || d.density >= 0.72)) continue;
+                const dirs = facingDirs(cx, cy);
+                if (dirs.length !== 1) continue;
+                cand.push({ i, cx, cy, dir: dirs[0], k: hash01(i * 61 + 7) });
+            }
+        }
+        cand.sort((a, b) => a.k - b.k);
+        for (const c of cand) {
+            if (shelterCells.length >= 3) break;
+            let far = true;
+            for (const s of shelterCells) {
+                if (Math.hypot(s.cx - c.cx, s.cy - c.cy) < 5) far = false;
+            }
+            if (far) shelterCells.push(c);
+        }
+    }
+    const shelterByCell = new Map();
+    for (const s of shelterCells) shelterByCell.set(s.i, s);
+
+    /** 电缆：三段折线下垂，贴着墙与灯杆之间拉过去 */
+    function cableSpan(ax, ay, az, bx, by, bz, col, sag) {
+        const dx = bx - ax, dy = by - ay, dz = bz - az;
+        const SEG = 3;
+        for (let s = 0; s < SEG; s++) {
+            const t0 = s / SEG, t1 = (s + 1) / SEG;
+            const x0 = ax + dx * t0, z0 = az + dz * t0;
+            const y0 = ay + dy * t0 - sag * 4 * t0 * (1 - t0);
+            const x1 = ax + dx * t1, z1 = az + dz * t1;
+            const y1 = ay + dy * t1 - sag * 4 * t1 * (1 - t1);
+            const sx = x1 - x0, sy = y1 - y0, sz = z1 - z0;
+            const len = Math.hypot(sx, sy, sz) * 1.08;
+            if (len < 0.05) continue;
+            const mx = (x0 + x1) / 2, my = (y0 + y1) / 2, mz = (z0 + z1) / 2;
+            pushChunked(propGeos, Math.abs(sx) > Math.abs(sz)
+                ? boxGeo(len, 0.045, 0.045, mx, my, mz, col, { z: Math.atan2(sy, sx) })
+                : boxGeo(0.045, 0.045, len, mx, my, mz, col, { x: -Math.atan2(sy, sz) }));
+        }
+    }
+
+    for (let cy = 1; cy < MAP_H - 1; cy++) {
+        for (let cx = 1; cx < MAP_W - 1; cx++) {
+            const i = cy * MAP_W + cx;
+            if (cells[i] !== 1 || roadMask[i] === 1) continue;
+            const shelter = shelterByCell.get(i);
+            const dirs = shelter ? [shelter.dir] : facingDirs(cx, cy);
+            if (!dirs.length) continue;
+            const d = districtAt(cx, cy);
+            if (!d) continue;
+            const w = cellToWorld(cx, cy);
+            const dir = dirs[Math.floor(hash01(i * 53 + 11) * dirs.length)];
+            const dxn = dir[0], dzn = dir[1];
+            const ex = w.x + dxn * (CELL / 2), ez = w.z + dzn * (CELL / 2);
+            // 前区坐标：ed = 离路缘往里的米数，al = 沿街面的米数
+            const at = (ed, al) => (dxn !== 0
+                ? { x: ex - dxn * ed, z: ez + al }
+                : { x: ex + al, z: ez - dzn * ed });
+            const metal = shadeHex(d.roof, 0.08);
+            const dark = shadeHex(d.roof, -0.08);
+            const stone = shadeHex(d.wall[2] || d.wall[0], -0.10);
+            const across = dxn !== 0 ? 0.55 : 1.05;     // x 向尺寸
+            const alongD = dxn !== 0 ? 1.05 : 0.55;     // z 向尺寸
+            // 夜间自己会亮的灯箱：走 lampGeos（同一套昼夜亮度曲线，0 次新增 draw call）
+            const lit = (g, hex, boost) => {
+                setGlow(g, hex, boost);
+                pushChunked(lampGeos, g);
+            };
+
+            if (shelter) {
+                // ---- 公交站台：雨棚 + 站牌灯箱 + 长椅 + 线路牌 ----
+                const c0 = at(3.3, 0);
+                const gy = hAtWorld(c0.x, c0.z) + 0.10;
+                const half = 1.6;
+                for (const s of [-1, 1]) {
+                    const p = at(3.3, s * half);
+                    pushChunked(propGeos, detailGeo(0.11, 2.45, 0.11, p.x, gy + 1.22, p.z, dark, SIDE_FACES));
+                }
+                // 雨棚（朝路面一侧略低）
+                pushChunked(propGeos, dxn !== 0
+                    ? boxGeo(1.55, 0.10, half * 2 + 0.5, c0.x, gy + 2.55, c0.z, metal, { z: dxn * 0.09 })
+                    : boxGeo(half * 2 + 0.5, 0.10, 1.55, c0.x, gy + 2.55, c0.z, metal, { x: -dzn * 0.09 }));
+                // 背板（靠建筑一侧）
+                const back = at(4.25, 0);
+                pushChunked(propGeos, detailGeo(dxn !== 0 ? 0.06 : half * 2, 1.7, dxn !== 0 ? half * 2 : 0.06,
+                    back.x, gy + 1.25, back.z, shadeHex(d.wall[0], 0.06), SIDE_FACES));
+                // 长椅：坐板 + 两条腿
+                const b0 = at(3.85, -0.2);
+                pushChunked(propGeos, detailGeo(dxn !== 0 ? 0.42 : 1.7, 0.08, dxn !== 0 ? 1.7 : 0.42,
+                    b0.x, gy + 0.48, b0.z, '#6d747c', [2]));
+                for (const s of [-1, 1]) {
+                    const p = at(3.85, -0.2 + s * 0.7);
+                    pushChunked(propGeos, detailGeo(0.30, 0.44, 0.30, p.x, gy + 0.22, p.z, dark, SIDE_FACES));
+                }
+                // 线路牌：杆 + 灯箱（灯箱进 lampGeos，夜里自己会亮）
+                const sp = at(3.0, half + 0.9);
+                pushChunked(propGeos, detailGeo(0.10, 2.7, 0.10, sp.x, gy + 1.35, sp.z, dark, SIDE_FACES));
+                const box = dxn !== 0
+                    ? boxGeo(0.16, 1.05, 0.72, sp.x, gy + 2.0, sp.z, null)
+                    : boxGeo(0.72, 1.05, 0.16, sp.x, gy + 2.0, sp.z, null);
+                lit(box, '#ffd890', 1.15);
+                colliders.push({
+                    x: c0.x, z: c0.z,
+                    hw: dxn !== 0 ? 0.95 : half + 0.3, hd: dxn !== 0 ? half + 0.3 : 0.95,
+                    h: gy + 2.6,
+                });
+                furn.shelters++;
+                continue;
+            }
+
+            const slot = hash01(i * 53 + 13);
+            // ---- 隔离柱：商圈临街面每 8 米一根，贴路缘往里 1.05 米 ----
+            if ((d.dense || d.density >= 0.72) && hash01(i * 53 + 17) < 0.55) {
+                for (let k = -1; k <= 1; k++) {
+                    const al = k * 8 + (hash01(i * 53 + 19 + k) - 0.5) * 2.6;
+                    const p = at(1.05, al);
+                    if (solidAt(p.x, p.z, 0.4)) continue;
+                    const gy = hAtWorld(p.x, p.z) + 0.10;
+                    pushChunked(propGeos, detailGeo(0.13, 0.82, 0.13, p.x, gy + 0.41, p.z, dark, SIDE_FACES));
+                    pushChunked(propGeos, detailGeo(0.17, 0.07, 0.17, p.x, gy + 0.85, p.z, '#c8c4bc', SIDE_FACES));
+                    furn.bollards++;
+                }
+            }
+            // ---- 其余街道家具：一格一件，密度 ~30% ----
+            if (slot >= 0.52) continue;
+            const al = (hash01(i * 53 + 23) - 0.5) * 17;
+            if (slot < 0.14) {
+                // 垃圾桶
+                const p = at(1.5, al);
+                if (solidAt(p.x, p.z, 0.4)) continue;
+                const gy = hAtWorld(p.x, p.z) + 0.10;
+                pushChunked(propGeos, detailGeo(0.52, 0.78, 0.44, p.x, gy + 0.39, p.z, metal, SIDE_FACES));
+                pushChunked(propGeos, detailGeo(0.58, 0.07, 0.50, p.x, gy + 0.81, p.z, dark, SIDE_FACES));
+                pushChunked(propGeos, detailGeo(0.38, 0.02, 0.28, p.x, gy + 0.86, p.z, '#1c1f26', [2]));
+                furn.bins++;
+            } else if (slot < 0.22) {
+                // 消防栓：贴路缘的红色矮柱
+                const p = at(1.3, al);
+                if (solidAt(p.x, p.z, 0.4)) continue;
+                const gy = hAtWorld(p.x, p.z) + 0.10;
+                pushChunked(propGeos, detailGeo(0.30, 0.62, 0.30, p.x, gy + 0.31, p.z, '#a8443c', SIDE_FACES));
+                pushChunked(propGeos, detailGeo(0.38, 0.10, 0.38, p.x, gy + 0.67, p.z, '#8e3630', SIDE_FACES));
+                pushChunked(propGeos, detailGeo(dxn !== 0 ? 0.20 : 0.14, 0.14, dxn !== 0 ? 0.14 : 0.20,
+                    p.x + (dzn !== 0 ? 0.19 : 0), gy + 0.47, p.z + (dxn !== 0 ? 0.19 : 0), '#8e3630', SIDE_FACES));
+                furn.hydrants++;
+            } else if (slot < 0.30) {
+                // 自动售货机：贴着建筑前区的内边，机面朝路，夜里亮
+                const p = at(3.95, al * 0.7);
+                if (solidAt(p.x, p.z, 0.6)) continue;
+                const gy = hAtWorld(p.x, p.z) + 0.10;
+                pushChunked(propGeos, detailGeo(dxn !== 0 ? 0.72 : 0.95, 1.88, dxn !== 0 ? 0.95 : 0.72,
+                    p.x, gy + 0.94, p.z, shadeHex(d.accent, -0.22), SIDE_FACES));
+                const face = dxn !== 0
+                    ? boxGeo(0.03, 1.5, 0.78, p.x + dxn * 0.38, gy + 1.05, p.z, null)
+                    : boxGeo(0.78, 1.5, 0.03, p.x, gy + 1.05, p.z + dzn * 0.38, null);
+                lit(face, '#cfe8ff', 1.05);
+                furn.vending++;
+            } else if (slot < 0.40) {
+                // 配电柜（带碰撞盒，站在步道内侧）
+                const p = at(3.9, al * 0.7);
+                if (solidAt(p.x, p.z, 0.9)) continue;
+                const gy = hAtWorld(p.x, p.z) + 0.10;
+                pushChunked(propGeos, detailGeo(across, 1.28, alongD, p.x, gy + 0.64, p.z, metal, SIDE_FACES));
+                pushChunked(propGeos, detailGeo(across + 0.08, 0.09, alongD + 0.08, p.x, gy + 1.32, p.z, dark, [2]));
+                pushChunked(propGeos, detailGeo(across + 0.02, 0.05, alongD - 0.22, p.x, gy + 1.02, p.z, dark, [2]));
+                colliders.push({ x: p.x, z: p.z, hw: across / 2, hd: alongD / 2, h: gy + 1.3 });
+                furn.cabinets++;
+            } else {
+                // 花坛 + 矮灌木
+                const p = at(3.75, al * 0.7);
+                if (solidAt(p.x, p.z, 0.9)) continue;
+                const gy = hAtWorld(p.x, p.z) + 0.10;
+                pushChunked(propGeos, detailGeo(across + 0.35, 0.50, alongD + 0.35, p.x, gy + 0.25, p.z, stone, SIDE_FACES));
+                pushChunked(propGeos, detailGeo(across + 0.45, 0.09, alongD + 0.45, p.x, gy + 0.52, p.z, shadeHex(d.wall[0], 0.10), [2]));
+                pushChunked(propGeos, detailGeo(across + 0.1, 0.34, alongD + 0.1, p.x, gy + 0.72, p.z, '#2f6a3c', SIDE_FACES));
+                pushChunked(propGeos, detailGeo(0.42, 0.30, 0.42, p.x + (dxn !== 0 ? 0.22 : 0), gy + 0.92,
+                    p.z + (dxn !== 0 ? 0 : 0.22), '#3a7d46', SIDE_FACES));
+                furn.planters++;
+            }
+        }
+    }
+
+    /* ---- 挑出的店招布幡（贴在临街立面上方，不挡路） ---- */
+    for (const [i, anchors] of facadeAnchors) {
+        if (hash01(i * 83 + 5) > 0.14) continue;
+        const d = districtAt(i % MAP_W, Math.floor(i / MAP_W));
+        if (!d || !(d.dense || d.oldtown)) continue;
+        const a = anchors[0];
+        const y = Math.min(a.top - 1.6, 6.4);
+        if (y < 4.4) continue;
+        const xFace = a.nx !== 0;
+        const cx = a.x + a.nx * 1.0, cz = a.z + a.nz * 1.0;
+        pushChunked(propGeos, boxGeo(xFace ? 1.85 : 0.05, 1.9, xFace ? 0.05 : 1.85,
+            cx, y - 1.0, cz, shadeHex(d.accent, -0.28)));
+        // 撑杆：从墙挑出去
+        pushChunked(propGeos, xFace
+            ? boxGeo(1.2, 0.05, 0.05, a.x + a.nx * 0.6, y + 0.05, a.z, '#4a4f58')
+            : boxGeo(0.05, 0.05, 1.2, a.x, y + 0.05, a.z + a.nz * 0.6, '#4a4f58'));
+        furn.banners++;
+    }
+
+    /* ---- 灯杆到立面的过街电缆（重庆街头的天际线） ---- */
+    for (const p of poleSpots) {
+        if (hash01(Math.round(p.x * 0.5) * 7 + Math.round(p.z * 0.5) * 13) > 0.34) continue;
+        const pcx = Math.floor((p.x + halfW) / CELL), pcy = Math.floor((p.z + halfH) / CELL);
+        let best = null, bestD = 1e9;
+        for (let dz = -1; dz <= 1; dz++) {
+            const row = pcy + dz;
+            if (row < 0 || row >= MAP_H) continue;
+            for (let dx = -1; dx <= 1; dx++) {
+                const col = pcx + dx;
+                if (col < 0 || col >= MAP_W) continue;
+                const anchors = facadeAnchors.get(row * MAP_W + col);
+                if (!anchors) continue;
+                for (const a of anchors) {
+                    const dist = Math.hypot(a.x - p.x, a.z - p.z);
+                    if (dist > 1.6 && dist < bestD) { bestD = dist; best = a; }
+                }
+            }
+        }
+        if (!best || bestD > 14) continue;
+        const y0 = p.y + 6.8;
+        const y1 = clamp(Math.min(best.top - 0.6, p.y + 6.9), p.y + 4.6, p.y + 6.9);
+        cableSpan(p.x, y0, p.z, best.x, y1, best.z, '#2e3138', 0.55);
+        furn.cables++;
+    }
+
+    /* ---- 跨街横幅：只在商圈 / 老街，两侧都有立面才拉 ---- */
+    for (let cy = 1; cy < MAP_H - 1; cy++) {
+        for (let cx = 1; cx < MAP_W - 1; cx++) {
+            const i = cy * MAP_W + cx;
+            if (roadMask[i] !== 1) continue;
+            if (hash01(i * 71 + 3) > 0.05) continue;
+            const d = districtAt(cx, cy);
+            if (!d || !(d.dense || d.oldtown)) continue;
+            const A = facadeAnchors.get(i - 1);
+            const B = facadeAnchors.get(i + 1);
+            const C = facadeAnchors.get(i - MAP_W);
+            const D = facadeAnchors.get(i + MAP_W);
+            let pa = null, pb = null, alongX = false;
+            if (A && B && A[0].nx > 0 && B[0].nx < 0) { pa = A[0]; pb = B[0]; alongX = true; }
+            else if (C && D && C[0].nz > 0 && D[0].nz < 0) { pa = C[0]; pb = D[0]; }
+            if (!pa || !pb) continue;
+            const span = Math.hypot(pb.x - pa.x, pb.z - pa.z);
+            if (span < 12 || span > 36) continue;
+            const y = 5.9;
+            const mx = (pa.x + pb.x) / 2, mz = (pa.z + pb.z) / 2;
+            const bw2 = Math.min(4.2, span * 0.34);
+            pushChunked(propGeos, alongX
+                ? boxGeo(bw2, 0.9, 0.05, mx, y - 0.45, mz, shadeHex(d.accent, -0.26))
+                : boxGeo(0.05, 0.9, bw2, mx, y - 0.45, mz, shadeHex(d.accent, -0.26)));
+            cableSpan(pa.x, y, pa.z, pb.x, y, pb.z, '#2e3138', 0.7);
+            furn.banners++;
         }
     }
 
@@ -4297,6 +4956,9 @@ export function buildCity(scene, map, opts = {}) {
         dispose: dispose,
         setQuality: setQuality,
         setBlackout: (on) => { blackoutTarget = on ? 1 : 0; },
+        // 路灯灯头表 + 当前路灯亮度（0..1）：夜间地面光池的唯一真源
+        lampSpots: lampSpots,
+        lampLevel: () => state.lampK,
         // 湿路（0..1）：main / 调试 / lookcheck 都可直接调用，天气状态机是正常入口
         setWetness: (k) => setWetness(k),
         wetness: () => wetState,
@@ -4318,6 +4980,12 @@ export function buildCity(scene, map, opts = {}) {
             nodes: nodes.length,
             edges: edges.length,
             colliders: colliders.length,
+        },
+        // 街面细节计数（立面临街件 / 屋顶杂件 / 街面家具）：调密度时看这张表
+        streetDetail: {
+            facade: facadeStats,
+            roof: roofCount,
+            furniture: furn,
         },
         traffic: {
             density: 0.6,

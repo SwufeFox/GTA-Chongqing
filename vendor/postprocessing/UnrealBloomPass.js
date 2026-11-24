@@ -21,7 +21,49 @@ import { LuminosityHighPassShader } from '../shaders/LuminosityHighPassShader.js
  *
  * Reference:
  * - https://docs.unrealengine.com/latest/INT/Engine/Rendering/PostProcessEffects/Bloom/
+ *
+ * ------------------------------------------------------------
+ * vendored patch（Magixyne）— 泛光入口的 HDR 钳制
+ * ------------------------------------------------------------
+ * 原版把场景颜色原样送进 5 级 mip。HDR 场景里太阳 / 镜面高光 / 自发光个别像素
+ * 会远超 fp16 的安全值，甚至变成 Inf；一旦进入模糊链，5 级大核会把它们摊到
+ * 半个屏幕，最终叠加回画面时 Inf 经过 ACES 变成 NaN → 整块硬边黑区
+ * （实测：一个 >1000 的亮斑进入泛光链后，黑区可覆盖 85% 的画面，与 strength /
+ * threshold 都无关，只有整个 pass 关掉才恢复）。
+ * 这里在 high-pass 输出处做两件事，此后各级 mip 都只是有界值的加权和：
+ *   1) 非有限值（NaN / Inf）直接清零；
+ *   2) 有限值钳到 BLOOM_HDR_CLAMP（线性 HDR，32 已经足够亮，ACES 之后接近纯白）。
+ * 升级 vendored three 时要重新应用（找不到锚点会在控制台 warn）。
+ * ------------------------------------------------------------
  */
+/**
+ * 泛光入口 HDR 钳制（vendored patch，说明见文件头）。
+ * 只改 high-pass 的片元输出：不新增 pass，不新增采样。
+ */
+const BLOOM_HDR_CLAMP = 32.0;
+
+function applyHdrClamp( material ) {
+
+	const anchor = 'gl_FragColor = mix( outputColor, texel, alpha );';
+
+	if ( material.fragmentShader.indexOf( anchor ) === - 1 ) {
+
+		console.warn( 'UnrealBloomPass: HDR clamp anchor not found — vendored patch needs re-applying.' );
+		return;
+
+	}
+
+	material.fragmentShader = material.fragmentShader
+		.replace( 'uniform float smoothWidth;', 'uniform float smoothWidth;\n\t\tconst float BLOOM_HDR_CLAMP = ' + BLOOM_HDR_CLAMP.toFixed( 1 ) + ';' )
+		.replace( anchor,
+			'vec4 bloomColor = mix( outputColor, texel, alpha );\n' +
+			'\t\t\tbool bloomFinite = bloomColor.r == bloomColor.r && bloomColor.g == bloomColor.g && bloomColor.b == bloomColor.b;\n' +
+			'\t\t\tgl_FragColor = bloomFinite\n' +
+			'\t\t\t\t? vec4( min( bloomColor.rgb, vec3( BLOOM_HDR_CLAMP ) ), bloomColor.a )\n' +
+			'\t\t\t\t: vec4( 0.0, 0.0, 0.0, bloomColor.a );' );
+
+}
+
 class UnrealBloomPass extends Pass {
 
 	constructor( resolution, strength, radius, threshold ) {
@@ -82,6 +124,8 @@ class UnrealBloomPass extends Pass {
 			vertexShader: highPassShader.vertexShader,
 			fragmentShader: highPassShader.fragmentShader
 		} );
+
+		applyHdrClamp( this.materialHighPassFilter );
 
 		// gaussian blur materials
 

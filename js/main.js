@@ -2672,6 +2672,27 @@ window.NBGame = {
       };
     },
 
+    /**
+     * 后处理链句柄 + 尺寸快照（诊断用：黑块 / 尺寸不同步 / resize 验证）。
+     * 返回真实对象与当前尺寸，仅供 CDP 探针读写，不进游戏逻辑。
+     */
+    post() {
+      return {
+        renderer, composer, renderPass, bloomPass, outputPass, gradePass,
+        size: {
+          css: [window.innerWidth, window.innerHeight],
+          composer: [composer._width, composer._height, composer._pixelRatio],
+          rendererPR: renderer.getPixelRatio(),
+          canvas: [renderer.domElement.width, renderer.domElement.height],
+          rt1: [composer.renderTarget1.width, composer.renderTarget1.height],
+          bloomRes: [bloomPass.resolution.x, bloomPass.resolution.y],
+          bloomBright: [bloomPass.renderTargetBright.width, bloomPass.renderTargetBright.height],
+          bloomMip0: [bloomPass.renderTargetsHorizontal[0].width, bloomPass.renderTargetsHorizontal[0].height],
+          bloomMip4: [bloomPass.renderTargetsHorizontal[4].width, bloomPass.renderTargetsHorizontal[4].height],
+        },
+      };
+    },
+
     /** 调试：强制丢失 WebGL 上下文（验证「渲染中断」遮罩与恢复流程） */
     loseContext() {
       loseCtxExt = loseCtxExt || renderer.getContext().getExtension('WEBGL_lose_context');

@@ -64,7 +64,7 @@ const { QUALITY_PRESETS, fxPreset } = await import('./quality.js');
 const { GRADE_PRESETS, GRADE_TINT, GRADE_FRAG, gradeValues } = await import('./render/grade.js');
 const { createContactShadows, contactFade, contactCaps, CONTACT_RANGE } = await import('./render/contact.js');
 const { createLightPools, poolColor, POOL_RANGE, POOL_CAP, STREAK_CAP } = await import('./render/lightpools.js');
-const { LAMP } = await import('./art/palette.js');
+const { LAMP, DAY } = await import('./art/palette.js');
 
 let failed = 0;
 let passed = 0;
@@ -287,7 +287,8 @@ const cs = createContactShadows(scene, { tier: 'high' });
 
 /* ---------------- 6. 烘焙立面 AO ---------------- */
 {
-  ok(facadeAO(0, 0) < 0.62 && facadeAO(0, 0) > 0.5, '立面 AO：贴地为 0.55', String(facadeAO(0, 0)));
+  ok(facadeAO(0, 0) < 0.74 && facadeAO(0, 0) > 0.70, '立面 AO：贴地为 0.72', String(facadeAO(0, 0)));
+  ok(facadeAO(4.5, 0) > 0.79 && facadeAO(4.5, 0) < 0.83, '立面 AO：4~9 m 从 0.80 起抬', String(facadeAO(4.5, 0)));
   ok(facadeAO(30, 0) > 0.99, '立面 AO：高处不压暗', String(facadeAO(30, 0)));
   ok(facadeAO(4, -1) < facadeAO(4, 1), '立面 AO：檐底比立面暗');
   ok(finite(facadeAO(2, 0), facadeAO(NaN, 0)), '立面 AO：NaN 输入安全');
@@ -312,6 +313,11 @@ const cs = createContactShadows(scene, { tier: 'high' });
   ok(bad === 0, '立面顶点色全部有限且在 0..1', String(bad));
   ok(dark > 0, '立面 AO：确有被压暗的贴地顶点', `dark=${dark}`);
   ok(maxR > 0.2, '立面 AO：没有把立面整体压黑', String(maxR));
+
+  // 远景空气透视：正午雾密度比原来的 0.0009 高 5~40 %（600 m 楼退一层、100 m 内看不出）
+  const prevNoonFog = 0.0009;
+  ok(DAY.fogD >= prevNoonFog * 1.05 && DAY.fogD <= prevNoonFog * 1.4,
+    '正午雾密度 +25%（1.05×~1.4× 原值）', `${prevNoonFog} → ${DAY.fogD}`);
 }
 
 /* ---------------- 结果 ---------------- */

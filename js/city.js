@@ -70,11 +70,17 @@ const lerp = (a, b, t) => a + (b - a) * t;
 /**
  * 立面烘焙 AO 的纯函数部分（lookcheck 直接测这条曲线）：
  *   dy = 离地高度（米），ny = 顶点法线的 y 分量。
- * 贴地 0.3 m 处 0.55（街面遮光最重），9 m 以上回到 1（不压暗）；
+ * 街面遮光只压到 0.72（0~4 m）、4~9 m 再从 0.80 缓到 0.92、9 m 以上回到 1。
+ * 原来的 0.55 让背光立面在白天接近纯黑，分区墙色再亮也读不出颜色；
+ * 0.72 起步仍然保留「街面比楼顶暗」的层次，只是不再把楼底吃掉。
  * 法线朝下的面（檐底 / 阳台底）再乘 0.86。
  */
 export function facadeAO(dy, ny) {
-    const base = 0.55 + 0.45 * smoothstep(0.3, 9.0, Number.isFinite(dy) ? dy : 99);
+    const y = Number.isFinite(dy) ? dy : 99;
+    let base;
+    if (y < 4) base = 0.72;
+    else if (y < 9) base = 0.80 + 0.12 * smoothstep(4, 9, y);
+    else base = 1;
     return (ny < -0.45 ? 0.86 : 1) * base;
 }
 
@@ -454,6 +460,35 @@ function hash01(n) {
     return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
 }
 
+/* ------------------------------------------------------------
+   分区墙色：统一抬亮 8%
+   ------------------------------------------------------------
+   0.55 的立面 AO + ACES 的 toe 让背光立面几乎读不出颜色，
+   即使分区色板本身是蓝灰 / 暖褐。这里把每个墙色的 HSL **明度** +0.08
+   （色相与饱和度原样保留），只在城市网格里用；mapdata 的原始色板
+   保持不动，小地图等读 palettes 的模块不受影响。
+   ------------------------------------------------------------ */
+export const WALL_LIFT = 0.08;
+const _liftHsl = { h: 0, s: 0, l: 0 };
+export function liftHex(hex, dl) {
+    const c = new THREE.Color(hex);
+    c.getHSL(_liftHsl, THREE.SRGBColorSpace);
+    const l = _liftHsl.l + dl;
+    c.setHSL(_liftHsl.h, _liftHsl.s, l > 1 ? 1 : (l < 0 ? 0 : l), THREE.SRGBColorSpace);
+    return '#' + c.getHexString();
+}
+
+const liftedWalls = new Map();
+/** 分区墙色（已抬亮）。同一分区只算一次，返回的数组只读。 */
+export function wallPalette(d) {
+    let w = liftedWalls.get(d);
+    if (!w) {
+        w = d.wall.map((hex) => liftHex(hex, WALL_LIFT));
+        liftedWalls.set(d, w);
+    }
+    return w;
+}
+
 /**
  * 可平铺值噪声：格点索引取模回绕，贴图四边因此严丝合缝。
  * 返回 (x, y) → 0..1，x / y 是贴图像素坐标。
@@ -528,9 +563,10 @@ function makeSurfaceTextures(size, shade) {
 /** 沥青：深灰颗粒 + 雨夜微湿反光坑 + 细裂缝（提亮基础反照率避免夜间死黑） */
 function makeAsphaltTextures() {
     const S = 512;
-    const nOil = tileNoise(S, 5, 12007);
+    // 油渍的半径减半（格子数 5 → 10）；积水同理（3 → 6）
+    const nOil = tileNoise(S, 10, 12007);
     const nMid = tileNoise(S, 21, 12011);
-    const nPuddle = tileNoise(S, 3, 12017);
+    const nPuddle = tileNoise(S, 6, 12017);
     const grain = new Float32Array(S * S);
     const rng = makeRng(12013);
     for (let i = 0; i < grain.length; i++) grain[i] = rng();
@@ -541,14 +577,18 @@ function makeAsphaltTextures() {
         // 油渍与积水的**固定色压暗**必须很轻：贴图 9 米一循环、积水噪声只有 3 格，
         // 压暗 26% 会在沥青上形成一块几米宽的深色椭圆，白天像污渍、夜里像黑洞。
         // 湿感交给 roughness（镜面反射），不要交给 albedo。
-        const oilK = oil > 0.66 ? 1 - (oil - 0.66) * 0.42 : 1;
+        // 斑块对比度再砍 60%（0.42 → 0.168），小半径噪声 → 只留下细碎的油点而不是大块泥斑。
+        const oilK = oil > 0.66 ? 1 - (oil - 0.66) * 0.168 : 1;
         const rawP = (nPuddle(x, y) - 0.62) / 0.12;
         const puddle = rawP <= 0 ? 0 : (rawP >= 1 ? 1 : rawP * rawP * (3 - 2 * rawP));
-        const wetDark = 1 - puddle * 0.10;
-        const v = (0.94 + (grain[y * S + x] - 0.5) * 0.28 + (mid - 0.5) * 0.48) * crack * oilK * wetDark;
-        out.r = 0.255 * v;
-        out.g = 0.265 * v;
-        out.b = 0.298 * v;
+        const wetDark = 1 - puddle * 0.04;
+        // 中频噪声的振幅同样砍 60%（0.48 → 0.192）：这才是白天那块 1~2 米的暗泥斑，
+        // 细颗粒（grain 0.28）保留，沥青的质感靠颗粒和裂缝读，不靠大色块。
+        const v = (0.94 + (grain[y * S + x] - 0.5) * 0.28 + (mid - 0.5) * 0.192) * crack * oilK * wetDark;
+        // 基础灰 ×1.12：原基准线性 0.255 / 0.265 / 0.298（≈ #414450）
+        out.r = 0.2856 * v;
+        out.g = 0.2968 * v;
+        out.b = 0.33376 * v;
         const dampRough = 0.64 + (mid - 0.5) * 0.16 + (oilK < 0.9 ? -0.10 : 0);
         // 0.14 太镜面：没有环境贴图时低粗糙度等于把这一片的天光反射走，反而更黑
         out.rough = dampRough + (0.34 - dampRough) * puddle;
@@ -880,6 +920,85 @@ function cityBoxGeometry(w, h, d, x, y, z) {
         index: boxIndex,
     };
 }
+
+/**
+ * 玻璃幕墙楼体：按 3.2 m 一层切侧面四边形，逐层顶点色 ×(0.9 + 0.1·hash(层))。
+ * 目的是打破整片幕墙一块色的塑料感（同一面墙上下三十层完全同色）。
+ * 仍然并进 glassGeos 的合并缓冲 —— 新增 0 次 draw call，只多一些顶点。
+ * UV 与 applyFacadeUV 同规则：u 沿面宽 / 12.8 m，v 沿高度 / 12.8 m。
+ */
+const GLASS_FLOOR_H = 3.2;
+const GLASS_SPAN = GLASS_FLOOR_H * 4;
+function glassBodyGeometry(w, h, d, x, baseY, z, colorHex, seed) {
+    const floors = Math.max(1, Math.round(h / GLASS_FLOOR_H));
+    const fh = h / floors;
+    const hw = w / 2, hd = d / 2;
+    const x0 = x - hw, x1 = x + hw, z0 = z - hd, z1 = z + hd;
+    const [r, g, b] = hexToRgb(colorHex);
+    const quads = floors * 4 + 1;                       // 四面 × 层 + 顶面
+    const positions = new Float32Array(quads * 4 * 3);
+    const normals = new Float32Array(quads * 4 * 3);
+    const uvs = new Float32Array(quads * 4 * 2);
+    const colors = new Float32Array(quads * 4 * 3);
+    const indices = new Uint16Array(quads * 6);
+    let v = 0, ix = 0;
+    const quad = (px, py, pz, nx, ny, nz, u0, u1, vy0, vy1, k) => {
+        // 四个角：左下 → 右下 → 右上 → 左上（面法线朝外，见下方调用顺序）
+        const cr = r * k, cg = g * k, cb = b * k;
+        const pts = [
+            [px[0], vy0, pz[0], u0], [px[1], vy0, pz[1], u1],
+            [px[1], vy1, pz[1], u1], [px[0], vy1, pz[0], u0],
+        ];
+        const base = v;
+        for (const [ax, ay, az, uu] of pts) {
+            const o = v * 3;
+            positions[o] = ax; positions[o + 1] = ay; positions[o + 2] = az;
+            normals[o] = nx; normals[o + 1] = ny; normals[o + 2] = nz;
+            colors[o] = cr; colors[o + 1] = cg; colors[o + 2] = cb;
+            uvs[v * 2] = uu; uvs[v * 2 + 1] = (ay - baseY) / GLASS_SPAN;
+            v++;
+        }
+        indices[ix++] = base; indices[ix++] = base + 1; indices[ix++] = base + 2;
+        indices[ix++] = base; indices[ix++] = base + 2; indices[ix++] = base + 3;
+    };
+    for (let f = 0; f < floors; f++) {
+        const yb = baseY + f * fh, yt = yb + fh;
+        const k = 0.9 + 0.1 * hash01(f * 7 + seed);
+        // +x / -x 面：u 沿 z 展开（宽度 d）
+        quad([x1, x1], [yb, yb], [z1, z0], 1, 0, 0, 0, d / GLASS_SPAN, yb, yt, k);
+        quad([x0, x0], [yb, yb], [z0, z1], -1, 0, 0, 0, d / GLASS_SPAN, yb, yt, k);
+        // +z / -z 面：u 沿 x 展开（宽度 w）
+        quad([x0, x1], [yb, yb], [z1, z1], 0, 0, 1, 0, w / GLASS_SPAN, yb, yt, k);
+        quad([x1, x0], [yb, yb], [z0, z0], 0, 0, -1, 0, w / GLASS_SPAN, yb, yt, k);
+    }
+    // 顶面：贴图取边角（纯墙色），用最后一层的明度
+    {
+        const yt = baseY + h;
+        const base = v;
+        const pts = [[x0, z0], [x1, z0], [x1, z1], [x0, z1]];
+        const k = 0.9 + 0.1 * hash01((floors - 1) * 7 + seed);
+        for (const [px, pz] of pts) {
+            const o = v * 3;
+            positions[o] = px; positions[o + 1] = yt; positions[o + 2] = pz;
+            normals[o] = 0; normals[o + 1] = 1; normals[o + 2] = 0;
+            colors[o] = r * k; colors[o + 1] = g * k; colors[o + 2] = b * k;
+            uvs[v * 2] = 0.02; uvs[v * 2 + 1] = 0.02;
+            v++;
+        }
+        indices[ix++] = base; indices[ix++] = base + 2; indices[ix++] = base + 1;
+        indices[ix++] = base; indices[ix++] = base + 3; indices[ix++] = base + 2;
+    }
+    return {
+        attributes: {
+            position: new THREE.BufferAttribute(positions, 3),
+            normal: new THREE.BufferAttribute(normals, 3),
+            uv: new THREE.BufferAttribute(uvs, 2),
+            color: new THREE.BufferAttribute(colors, 3),
+        },
+        index: new THREE.BufferAttribute(indices, 1),
+    };
+}
+
 
 /** 盒体（可旋转），自动带顶点色 */
 function boxGeo(w, h, d, x, y, z, color, rot) {
@@ -2158,7 +2277,7 @@ export function buildCity(scene, map, opts = {}) {
     });
     const matGlass = new THREE.MeshStandardMaterial({
         map: facadeGlass.map, emissiveMap: facadeGlass.emissive, emissive: 0xffffff, emissiveIntensity: 0,
-        vertexColors: true, roughness: 0.18, metalness: 0.16, envMapIntensity: 1.4,
+        vertexColors: true, roughness: 0.18, metalness: 0.16, envMapIntensity: 1.6,
     });
     // 第二套住宅立面（与 matWall 交错使用，避免全城同一个花色）
     const matWall2 = new THREE.MeshStandardMaterial({
@@ -2413,7 +2532,10 @@ export function buildCity(scene, map, opts = {}) {
     const cWhite = new THREE.Color('#ffffff');
     const cRunway = new THREE.Color('#2a2c33');
     const cRunwayMark = new THREE.Color('#e8e8e0');
+    // 轮迹磨光带：车道中心 ±2.2 m 的两条 5% 提亮带（见铺路代码）
+    const cRoadWear = cRoad.clone().multiplyScalar(1.05);
     const roadColor = () => cRoad;
+    const roadWearColor = () => cRoadWear;
     const walkColor = () => cWalk;
     const frontColor = () => cFront;
     const markColor = () => cWhite;
@@ -2860,6 +2982,21 @@ export function buildCity(scene, map, opts = {}) {
                 }
                 if (!vBand && !hBand) groundPatch(roadBuf, ax0, az0, ax1, az1, 0.02, roadColor, ROAD_SUBDIV);
 
+                /* 轮迹磨光带：车道中心 ±2.2 m 两条 0.9 m 宽的淡带（约 5% 提亮）。
+                   沥青贴图 9 米一循环、噪声两边对称，光靠 albedo 读不出「车压出来的两条亮痕」；
+                   这里用顶点色提亮两条长条（同在 roadBuf 里合并，新增 0 次 draw call）。
+                   路口整块跳过：那里没有连续的行车轨迹，叠四条出来反而像斑马线。 */
+                if (!inter) {
+                    const WEAR_OFF = 2.2, WEAR_HW = 0.45, WEAR_Y = 0.03;
+                    if (vBand) {
+                        groundPatch(roadBuf, wc - WEAR_OFF - WEAR_HW, z0, wc - WEAR_OFF + WEAR_HW, z1, WEAR_Y, roadWearColor, 1);
+                        groundPatch(roadBuf, wc + WEAR_OFF - WEAR_HW, z0, wc + WEAR_OFF + WEAR_HW, z1, WEAR_Y, roadWearColor, 1);
+                    } else if (hBand) {
+                        groundPatch(roadBuf, x0, zc - WEAR_OFF - WEAR_HW, x1, zc - WEAR_OFF + WEAR_HW, WEAR_Y, roadWearColor, 1);
+                        groundPatch(roadBuf, x0, zc + WEAR_OFF - WEAR_HW, x1, zc + WEAR_OFF + WEAR_HW, WEAR_Y, roadWearColor, 1);
+                    }
+                }
+
                 // 人行道：直线段直接用两条通长的铺装带（每带内圈步道 + 外圈前区），
                 // 路口 / 转弯才拆成四角 + 四臂 —— 几何完全一致，但直线段的面片数少一半以上
                 if (vBand && !hBand) {
@@ -3256,7 +3393,7 @@ export function buildCity(scene, map, opts = {}) {
                 const cfb = footBase(bx, bz, slabW, slabD);
                 const body = cityBoxGeometry(slabW, rowH, slabD, bx, cfb.top + rowH / 2, bz);
                 applyFacadeUV(body, slabW, rowH, slabD, 3.2);
-                setColor(body, d ? pick(rng, d.wall) : '#8d8798');
+                setColor(body, d ? pick(rng, wallPalette(d)) : '#8d8798');
                 pushChunked(wallGeos, body);
                 pushChunked(propGeos, boxGeo(slabW + 0.6, 0.4, slabD + 0.6, bx, cfb.top + rowH + 0.2, bz, d ? d.roof : '#4a4553'));
                 if (cfb.bottom < cfb.top - 0.4) {
@@ -3464,7 +3601,7 @@ export function buildCity(scene, map, opts = {}) {
             const t = (rng() + rng() + rng()) / 3;      // 近似正态
             const h = Math.max(2.5, lerp(hMin, hMax, Math.pow(t, st.dense ? 0.8 : 1.15)));
             const glassy = d ? (d.glassy > 0.5 ? true : (d.glassy > 0.25 && rng() < 0.4)) : false;
-            const wallCol = d ? pick(rng, d.wall) : '#9aa0a8';
+            const wallCol = d ? pick(rng, wallPalette(d)) : '#9aa0a8';
             const roofCol = d ? d.roof : '#6b6b6b';
             const neonCol = d ? (rng() < 0.5 ? d.neon : d.accent) : '#ff6bd6';
             // 霓虹招牌只铺在 NEON_SHARE 的楼面上（其余楼只留暖色门灯/橱窗）。
@@ -3500,9 +3637,13 @@ export function buildCity(scene, map, opts = {}) {
                 pushChunked(propGeos, boxGeo(bw, plinthH, bd, bx, (fb.top + fb.bottom) / 2, bz, '#4a4550'));
             }
 
-            const body = cityBoxGeometry(bw, h, bd, bx, baseY + h / 2, bz);
-            applyFacadeUV(body, bw, h, bd, 3.2);
-            setColor(body, wallCol);
+            const body = glassy
+                ? glassBodyGeometry(bw, h, bd, bx, baseY, bz, wallCol, i)
+                : cityBoxGeometry(bw, h, bd, bx, baseY + h / 2, bz);
+            if (!glassy) {
+                applyFacadeUV(body, bw, h, bd, 3.2);
+                setColor(body, wallCol);
+            }
             // 两套住宅立面交错，避免整城同一个窗格花色
             const useAlt = !glassy && rng() < 0.45;
             pushChunked(glassy ? glassGeos : (useAlt ? wallGeos2 : wallGeos), body);
@@ -4009,7 +4150,7 @@ export function buildCity(scene, map, opts = {}) {
                 : { x: ex + al, z: ez - dzn * ed });
             const metal = shadeHex(d.roof, 0.08);
             const dark = shadeHex(d.roof, -0.08);
-            const stone = shadeHex(d.wall[2] || d.wall[0], -0.10);
+            const stone = shadeHex(wallPalette(d)[2] || wallPalette(d)[0], -0.10);
             const across = dxn !== 0 ? 0.55 : 1.05;     // x 向尺寸
             const alongD = dxn !== 0 ? 1.05 : 0.55;     // z 向尺寸
             // 夜间自己会亮的灯箱：走 lampGeos（同一套昼夜亮度曲线，0 次新增 draw call）
@@ -4034,7 +4175,7 @@ export function buildCity(scene, map, opts = {}) {
                 // 背板（靠建筑一侧）
                 const back = at(4.25, 0);
                 pushChunked(propGeos, detailGeo(dxn !== 0 ? 0.06 : half * 2, 1.7, dxn !== 0 ? half * 2 : 0.06,
-                    back.x, gy + 1.25, back.z, shadeHex(d.wall[0], 0.06), SIDE_FACES));
+                    back.x, gy + 1.25, back.z, shadeHex(wallPalette(d)[0], 0.06), SIDE_FACES));
                 // 长椅：坐板 + 两条腿
                 const b0 = at(3.85, -0.2);
                 pushChunked(propGeos, detailGeo(dxn !== 0 ? 0.42 : 1.7, 0.08, dxn !== 0 ? 1.7 : 0.42,
@@ -4122,7 +4263,7 @@ export function buildCity(scene, map, opts = {}) {
                 if (solidAt(p.x, p.z, 0.9)) continue;
                 const gy = hAtWorld(p.x, p.z) + 0.10;
                 pushChunked(propGeos, detailGeo(across + 0.35, 0.50, alongD + 0.35, p.x, gy + 0.25, p.z, stone, SIDE_FACES));
-                pushChunked(propGeos, detailGeo(across + 0.45, 0.09, alongD + 0.45, p.x, gy + 0.52, p.z, shadeHex(d.wall[0], 0.10), [2]));
+                pushChunked(propGeos, detailGeo(across + 0.45, 0.09, alongD + 0.45, p.x, gy + 0.52, p.z, shadeHex(wallPalette(d)[0], 0.10), [2]));
                 pushChunked(propGeos, detailGeo(across + 0.1, 0.34, alongD + 0.1, p.x, gy + 0.72, p.z, '#2f6a3c', SIDE_FACES));
                 pushChunked(propGeos, detailGeo(0.42, 0.30, 0.42, p.x + (dxn !== 0 ? 0.22 : 0), gy + 0.92,
                     p.z + (dxn !== 0 ? 0 : 0.22), '#3a7d46', SIDE_FACES));
@@ -4769,7 +4910,11 @@ export function buildCity(scene, map, opts = {}) {
 
         hemi.color.setHex(k.hemiSky);
         hemi.groundColor.setHex(k.hemiGnd);
-        hemi.intensity = k.amb * (1 - blackoutMix * 0.65);
+        /* 白天半球光 +18%：太阳方向光只负责阴影与受光面，背光立面几乎只吃
+           半球光；这一档抬升只加在 hemi 上，sun 不动，所以阴影对比度不变。
+           黄昏 / 夜里 k.sun <= 1.2，倍率回 1.0，夜景不会发灰。 */
+        const hemiDay = k.sun > 1.2 ? 1.18 : 1.0;
+        hemi.intensity = k.amb * hemiDay * (1 - blackoutMix * 0.65);
 
         skyMat.color.setHex(0xffffff);
         paintSky(k.skyTop, k.skyMid, k.skyHor);

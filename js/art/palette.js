@@ -11,7 +11,9 @@ export const DAY = {
   skyMid: '#8fc0e8',
   skyHor: '#dceaf5',
   fog: '#b2c5da',
-  fogD: 0.0009,
+  // 0.0009 → 0.001125（+25%）：600 m 外的楼要退一层空气透视，100 m 内看不出。
+  // 只抬白天；DUSK / NIGHT 的雾已经是「厚」的那一档，不动。
+  fogD: 0.001125,
   hemiSky: '#a8cbe8',
   hemiGnd: '#58524a',
   sun: '#fff2da',
@@ -23,7 +25,9 @@ export const DUSK = {
   skyMid: '#8a6a7e',
   skyHor: '#e79a63',
   fog: '#8e8b96',
-  fogD: 0.0012,
+  // 与 DAY 同一基准（0.0009）：实际厚度由 atmosphere 的时刻曲线给出，
+  // 这里单独写大会在换成「基准随时刻走」之后把黄昏雾凭空加厚一档。
+  fogD: 0.0009,
   hemiSky: '#9a8296',
   hemiGnd: '#4a4238',
   sun: '#ffb98a',
@@ -35,7 +39,9 @@ export const NIGHT = {
   skyMid: '#182132',
   skyHor: '#2b3546',
   fog: '#1d2532',
-  fogD: 0.0016,
+  // 同上：夜里的厚度来自时刻曲线（0.85 档，约为正午 1.6 倍），
+  // 基准与 DAY 一致 = 夜景的雾与改动前逐像素相同（不再被冻结的旧基准覆盖）。
+  fogD: 0.0009,
   // 地面/路面自发光已归零，夜里的可读性完全靠半球光 + 微弱月光：
   // 这两个色值配合 DAY_KEYS 里 NIGHT 行的 amb≈7.6 才够亮又不发灰。
   // 注意 amb 远高于白天（≈1.05）不是笔误：ACES 色调映射的 toe 会把低照度

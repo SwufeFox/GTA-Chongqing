@@ -240,13 +240,19 @@ export function updateAtmosphere(dt, timeOfDay) {
   else if (h < 20) density = 0.5;
   else density = 0.85;
 
-  // 场景雾：低处更浓，高处更清；再乘天气雾倍率
+  /* 场景雾：低处更浓，高处更清；再乘天气雾倍率。
+     基准必须跟着 city 的调色板走（applyDaylight 每次换时刻都会写 fog.density）：
+     以前这里把第一帧的 density 当成 baseDensity 永久缓存，于是 DAY_KEYS 里的
+     fogD 只在开局那一刻生效，正午加 25% 空气透视根本到不了屏幕上。
+     现在只在「别人写过」时重新取基准 —— 自己刚写下去的值不参与，避免自乘。 */
   if (G.scene && G.scene.fog && G.scene.fog.isFogExp2) {
-    const base = G.scene.fog.userData?.baseDensity ?? G.scene.fog.density;
-    G.scene.fog.userData = G.scene.fog.userData || {};
-    G.scene.fog.userData.baseDensity = base;
+    const fogObj = G.scene.fog;
+    const ud = fogObj.userData || (fogObj.userData = {});
+    if (fogObj.density !== ud.writtenDensity) ud.baseDensity = fogObj.density;
+    const base = ud.baseDensity;
     const altFactor = Math.max(0.4, 1 - (p.y / 150) * 0.6);
-    G.scene.fog.density = base * (0.55 + density * 0.8) * altFactor * wet;
+    fogObj.density = base * (0.55 + density * 0.8) * altFactor * wet;
+    ud.writtenDensity = fogObj.density;
   }
 
   // 雾的基准高度：脚下的地形高度（江面为 0，山顶为 150）

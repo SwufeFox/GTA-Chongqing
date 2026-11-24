@@ -129,12 +129,11 @@ for (const kind of KINDS) {
     if (wheelRatio < 0.35 || wheelRatio > 0.50) fail(`${kind}: 轮径/车高 ${wheelRatio.toFixed(3)} 不在 0.35–0.50`);
   }
 
-  /* (ii.b) 轮距贴合：|zTrack| + 胎壁 ≤ 车身半宽（TRACK_BODY_Y 高度采样）+ 5 mm。
-     卡车 / 厢货 / 救护车保留原来的宽轮距（货箱与轮眉本来就宽），机车不参与。 */
-  const wideStance = kind === 'truck' || kind === 'van' || kind === 'ambulance' || kind === 'moto';
+  /* (ii.b) 轮距贴合：|zTrack| + 胎壁 ≤ 贴合车身半宽 + 5 mm。
+     四轮车全部参与（含卡车 / 厢货 / 救护车），机车没有车身截面，跳过。 */
   const trackZ = ud.wheelSlots && ud.wheelSlots.length ? Math.abs(ud.wheelSlots[0].z) : 0;
   const wheelTube = ud.wheelTube || 0;
-  if (!wideStance) {
+  if (kind !== 'moto') {
     const limit = ud.axleBodyHalf + 0.005;
     if (trackZ + wheelTube > limit) {
       fail(`${kind}: 轮距 ${trackZ.toFixed(3)} + 胎壁 ${wheelTube.toFixed(3)} > 车身半宽 ${ud.axleBodyHalf.toFixed(3)} + 0.005`);

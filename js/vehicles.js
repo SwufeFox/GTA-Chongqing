@@ -876,8 +876,8 @@ function buildVehicleMesh(v) {
   let roofY = 1.35;
   let roofTop = roofY;          // 车顶 loft 的最高点（顶灯的安装基准）
   let hullSecs = null;          // 四轮车车身截面（灯组/侧转向灯贴面用）
-  let zTrack = W * 0.47;        // 轮心 |z|（默认宽轮距：卡车 / 厢货）
-  let axleBodyHalf = 0;         // 轮距贴合用的车身半宽（TRACK_BODY_Y 高度）
+  let zTrack = 0;               // 轮心 |z|：四轮车在下面按车身截面算
+  let axleBodyHalf = 0;         // 轮胎贴合用的车身半宽（0.42 m 与轴高取小）
 
   if (kind === 'moto') {
     /* --- 赛博重机：流线油箱整流罩 + 暴露车架引擎散热片 + 双倒置前叉 + 数字仪表 --- */
@@ -1032,19 +1032,25 @@ function buildVehicleMesh(v) {
     const hull = mkSec(lowerSec);
     const cabin = mkSec(cabinSec);
     hullSecs = hull;
-    /* 轮距从车身截面算：胎壁只比车身半宽凸出 3 mm（验收允许几毫米）。
-       参考高度固定用 0.42（旧轮轴高度）：轮径变小不该把轮距一起收窄，
-       否则 sedan 的轮子会缩进下裙、整辆车看起来像贴地滑行。
-       车身没有轮拱开口，收进车身 12 mm 会让轮辋被车身完全遮住。 */
+    /* 轮距贴合车身：轮胎外壁比车身半宽缩进 3 mm（验收允许凸出 5 mm）。
+       车身没有轮拱开口，轮辋要靠轮距放到车身外缘才看得见；但厢货/卡车
+       车身宽，旧版 W*0.47 的宽轮距会让轮胎悬在裙板外侧，看着像掉下来的轮子。
+       0.42 m 与轴高 wR 两处都取样：轴高处下裙更窄时按窄的收，胎壁才不会
+       从裙板下沿探出去。 */
     {
       const tube = wR * 0.21;
       const bhF = hullHalfWidthAt(hull, L * 0.32, TRACK_BODY_Y, 3.8);
       const bhR = hullHalfWidthAt(hull, -L * 0.32, TRACK_BODY_Y, 3.8);
-      axleBodyHalf = Math.min(bhF, bhR);
-      if (kind !== 'truck' && kind !== 'van' && kind !== 'ambulance') {
-        // 0.36·W 只是防止轮距过窄的保底；贴合车身优先
-        zTrack = Math.max(0.36 * W, axleBodyHalf - tube + 0.003);
-      }
+      const bhTrack = Math.min(bhF, bhR);
+      const bhAxle = Math.min(
+        hullHalfWidthAt(hull, L * 0.32, wR, 3.8),
+        hullHalfWidthAt(hull, -L * 0.32, wR, 3.8),
+      );
+      const tall = kind === 'truck' || kind === 'van' || kind === 'ambulance' || kind === 'suv';
+      axleBodyHalf = tall ? Math.min(bhTrack, bhAxle) : bhTrack;
+      // 保底只防轮距过窄：轿车 0.42·W；厢货/救护车下裙比 0.42·W 还窄，按 0.30·W 兜底
+      const floor = (tall ? 0.30 : 0.42) * W;
+      zTrack = Math.max(floor, axleBodyHalf - tube - 0.003);
     }
 
     paint.push({ geo: loftX(hull, 14, 3.8), color: v.color });
@@ -1105,7 +1111,6 @@ function buildVehicleMesh(v) {
     const flareH = kind === 'suv' || kind === 'truck' ? 0.14 : 0.11;
     const flareD = kind === 'sports' || kind === 'suv' ? 0.06 : 0.05;
     if (hasFlare) {
-      const wideStance = kind === 'truck' || kind === 'van' || kind === 'ambulance';
       const archR = wR + 0.04;
       for (const wx of [L * 0.32, -L * 0.32]) {
         for (const sz of [-1, 1]) {
@@ -1113,7 +1118,7 @@ function buildVehicleMesh(v) {
             const ax = wx + Math.cos(a) * archR;
             const ay = wR + Math.sin(a) * archR;
             // 轮眉中心贴着该处车身半宽（不是写死的 W*0.49），外表面外凸 2 cm
-            const zBody = wideStance ? W * 0.49 : hullHalfWidthAt(hull, ax, ay, 3.8) + 0.02 - flareD * 0.5;
+            const zBody = hullHalfWidthAt(hull, ax, ay, 3.8) + 0.02 - flareD * 0.5;
             trim.push({
               geo: new THREE.BoxGeometry(0.27, flareH, flareD),
               x: ax,

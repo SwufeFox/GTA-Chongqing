@@ -137,6 +137,83 @@ export async function preload(keys = []) {
   return { ok, failed };
 }
 
+/* ---------------- 纹理 ---------------- */
+
+/* 已加载的 THREE.Texture（key → Texture）与失败 key。纹理加载是「有则更好」，
+   清单缺项 / 404 / 解码失败都只记失败并保留程序化贴图，绝不抛异常。 */
+const textureCache = Object.create(null);
+const texturePending = Object.create(null);
+const textureFailed = new Set();
+
+/**
+ * 预加载若干纹理 key。清单没有的 key 记为失败，不抛异常。
+ * @param {string[]} keys
+ * @param {any} [renderer] 可选 WebGLRenderer；不给则各向异性固定上限 4
+ * @returns {Promise<{ok:string[], failed:string[]}>}
+ */
+export async function preloadTextures(keys = [], renderer = null) {
+  if (!manifest) await loadManifest();
+  const list = Array.isArray(keys) ? keys : [];
+
+  let maxAniso = 4;
+  if (renderer && renderer.capabilities && typeof renderer.capabilities.getMaxAnisotropy === 'function') {
+    maxAniso = Math.min(4, renderer.capabilities.getMaxAnisotropy() || 0) || 1;
+  }
+
+  await Promise.all(list.map(async (key) => {
+    if (textureCache[key]) return;
+    if (texturePending[key]) return texturePending[key];
+
+    const e = entry('textures', key);
+    if (!e) {
+      textureFailed.add(key);
+      warnOnce(`纹理 ${key} 不在清单中，使用程序化贴图`);
+      return;
+    }
+
+    texturePending[key] = (async () => {
+      try {
+        const THREE = await import('../vendor/three.module.js');
+        const loader = new THREE.TextureLoader();
+        const tex = await new Promise((resolve, reject) => {
+          loader.load(e.url, resolve, undefined, reject);
+        });
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.wrapS = THREE.RepeatWrapping;
+        tex.wrapT = THREE.RepeatWrapping;
+        tex.anisotropy = maxAniso;
+        tex.generateMipmaps = true;
+        tex.minFilter = THREE.LinearMipmapLinearFilter;
+        tex.magFilter = THREE.LinearFilter;
+        tex.needsUpdate = true;
+        textureCache[key] = tex;
+        textureFailed.delete(key);
+      } catch (err) {
+        textureFailed.add(key);
+        warnOnce(`纹理 ${key} 加载失败，使用程序化贴图`, err);
+      } finally {
+        delete texturePending[key];
+      }
+    })();
+    return texturePending[key];
+  }));
+
+  const ok = [];
+  const failed = [];
+  for (const k of list) (textureCache[k] ? ok : failed).push(k);
+  return { ok, failed };
+}
+
+/** 已加载的纹理；没有就返回 null（调用方保留程序化贴图）。 */
+export function texture(key) {
+  return textureCache[key] || null;
+}
+
+/** 纹理加载状态（调试 / 启动日志）。 */
+export function textureStatus() {
+  return { loaded: Object.keys(textureCache), failed: Array.from(textureFailed) };
+}
+
 /* ---------------- 使用 ---------------- */
 
 /**
@@ -159,5 +236,7 @@ export function assetStatus() {
     textures: manifest ? Object.keys(manifest.textures).length : 0,
     cached: Object.keys(sceneCache),
     failed: Array.from(failedKeys),
+    texturesCached: Object.keys(textureCache),
+    texturesFailed: Array.from(textureFailed),
   };
 }

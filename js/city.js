@@ -13,6 +13,7 @@ import { DAY, DUSK, NIGHT, BLOOM, EXPOSURE, NEON_SHARE, WINDOW_NIGHT, LAMP } fro
 import { ASPHALT_HALF, ASPHALT_LIFT } from './world/streets.js';
 import { fxPreset, QUALITY_PRESETS } from './quality.js';
 import { G } from './state.js';
+import { texture } from './assets.js';
 
 // 静态网格按世界格分块，兼顾视锥裁剪和绘制次数。
 const CHUNK_CELLS = 30;
@@ -256,6 +257,30 @@ function canvasTexture(canvas, opt) {
 
 /** 赛博夜窗灯：适度饱和的暖黄 / 霓虹青 / 品红 / 暖白，既有夜色层次又不成马赛克 */
 const CYBER_WINDOW_COLORS = ['#c99e52', '#4c9eb5', '#9e5676', '#b88346', '#4a9484', '#d4c290'];
+
+/**
+ * 生成立面纹理 × 程序化窗格合成（仅旧城 plaster 用）。
+ * 生成图本身没有窗洞，直接替换会丢掉白天的窗框/空调/层线；这里用 multiply
+ * 把程序化立面的结构（窗洞、窗框、层间线）压到生成图表面，窗洞位置与
+ * emissiveMap 完全一致，夜里的亮灯窗仍然对得上。
+ * @param {THREE.Texture} base 生成贴图（1024²）
+ * @param {{map:THREE.Texture}} overlay 程序化立面（512² canvas）
+ */
+function makeHybridFacade(base, overlay) {
+    const S = 1024;
+    const c = newCanvas(S, S);
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#d8d6de';
+    ctx.fillRect(0, 0, S, S);
+    const img = base && base.image;
+    if (img) ctx.drawImage(img, 0, 0, S, S);
+    if (overlay && overlay.map && overlay.map.image) {
+        ctx.globalCompositeOperation = 'multiply';
+        ctx.drawImage(overlay.map.image, 0, 0, S, S);
+        ctx.globalCompositeOperation = 'source-over';
+    }
+    return canvasTexture(c, { wrap: true, aniso: 4 });
+}
 
 /**
  * 立面：漫反射（墙+窗）与自发光（夜间亮灯）。
@@ -2258,6 +2283,19 @@ export function buildCity(scene, map, opts = {}) {
     const surfAsphalt = makeAsphaltTextures();
     const surfPaving = makePavingTextures();
     const surfTerrain = makeTerrainTextures();
+
+    /* Gemini 生成的可平铺贴图（boot 里预加载；缺失时全为 null，保留程序化贴图）。
+       纹理 tile 的「世界米数」由几何 UV（road 9m / walk 4.2m / facade 12.8m）决定，
+       街道面稍后用 map.repeat 换成 4.0m / 2.8m，不动任何几何 UV。
+       立面生成图本身就是 4 层 × 4 窗格 / 12.8m，与 applyFacadeUV 的周期一致，
+       repeat 保持 1 即可复刻现有窗距；旧城 plaster 没有窗洞，需要与程序化
+       窗格合成（makeHybridFacade），否则白天会变成一堵没有窗的墙。 */
+    const texAsphalt = texture('asphalt');
+    const texSidewalk = texture('sidewalk');
+    const texFacadeConcrete = texture('facade_concrete');
+    const texFacadeGlass = texture('facade_glass');
+    const texFacadeOldtown = texture('facade_oldtown');
+    const facadeWall2Map = texFacadeOldtown ? makeHybridFacade(texFacadeOldtown, facadeWall2) : null;
     const waterNormal = makeWaterNormal();
     const glowTex = makeGlowTexture();
     const neonAtlasV = makeNeonAtlas(true);
@@ -2270,24 +2308,33 @@ export function buildCity(scene, map, opts = {}) {
         surfAsphalt.map, surfAsphalt.rough, surfPaving.map, surfPaving.rough,
         surfTerrain.map, surfTerrain.rough,
         neonAtlasV.texture, neonAtlasH.texture, hqSignTex, clubSignTex);
+    if (facadeWall2Map) ownedTextures.push(facadeWall2Map);
 
     const matWall = new THREE.MeshStandardMaterial({
-        map: facadeWall.map, emissiveMap: facadeWall.emissive, emissive: 0xffffff, emissiveIntensity: 0,
+        map: texFacadeConcrete || facadeWall.map, emissiveMap: facadeWall.emissive, emissive: 0xffffff, emissiveIntensity: 0,
         vertexColors: true, roughness: 0.86, metalness: 0,
     });
     const matGlass = new THREE.MeshStandardMaterial({
-        map: facadeGlass.map, emissiveMap: facadeGlass.emissive, emissive: 0xffffff, emissiveIntensity: 0,
+        map: texFacadeGlass || facadeGlass.map, emissiveMap: facadeGlass.emissive, emissive: 0xffffff, emissiveIntensity: 0,
         vertexColors: true, roughness: 0.18, metalness: 0.16, envMapIntensity: 1.6,
     });
     // 第二套住宅立面（与 matWall 交错使用，避免全城同一个花色）
     const matWall2 = new THREE.MeshStandardMaterial({
-        map: facadeWall2.map, emissiveMap: facadeWall2.emissive, emissive: 0xffffff, emissiveIntensity: 0,
+        map: facadeWall2Map || facadeWall2.map, emissiveMap: facadeWall2.emissive, emissive: 0xffffff, emissiveIntensity: 0,
         vertexColors: true, roughness: 0.9, metalness: 0,
     });
     const matShop = new THREE.MeshStandardMaterial({
         map: shopFront.map, emissiveMap: shopFront.emissive, emissive: 0xffffff, emissiveIntensity: 0,
         vertexColors: true, roughness: 0.42, metalness: 0.16, envMapIntensity: 1.25,
     });
+    /* 生成立面的线性反照率远低于原程序化立面（sRGB 均值：混凝土 0.49 / 旧城 0.62 /
+       玻璃 0.38，程序化墙底约 0.89），直接贴到 matWall 上会把背光立面压成黑块。
+       这里用材质 color 做一次线性增益（不改 emissiveMap，夜间窗灯照常对齐），
+       把三种立面的曝光拉回程序化版本的水平。 */
+    const GEN_FACADE_GAIN = 2.9;
+    if (texFacadeConcrete) matWall.color.setScalar(GEN_FACADE_GAIN);
+    if (facadeWall2Map) matWall2.color.setScalar(GEN_FACADE_GAIN);
+    if (texFacadeGlass) matGlass.color.setScalar(GEN_FACADE_GAIN);
     const matRoof = new THREE.MeshStandardMaterial({
         map: roofTex, vertexColors: true, roughness: 0.95, metalness: 0.0,
     });
@@ -2298,7 +2345,7 @@ export function buildCity(scene, map, opts = {}) {
     });
     // 路面单独材质：适度湿地反光且保留路面清晰度
     const matRoad = new THREE.MeshStandardMaterial({
-        map: surfAsphalt.map, roughnessMap: surfAsphalt.rough,
+        map: texAsphalt || surfAsphalt.map, roughnessMap: surfAsphalt.rough,
         vertexColors: true, roughness: 0.85, metalness: 0.14, envMapIntensity: 1.25,
         emissive: 0x161826, emissiveIntensity: 0.0,
     });
@@ -2308,7 +2355,7 @@ export function buildCity(scene, map, opts = {}) {
     });
     // 人行道：潮湿石板贴图
     const matSidewalk = new THREE.MeshStandardMaterial({
-        map: surfPaving.map, roughnessMap: surfPaving.rough,
+        map: texSidewalk || surfPaving.map, roughnessMap: surfPaving.rough,
         vertexColors: true, roughness: 0.84, metalness: 0.10, envMapIntensity: 1.05,
         emissive: 0x2e2a3e, emissiveIntensity: 0.0,
     });
@@ -2515,6 +2562,18 @@ export function buildCity(scene, map, opts = {}) {
     const TILE_WALK = 4.2;
     const TILE_GROUND = 14;
     const tileOf = (buf) => (buf === roadBuf ? TILE_ROAD : buf === sidewalkBuf ? TILE_WALK : TILE_GROUND);
+
+    /* 生成纹理是 1024² + mipmap，几何 UV 仍按 9m / 4.2m 世界周期写入；
+       这里只调 map.repeat，把贴图实际格子压到 4.0m / 2.8m，避免大块重复。
+       roughnessMap 保持程序化贴图自己的 UV（three 对每张贴图分别应用 transform）。 */
+    if (texAsphalt) {
+        texAsphalt.repeat.set(TILE_ROAD / 4.0, TILE_ROAD / 4.0);
+        texAsphalt.needsUpdate = true;
+    }
+    if (texSidewalk) {
+        texSidewalk.repeat.set(TILE_WALK / 2.8, TILE_WALK / 2.8);
+        texSidewalk.needsUpdate = true;
+    }
 
     // 街道杂物专用的随机流：与建筑/棕榈的 rng 分开，改动街面不会重排整座城市
     const streetRng = makeRng(0x7a3f11);

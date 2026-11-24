@@ -47,7 +47,7 @@ import {
   dailyIncome, netWorth, accrueAssets, buy, nearShop, nearProperty,
   SHOP, SHOP_ROWS, AMMO_CEIL, SHOP_POINTS, PROPERTIES,
 } from './economy.js';
-import { loadManifest, assetStatus, model, tex, withFallback } from './assets.js';
+import { loadManifest, assetStatus, model, tex, withFallback, preloadTextures, textureStatus } from './assets.js';
 import { CHAPTERS, FIRST_CHAPTER, CHAPTER_LABELS } from './missions.js';
 import { captureCheckpoint, restoreCheckpoint, clearCheckpoint } from './mission/checkpoint.js';
 import {
@@ -2215,7 +2215,26 @@ function loop() {
 /* ============================================================
    启动
    ============================================================ */
-function boot() {
+/* 生成贴图：先加载再建城，让 matRoad/matSidewalk/立面一次就用上真实纹理；
+   2.5 秒超时兜底——慢网络下先按程序化贴图开门，绝不让标题画面卡住。 */
+const PRELOAD_TEXTURES = ['asphalt', 'sidewalk', 'facade_glass', 'facade_concrete', 'facade_oldtown'];
+const ASSET_TIMEOUT_MS = 2500;
+
+async function boot() {
+  const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  let timedOut = false;
+  const assetsReady = (async () => {
+    await loadManifest('assets/manifest.json');
+    await preloadTextures(PRELOAD_TEXTURES, renderer);
+  })().catch((err) => console.warn('[assets] 纹理预加载异常', err));
+  await Promise.race([
+    assetsReady,
+    new Promise((resolve) => setTimeout(() => { timedOut = true; resolve(); }, ASSET_TIMEOUT_MS)),
+  ]);
+  const st = textureStatus();
+  const ms = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
+  console.log(`[assets] 纹理 ${st.loaded.length} 已加载 / ${st.failed.length} 失败${timedOut ? '（超时，先用程序化贴图）' : ''} ${ms}ms`);
+
   buildWorld();
   Input.attach(canvas);
   bindUI();

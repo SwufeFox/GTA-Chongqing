@@ -39,6 +39,7 @@ import { setWeather } from './world/weather.js';
 import { QUALITY_PRESETS, loadTier, saveTier, stepTier, fxPreset } from './quality.js';
 import { createGradePass, applyGradePreset } from './render/grade-pass.js';
 import { createContactShadows } from './render/contact.js';
+import { createLightPools } from './render/lightpools.js';
 import { buildMinimapBase, drawMinimap, drawBigMap } from './minimap.js';
 import { saveGame, loadGame, hasSave } from './save.js';
 import {
@@ -341,6 +342,7 @@ G.audio = Audio;
 let city = null;
 let player = null;
 let contactShadows = null;   // render/contact.js 的实例（buildWorld 里创建）
+let lightPools = null;       // render/lightpools.js 的实例（夜间路灯光池）
 const cameraTarget = new THREE.Vector3();
 let camYaw = Math.PI * 0.75;
 let camAutoHold = 0;     // 鼠标输入后暂停自动回正的剩余时间（秒）
@@ -560,6 +562,8 @@ function buildWorld() {
   initAtmosphere(scene);
   // 接地阴影：车 + 行人各一层 InstancedMesh（最多 2 次 draw call）
   contactShadows = createContactShadows(scene, { tier: settings.quality });
+  // 路灯地面光池：夜间 1 次 draw call（贴片假光，不新增真实光源）
+  lightPools = createLightPools(scene, city.lampSpots);
   initStreet(scene);
   initJobs(scene);
   initPickups(scene, map);
@@ -2151,6 +2155,12 @@ function render(dtReal, simSteps) {
   const gu = gradePass.uniforms.uTime;
   gu.value = (gu.value + dtReal) % 1000;
   contactShadows?.update(dtReal, G);
+  // 路灯光池：亮度跟 city 的 lampK（白天为 0 时整组隐藏），湿路时加反光条
+  if (lightPools) {
+    const wk = G.weather ? G.weather.kind : 'clear';
+    const wetNow = wk === 'rain' ? 1 : (wk === 'drizzle' ? 0.7 : 0);
+    lightPools.update(player ? player.x : 0, player ? player.z : 0, city ? city.lampLevel() : 0, wetNow);
+  }
   // 夜间泛光阈值只需低频同步（0.3 s 一次）
   bloomToneAcc += dtReal;
   if (bloomToneAcc > 0.3) { bloomToneAcc = 0; syncBloomTone(); }
@@ -2647,6 +2657,7 @@ window.NBGame = {
         if (fx.grade !== undefined) gradePass.enabled = !!fx.grade;
         if (fx.contacts !== undefined) contactShadows?.setEnabled(!!fx.contacts);
         if (fx.bloom !== undefined) bloomPass.enabled = !!fx.bloom;
+        if (fx.pools !== undefined) lightPools?.setEnabled(!!fx.pools);
       }
       return {
         quality: settings.quality,
@@ -2655,6 +2666,7 @@ window.NBGame = {
         bloom: { enabled: bloomPass.enabled, strength: Math.round(bloomPass.strength * 100) / 100, threshold: Math.round(bloomPass.threshold * 100) / 100 },
         contacts: contactShadows ? { ...contactShadows.stats } : null,
         wet: city ? { ...city.render.wet } : null,
+        pools: lightPools ? { ...lightPools.stats } : null,
         shadowMap: renderer.shadowMap.enabled ? (city?.shadowInfo?.() ?? null) : null,
         exposure: renderer.toneMappingExposure,
       };

@@ -103,6 +103,18 @@ for (const kind of KINDS) {
   const wheelTris = ud.wheels ? tris(ud.wheels.geometry) : -1;
   if (wheelTris < 0 || wheelTris > WHEEL_BUDGET) fail(`${kind}: 单轮 ${wheelTris} 三角形（预算 ${WHEEL_BUDGET}）`);
 
+  /* (ii.b) 轮距贴合：|zTrack| + 胎壁 ≤ 轴高处车身半宽 + 5 mm。
+     卡车 / 厢货 / 救护车保留原来的宽轮距（货箱与轮眉本来就宽），机车不参与。 */
+  const wideStance = kind === 'truck' || kind === 'van' || kind === 'ambulance' || kind === 'moto';
+  const trackZ = ud.wheelSlots && ud.wheelSlots.length ? Math.abs(ud.wheelSlots[0].z) : 0;
+  const wheelTube = ud.wheelTube || 0;
+  if (!wideStance) {
+    const limit = ud.axleBodyHalf + 0.005;
+    if (trackZ + wheelTube > limit) {
+      fail(`${kind}: 轮距 ${trackZ.toFixed(3)} + 胎壁 ${wheelTube.toFixed(3)} > 车身半宽 ${ud.axleBodyHalf.toFixed(3)} + 0.005`);
+    }
+  }
+
   /* (iii) 车身三角形预算 + 顶点有限 */
   const bodyTris = bodyMeshes.length ? tris(bodyMeshes[0].geometry) : -1;
   if (bodyTris < 0 || bodyTris > BODY_BUDGET) fail(`${kind}: 车身 ${bodyTris} 三角形（预算 ${BODY_BUDGET}）`);
@@ -127,11 +139,13 @@ for (const kind of KINDS) {
     wheel: wheelTris,
     wheels: ud.wheels ? ud.wheels.count : 0,
     decals: ud.decals.length,
+    track: trackZ,
+    bodyHalf: ud.axleBodyHalf || 0,
   });
 }
 
 const ms = Date.now() - t0;
-console.log('kind        body   lights  wheel  wheel#  decals');
+console.log('kind        body  lights  wheel  wheel#  track  bodyHalf  decals');
 for (const r of rows) {
   console.log(
     r.kind.padEnd(11),
@@ -139,6 +153,8 @@ for (const r of rows) {
     String(r.lights).padStart(7),
     String(r.wheel).padStart(6),
     String(r.wheels).padStart(6),
+    r.track.toFixed(3).padStart(6),
+    r.bodyHalf.toFixed(3).padStart(9),
     String(r.decals).padStart(7),
   );
 }

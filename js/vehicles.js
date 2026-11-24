@@ -546,7 +546,10 @@ function wheelGeometry(kind, wR, calCol) {
       color: 0x0a0c10,
     });
   }
-  // 五辐：梯形盒（轮毂 3.4 cm → 轮辋 2.2 cm），深灰不抢胎面的黑
+  // 五辐：梯形盒（轮毂 3.4 cm → 轮辋 2.2 cm），深灰不抢胎面的黑。
+  // 轮辐正面贴到胎壁内侧 1.2 cm（z = tube - 0.012），浅角度看得到轮圈。
+  const spokeFace = tube - 0.012;
+  const spokeZ = spokeFace - 0.011;
   const r0 = 0.06;
   const spokeLen = rimR - r0;
   const spokeMid = (r0 + rimR) * 0.5;
@@ -557,24 +560,24 @@ function wheelGeometry(kind, wR, calCol) {
       rotZ: a,
       x: Math.cos(a) * spokeMid,
       y: Math.sin(a) * spokeMid,
-      z: 0.030,
+      z: spokeZ,
       color: moto ? 0x2ec4d8 : 0x5f6a78,
     });
   }
-  // 轮辋卷边：16 段开口圆柱环，给轮圈一圈圆形金属边
+  // 轮辋卷边：16 段开口圆柱环，给轮圈一圈圆形金属边（仍在胎面以内）
   const lip = new THREE.CylinderGeometry(rimR, rimR, 0.014, 16, 1, true);
   lip.rotateX(Math.PI / 2);
-  parts.push({ geo: lip, z: 0.062, color: 0x7d8795 });
-  // 轮毂盖 + 深色螺栓（双面材质，左右轮都看得到）
-  parts.push({ geo: discGeo(0.05, 6, 0.046), color: 0x8a94a0 });
+  parts.push({ geo: lip, z: tube - 0.008, color: 0x7d8795 });
+  // 轮毂盖 + 深色螺栓（轮辐面再往外 2 mm）
+  parts.push({ geo: discGeo(0.05, 6, spokeFace + 0.002), color: 0x8a94a0 });
   for (let k = 0; k < 4; k++) {
     const a = (k / 4) * TAU + Math.PI / 4;
     const cx = Math.cos(a) * 0.031, cy = Math.sin(a) * 0.031;
     const s = 0.007;
     parts.push({
       geo: quadGeo(
-        [cx - s, cy - s, 0.050], [cx - s, cy + s, 0.050],
-        [cx + s, cy + s, 0.050], [cx + s, cy - s, 0.050],
+        [cx - s, cy - s, spokeFace + 0.004], [cx - s, cy + s, spokeFace + 0.004],
+        [cx + s, cy + s, spokeFace + 0.004], [cx + s, cy - s, spokeFace + 0.004],
       ),
       color: 0x30363e,
     });
@@ -860,6 +863,8 @@ function buildVehicleMesh(v) {
   let roofY = 1.35;
   let roofTop = roofY;          // 车顶 loft 的最高点（顶灯的安装基准）
   let hullSecs = null;          // 四轮车车身截面（灯组/侧转向灯贴面用）
+  let zTrack = W * 0.47;        // 轮心 |z|（默认宽轮距：卡车 / 厢货）
+  let axleBodyHalf = 0;         // 轴高处车身半宽（轮距贴合校验）
 
   if (kind === 'moto') {
     /* --- 赛博重机：流线油箱整流罩 + 暴露车架引擎散热片 + 双倒置前叉 + 数字仪表 --- */
@@ -1014,6 +1019,18 @@ function buildVehicleMesh(v) {
     const hull = mkSec(lowerSec);
     const cabin = mkSec(cabinSec);
     hullSecs = hull;
+    /* 轮距从车身截面算：胎壁只比轴高处车身半宽凸出 3 mm（验收允许几毫米）。
+       车身是没有轮拱开口的封闭放样，收进车身 12 mm 会让轮辋被车身完全遮住。 */
+    {
+      const tube = WHEEL_R * 0.21;
+      const bhF = hullHalfWidthAt(hull, L * 0.32, WHEEL_R, 3.8);
+      const bhR = hullHalfWidthAt(hull, -L * 0.32, WHEEL_R, 3.8);
+      axleBodyHalf = Math.min(bhF, bhR);
+      if (kind !== 'truck' && kind !== 'van' && kind !== 'ambulance') {
+        // 0.36·W 只是防止轮距过窄的保底；贴合车身优先（SUV 轴高处比门槛窄）
+        zTrack = Math.max(0.36 * W, axleBodyHalf - tube + 0.003);
+      }
+    }
 
     paint.push({ geo: loftX(hull, 14, 3.8), color: v.color });
 
@@ -1073,15 +1090,20 @@ function buildVehicleMesh(v) {
     const flareH = kind === 'suv' || kind === 'truck' ? 0.14 : 0.11;
     const flareD = kind === 'sports' || kind === 'suv' ? 0.06 : 0.05;
     if (hasFlare) {
-      const archR = 0.46;
+      const wideStance = kind === 'truck' || kind === 'van' || kind === 'ambulance';
+      const archR = WHEEL_R + 0.04;
       for (const wx of [L * 0.32, -L * 0.32]) {
         for (const sz of [-1, 1]) {
           for (const a of [Math.PI / 3, Math.PI / 2, (Math.PI * 2) / 3]) {
+            const ax = wx + Math.cos(a) * archR;
+            const ay = WHEEL_R + Math.sin(a) * archR;
+            // 轮眉中心贴着该处车身半宽（不是写死的 W*0.49），外表面外凸 2 cm
+            const zBody = wideStance ? W * 0.49 : hullHalfWidthAt(hull, ax, WHEEL_R, 3.8) + 0.02 - flareD * 0.5;
             trim.push({
               geo: new THREE.BoxGeometry(0.27, flareH, flareD),
-              x: wx + Math.cos(a) * archR,
-              y: 0.42 + Math.sin(a) * archR,
-              z: sz * (W * 0.49),
+              x: ax,
+              y: ay,
+              z: sz * zBody,
               rotZ: a + Math.PI / 2,
               color: 0x161920,
             });
@@ -1331,7 +1353,7 @@ function buildVehicleMesh(v) {
   /* --- 车轮：4 个实例合成 1 次绘制（InstancedMesh），每帧只更新实例矩阵 --- */
   const wheelCoords = kind === 'moto'
     ? [[L * 0.34, 0, true], [-L * 0.34, 0, false]]
-    : [[L * 0.32, W * 0.47, true], [L * 0.32, -W * 0.47, true], [-L * 0.32, W * 0.47, false], [-L * 0.32, -W * 0.47, false]];
+    : [[L * 0.32, zTrack, true], [L * 0.32, -zTrack, true], [-L * 0.32, zTrack, false], [-L * 0.32, -zTrack, false]];
   const wR = kind === 'moto' ? 0.36 : WHEEL_R;
   const calCol = (kind === 'sports' || kind === 'muscle') ? 0xd92638 : (kind === 'moto' ? 0x28c7d8 : 0x555c68);
   const wheels = new THREE.InstancedMesh(wheelGeometry(kind, wR, calCol), wheelMat, wheelCoords.length);
@@ -1362,6 +1384,9 @@ function buildVehicleMesh(v) {
   g.add(wheels);
   ud.wheels = wheels;
   ud.wheelSlots = wheelSlots;
+  ud.trackZ = zTrack;
+  ud.wheelTube = wR * 0.21;
+  ud.axleBodyHalf = axleBodyHalf;
 
   /* --- 车灯：灯壳 / 透镜 / 转向灯 / 倒车灯 / 反光条全部合成一块（顶点色），
      刹车与熄灭仍靠换共享材质，draw call 不变 --- */

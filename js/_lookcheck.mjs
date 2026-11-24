@@ -1,0 +1,249 @@
+/* ============================================================
+   _lookcheck.mjs — 画面侧无头校验（不需要 WebGL）
+   ------------------------------------------------------------
+   与 _nodetest.mjs 同一套 DOM 桩，检查：
+     1. 调色 Pass 的档位开关与 uniform 数值（无 NaN）
+     2. 接地阴影实例数与「在范围内的车/人」一致，矩阵无 NaN
+     3. 湿路 / 干燥的粗糙度与环境反射确实不同
+     4. quality.js 的 fx 档位门控（低档无行人阴影 / 无水洼 / 无色散）
+     5. 烘焙立面 AO 确实压暗了贴地顶点（且没有把整栋楼压黑）
+   用法：node js/_lookcheck.mjs
+   ============================================================ */
+
+/* ---------- 最小 DOM 桩（与 _perfcheck.mjs 同源） ---------- */
+const stubCtx = new Proxy({}, {
+  get(_, prop) {
+    if (prop === 'canvas') return { width: 1, height: 1 };
+    if (prop === 'createLinearGradient' || prop === 'createRadialGradient') {
+      return () => ({ addColorStop() {} });
+    }
+    if (prop === 'getImageData') return (x, y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4) });
+    if (prop === 'createImageData') return (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) });
+    if (prop === 'measureText') return () => ({ width: 10 });
+    return () => {};
+  },
+  set() { return true; },
+});
+
+globalThis.document = {
+  createElement(tag) {
+    if (tag === 'canvas') {
+      return {
+        width: 1, height: 1,
+        getContext: () => stubCtx,
+        style: {},
+        toDataURL: () => 'data:image/png;base64,',
+      };
+    }
+    return { style: {}, appendChild() {}, setAttribute() {}, classList: { add() {}, remove() {}, toggle() {} } };
+  },
+  getElementById: () => null,
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  addEventListener() {},
+  body: { appendChild() {} },
+};
+globalThis.window = {
+  addEventListener() {}, removeEventListener() {},
+  devicePixelRatio: 1,
+  requestAnimationFrame: () => 0,
+};
+globalThis.self = globalThis.window;
+try { Object.defineProperty(globalThis, 'navigator', { value: { userAgent: 'node' }, configurable: true }); } catch { /* 已有 navigator */ }
+globalThis.localStorage = {
+  _d: {}, getItem(k) { return this._d[k] ?? null; }, setItem(k, v) { this._d[k] = String(v); }, removeItem(k) { delete this._d[k]; },
+};
+
+const THREE = await import('../vendor/three.module.js');
+const { buildMap, cellToWorld } = await import('./mapdata.js');
+const { G, buildColliderIndex } = await import('./state.js');
+const { buildCity, facadeAO } = await import('./city.js');
+const { QUALITY_PRESETS, fxPreset } = await import('./quality.js');
+const { GRADE_PRESETS, GRADE_TINT, GRADE_FRAG, gradeValues } = await import('./render/grade.js');
+const { createContactShadows, contactFade, contactCaps, CONTACT_RANGE } = await import('./render/contact.js');
+
+let failed = 0;
+let passed = 0;
+function ok(cond, label, extra = '') {
+  if (cond) { passed++; return; }
+  failed++;
+  console.log(`  FAIL ${label}${extra ? '  ' + extra : ''}`);
+}
+function finite(...vals) {
+  return vals.every((v) => typeof v === 'number' && Number.isFinite(v));
+}
+
+const t0 = performance.now();
+
+/* ---------------- 1. 调色（纯数据 + 着色器源码） ---------------- */
+{
+  for (const tier of ['low', 'medium', 'high']) {
+    const v = gradeValues(tier);
+    ok(v.tier === tier, `调色档位 ${tier}`);
+    ok(finite(v.saturation, v.contrast, v.vignette, v.grain, v.aberration), `调色数值无 NaN (${tier})`);
+    ok(v.saturation >= 1 && v.contrast >= 1, `调色只增不减饱和/对比 (${tier})`);
+    ok(v.grain > 0 && v.grain <= 0.0065, `颗粒振幅 ≤ 2/255 (${tier})`, String(v.grain));
+    ok(v.aberrationOn === (tier === 'high'), `色散只在 high 开 (${tier})`, String(v.aberrationOn));
+    ok(v.vignette > 0 && v.vignette <= 0.25, `暗角强度合理 (${tier})`, String(v.vignette));
+  }
+  ok(gradeValues('nope').tier === 'low', '非法档位调色回落 low');
+  const [lr, , lb] = GRADE_TINT.lift;
+  const [gr, , gb] = GRADE_TINT.gain;
+  ok(finite(lr, lb, gr, gb), 'lift/gain 无 NaN');
+  ok(lb > lr, '阴影偏青（lift.b > lift.r）');
+  ok(gr > gb, '高光偏暖（gain.r > gain.b）');
+  ok(/tDiffuse/.test(GRADE_FRAG) && /uVignette/.test(GRADE_FRAG) && /uAberr/.test(GRADE_FRAG),
+    '调色着色器包含 tDiffuse / 暗角 / 色散 uniform');
+  ok(/GRADE_ABERR/.test(GRADE_FRAG), '调色着色器用 define 关闭色散采样');
+}
+
+/* ---------------- 2. 档位门控 ---------------- */
+{
+  const low = fxPreset('low');
+  const med = fxPreset('medium');
+  const high = fxPreset('high');
+  ok(low.contact === 'vehicles' && low.puddles === false && low.ssao === false && low.aberration === false,
+    'low：只有车阴影、无水洼/SSAO/色散');
+  ok(med.contact === 'all' && med.puddles === true && med.aberration === false,
+    'medium：车+人阴影、有水洼、无色散');
+  ok(high.contact === 'all' && high.aberration === true, 'high：车+人阴影 + 色散');
+  ok(QUALITY_PRESETS.low.shadow === 0 && QUALITY_PRESETS.medium.shadow === 1024 && QUALITY_PRESETS.high.shadow === 3072,
+    '阴影贴图边长 low=0 / medium=1024 / high=3072');
+  ok(low.shadowHalf === 60 && high.shadowHalf === 55, '阴影盒 high 更紧（±55 m）');
+  ok(fxPreset('nope').contact === low.contact, '非法档位回落 low');
+  ok(contactCaps('low').peds === 0 && contactCaps('medium').peds > 0, '接触阴影实例上限按档位');
+}
+
+/* ---------------- 3. 接地阴影 ---------------- */
+const map = buildMap();
+G.map = map;
+const scene = new THREE.Scene();
+G.scene = scene;
+const city = buildCity(scene, map, { quality: 'high' });
+G.city = city;
+G.colliders = buildColliderIndex(city.colliders);
+
+const cs = createContactShadows(scene, { tier: 'high' });
+{
+  const c = cellToWorld(57, 58);
+  const vehicles = [];
+  const npcs = [];
+  for (let i = 0; i < 70; i++) {
+    const a = i * 0.9, r = 6 + (i % 6) * 4;
+    vehicles.push({ x: c.x + Math.cos(a) * r, z: c.z + Math.sin(a) * r, angle: a, len: 4.4, wid: 1.9 });
+  }
+  for (let i = 0; i < 150; i++) {
+    const a = i * 1.7, r = 3 + (i % 12) * 3;
+    npcs.push({ x: c.x + Math.cos(a) * r, z: c.z + Math.sin(a) * r });
+  }
+  G.vehicles = vehicles;
+  G.npcs = npcs;
+  G.player = { x: c.x, z: c.z, y: 0 };
+  G.timeOfDay = 12.5;
+  G.weather = { kind: 'clear', since: 0, mix: 0 };
+
+  const s = cs.update(0.016, G);
+  const caps = contactCaps('high');
+  ok(s.vehicles === Math.min(vehicles.length, caps.vehicles), '接触阴影：车实例数 = min(范围内车, 上限)', `${s.vehicles}`);
+  ok(s.peds === Math.min(npcs.length, caps.peds), '接触阴影：行人实例数 = min(范围内行人, 上限)', `${s.peds}`);
+  ok(s.total === s.vehicles + s.peds, '接触阴影：总数 = 车 + 人');
+
+  // 距离外（> 80 m）不产生实例
+  const far = { x: c.x + CONTACT_RANGE + 30, z: c.z };
+  ok(contactFade(Math.hypot(far.x - c.x, 0)) === 0, '接触阴影：80 m 外淡出为 0');
+  ok(contactFade(0) > 0.9 && contactFade(40) > 0 && contactFade(79) < 0.1, '接触阴影：距离曲线单调衰减');
+
+  // 实例矩阵 / alpha 全有限
+  const mat = cs.vehicles.instanceMatrix.array;
+  let nan = 0;
+  for (let i = 0; i < s.vehicles * 16; i++) if (!Number.isFinite(mat[i])) nan++;
+  ok(nan === 0, '接触阴影矩阵无 NaN', `${nan}`);
+  const alpha = cs.vehicles.geometry.getAttribute('aAlpha').array;
+  let aOk = true;
+  for (let i = 0; i < s.vehicles; i++) if (!(alpha[i] >= 0 && alpha[i] <= 1)) aOk = false;
+  ok(aOk, '接触阴影透明度在 0..1');
+
+  // 低档：只画车，且行人层隐藏
+  cs.setTier('low');
+  const s2 = cs.update(0.016, G);
+  ok(s2.peds === 0 && s2.vehicles === Math.min(vehicles.length, contactCaps('low').vehicles),
+    '低档：只有车阴影（无行人）');
+  ok(cs.peds.visible === false, '低档：行人阴影层隐藏');
+  // 日光：正午最重、深夜最轻
+  G.timeOfDay = 12.5;
+  cs.setTier('high');
+  const noon = cs.update(0.016, G).daylight;
+  G.timeOfDay = 2.0;
+  const night = cs.update(0.016, G).daylight;
+  ok(noon > night + 0.4, '接触阴影：正午强于深夜', `${noon.toFixed(2)} vs ${night.toFixed(2)}`);
+  // 雨里减弱
+  G.timeOfDay = 12.5;
+  G.weather = { kind: 'rain', since: 0, mix: 1 };
+  const dryAlpha = cs.update(0.016, { ...G, weather: { kind: 'clear' } });
+  const wetAlpha = cs.update(0.016, G);
+  ok(dryAlpha.daylight >= wetAlpha.daylight, '接触阴影：雨天不增强');
+  G.weather = { kind: 'clear', since: 0, mix: 0 };
+}
+
+/* ---------------- 4. 湿路 / 干燥 ---------------- */
+{
+  G.timeOfDay = 16;
+  G.weather = { kind: 'clear', since: 0, mix: 0 };
+  const dry = city.setWetness(0);
+  const dryRough = dry.roughness, dryEnv = dry.env;
+  const wet = city.setWetness(1);
+  const wetRough = wet.roughness, wetEnv = wet.env;
+  ok(finite(dryRough, dryEnv, wetRough, wetEnv), '湿路参数无 NaN');
+  ok(wetRough < dryRough - 0.2, '湿路粗糙度明显下降', `${dryRough} → ${wetRough}`);
+  ok(wetEnv > dryEnv + 0.3, '湿路环境反射明显提高', `${dryEnv} → ${wetEnv}`);
+  ok(city.render.wet.roughness === wetRough, 'city.render.wet 与材质同步');
+  ok(city.setWetness(0).roughness === dryRough, '回到干态时参数精确复原');
+  // 低档不画水洼，中/高画
+  city.setQuality('low');
+  const lowWet = city.setWetness(1);
+  ok(lowWet.puddles === 0, '低档：湿路面有反射、无可见水洼');
+  city.setQuality('high');
+  const highWet = city.setWetness(1);
+  ok(highWet.puddles > 0, '高档：水洼铺在玩家附近路面上', String(highWet.puddles));
+  city.setWetness(0);
+}
+
+/* ---------------- 5. 烘焙立面 AO ---------------- */
+{
+  ok(facadeAO(0, 0) < 0.62 && facadeAO(0, 0) > 0.5, '立面 AO：贴地为 0.55', String(facadeAO(0, 0)));
+  ok(facadeAO(30, 0) > 0.99, '立面 AO：高处不压暗', String(facadeAO(30, 0)));
+  ok(facadeAO(4, -1) < facadeAO(4, 1), '立面 AO：檐底比立面暗');
+  ok(finite(facadeAO(2, 0), facadeAO(NaN, 0)), '立面 AO：NaN 输入安全');
+
+  let walls = 0, bad = 0, maxR = 0, dark = 0;
+  city.group.traverse((o) => {
+    if (!o.isMesh || !/^Buildings/.test(o.name)) return;
+    walls++;
+    const pos = o.geometry.getAttribute('position');
+    const col = o.geometry.getAttribute('color');
+    if (!pos || !col) return;
+    const step = Math.max(1, Math.floor(pos.count / 400));
+    for (let i = 0; i < pos.count; i += step) {
+      const r = col.getX(i), g = col.getY(i), b = col.getZ(i);
+      if (!finite(r, g, b)) { bad++; continue; }
+      if (r > 1.001 || r < 0) bad++;
+      if (r < 0.55) dark++;
+      if (r > maxR) maxR = r;
+    }
+  });
+  ok(walls > 0, '城市有建筑网格');
+  ok(bad === 0, '立面顶点色全部有限且在 0..1', String(bad));
+  ok(dark > 0, '立面 AO：确有被压暗的贴地顶点', `dark=${dark}`);
+  ok(maxR > 0.2, '立面 AO：没有把立面整体压黑', String(maxR));
+}
+
+/* ---------------- 结果 ---------------- */
+const ms = performance.now() - t0;
+console.log(`\n== 画面校验 ==`);
+console.log(`  ${passed} 项通过，${failed} 项失败，用时 ${(ms / 1000).toFixed(2)} s`);
+if (failed) {
+  console.log(`\nFAIL ${failed} 项`);
+  process.exit(1);
+}
+console.log(`PASS 画面侧检查（调色 / 接地阴影 / 湿路 / 档位门控 / 立面 AO）`);
+process.exit(0);

@@ -36,7 +36,9 @@ import { initPaint, updatePaint } from './paint.js';
 import { buildRoadNetwork } from './world/roadnet.js';
 import { initOccupants, updateOccupants, occupantCounts } from './world/occupants.js';
 import { setWeather } from './world/weather.js';
-import { QUALITY_PRESETS, loadTier, saveTier, stepTier } from './quality.js';
+import { QUALITY_PRESETS, loadTier, saveTier, stepTier, fxPreset } from './quality.js';
+import { createGradePass, applyGradePreset } from './render/grade-pass.js';
+import { createContactShadows } from './render/contact.js';
 import { buildMinimapBase, drawMinimap, drawBigMap } from './minimap.js';
 import { saveGame, loadGame, hasSave } from './save.js';
 import {
@@ -76,9 +78,16 @@ const bloomPass = new UnrealBloomPass(
   0.30, 0.45, 0.90
 );
 const outputPass = new OutputPass();
+/* 胶片调色放在 OutputPass 之后（显示域）：
+   泛光在线性 HDR 上算，ACES 由 OutputPass 做，最后的 lift/gain/暗角/颗粒
+   都按显示域数值调 —— 这里可读性最高，也不改渲染器状态。 */
+const gradePass = createGradePass();
+let bloomBaseStrength = 0.30;   // 档位给的泛光强度（夜间会临时 +0.05）
+let bloomToneAcc = 0;
 composer.addPass(renderPass);
 composer.addPass(bloomPass);
 composer.addPass(outputPass);
+composer.addPass(gradePass);
 
 function resize() {
   const w = Math.max(320, window.innerWidth || 1280);
@@ -331,6 +340,7 @@ G.audio = Audio;
    ============================================================ */
 let city = null;
 let player = null;
+let contactShadows = null;   // render/contact.js 的实例（buildWorld 里创建）
 const cameraTarget = new THREE.Vector3();
 let camYaw = Math.PI * 0.75;
 let camAutoHold = 0;     // 鼠标输入后暂停自动回正的剩余时间（秒）
@@ -390,6 +400,7 @@ let frameSampleCount = 0;
 let frameSampleAt = 0;
 let renderScale = 1;          // 当前缩放（1 = 档位允许的原始像素比）
 let basePixelRatio = 1;       // 档位允许的像素比上限
+let adaptEnabled = true;      // false = 冻结自适应分辨率/自动降档（截图 / 基准测试用）
 let lastScaleDir = 0;         // 上一次调整方向：-1 降、+1 升
 let reverseRun = 0;           // 反向样本计数
 let lastScaleStepAt = 0;
@@ -449,6 +460,7 @@ function ensureScaleLabel() {
 
 /** 每帧调用：维护 45 帧中位数并按预算调整渲染缩放 */
 function adaptResolution(frameDtMs) {
+  if (!adaptEnabled) return;
   // 后台标签页的 rAF 节流（~1 s/帧）和切回页面时的长帧不代表 GPU 能力
   if (document.hidden || !(frameDtMs > 0) || frameDtMs > 200) return;
   pushFrameTime(frameDtMs);
@@ -546,6 +558,8 @@ function buildWorld() {
   initCombat(scene);
   initOccupants(scene);
   initAtmosphere(scene);
+  // 接地阴影：车 + 行人各一层 InstancedMesh（最多 2 次 draw call）
+  contactShadows = createContactShadows(scene, { tier: settings.quality });
   initStreet(scene);
   initJobs(scene);
   initPickups(scene, map);
@@ -671,7 +685,9 @@ function updateCamera(dt) {
   const wantDist = G.mode === 'wasted' ? 7.2 : (inVeh ? (6.8 + speedRatio * 1.5) : (ads ? 2.7 : preset.dist));
   const wantHigh = G.mode === 'wasted' ? 2.2 : (inVeh ? 2.45 : (ads ? 1.62 : preset.high));
   const wantShoulder = ads ? 0.62 : 0;
-  const wantFov = inVeh ? (62 + speedRatio * 14) : (ads ? 48 : 62);
+  // 步行冲刺时给 3.5° 的极轻 FOV 推进（速度感，不晃）
+  const runRatio = inVeh ? 0 : clamp(Math.hypot(player.vx || 0, player.vz || 0) / 8.2, 0, 1);
+  const wantFov = inVeh ? (62 + speedRatio * 14) : (ads ? 48 : 62 + runRatio * 3.5);
 
   camDistance = damp(camDistance, wantDist, G.mode === 'wasted' ? 2.5 : (ads ? 9 : 5), dt);
   if (camDistCur === undefined) camDistCur = camDistance;
@@ -2131,6 +2147,13 @@ function render(dtReal, simSteps) {
   updateOccupants();
   // 雨丝位置由 uTime 推进，必须逐渲染帧更新（雾层本体仍是 10 Hz）
   updateAtmosphereRain();
+  // 调色颗粒需要时间；接地阴影跟着车/人走（每帧写实例缓冲，无分配）
+  const gu = gradePass.uniforms.uTime;
+  gu.value = (gu.value + dtReal) % 1000;
+  contactShadows?.update(dtReal, G);
+  // 夜间泛光阈值只需低频同步（0.3 s 一次）
+  bloomToneAcc += dtReal;
+  if (bloomToneAcc > 0.3) { bloomToneAcc = 0; syncBloomTone(); }
 
   // 过场自己控制镜头，别被游戏相机覆盖
   if (G.mode !== 'cutscene') updateCamera(dtReal);
@@ -2224,11 +2247,18 @@ function applyQualityTier(level) {
   city?.setQuality?.(level);
   setAtmosphereQuality(level);
 
+  bloomBaseStrength = preset.bloom.strength;
   bloomPass.enabled = preset.bloom.strength > 0;
   bloomPass.strength = preset.bloom.strength;
   bloomPass.threshold = preset.bloom.threshold;
   if (preset.bloom.radius != null) bloomPass.radius = preset.bloom.radius;
   renderer.toneMappingExposure = preset.exposure;
+
+  /* 调色 + 接地阴影：档位开关统一从 quality.js 的 fx 表来 */
+  const fx = fxPreset(level);
+  applyGradePreset(gradePass, level);
+  contactShadows?.setTier(fx.contact === 'all' ? level : 'low');
+  syncBloomTone();
 
   /* 换档重置自适应缩放：新档位的分辨率上限/下限可能不同 */
   renderScale = 1;
@@ -2244,6 +2274,34 @@ function applyQualityTier(level) {
 }
 
 /**
+ * 太阳高度角 → 夜色权重（0 白天 / 1 深夜）。
+ * 只给泛光阈值用：夜里车灯、霓虹、湿路高光更容易过阈值，
+ * 阈值平滑压低 0.22、强度加 0.05，等于「车灯自带一圈光晕」。
+ */
+function nightBlend() {
+  const t = ((G.timeOfDay % 24) + 24) % 24;
+  let el;
+  if (t >= 5.5 && t <= 18.5) el = Math.sin(((t - 5.5) / 13) * Math.PI) * 1.15;
+  else { const nt = t < 5.5 ? t + 24 : t; el = Math.sin(((nt - 18.5) / 11) * Math.PI) * 1.05; }
+  return clamp(1 - (Math.sin(el) + 0.05) / 0.35, 0, 1);
+}
+
+/**
+ * 按太阳高度同步曝光与泛光（档位切换 / 每次 0.3 s 调一次）。
+ * 曝光：调色 Pass 的对比与暗角会再压暗一档，白天补 8%、夜里几乎不动，
+ * 这样「正午」始终是全天最亮的读数（原画参考是 17:30 的侧光）。
+ * 泛光：夜里车灯 / 霓虹 / 湿路高光更容易过阈值 → 阈值平滑压低 0.22、强度 +0.05。
+ */
+function syncBloomTone() {
+  const preset = QUALITY_PRESETS[settings.quality] || QUALITY_PRESETS.high;
+  const n = nightBlend();
+  renderer.toneMappingExposure = preset.exposure * (0.95 + 0.13 * (1 - n));
+  if (!bloomPass.enabled) return;
+  bloomPass.threshold = preset.bloom.threshold - 0.22 * n;
+  bloomPass.strength = bloomBaseStrength + 0.05 * n;
+}
+
+/**
  * 自动降/升档：滚动 fps 连续低于 26 就降一档，连续高于 55 就升一档（每次会话只升一次）。
  * @param {number} frameDt 本帧真实秒数
  */
@@ -2251,7 +2309,7 @@ let fpsLowRun = 0;
 let fpsHighRun = 0;
 let upgradedThisSession = false;
 function autoDegrade(frameDt) {
-  if (!(frameDt > 0)) return;
+  if (!adaptEnabled || !(frameDt > 0)) return;
   const fps = 1 / frameDt;
   if (fps < 26) { fpsLowRun++; fpsHighRun = 0; } else if (fps > 55) { fpsHighRun++; fpsLowRun = 0; } else { fpsLowRun = 0; fpsHighRun = 0; }
 
@@ -2566,6 +2624,39 @@ window.NBGame = {
         samples: frameSampleCount,
         bloom: bloomPass.enabled,
         quality: settings.quality,
+      };
+    },
+
+    /**
+     * 自适应分辨率 / 自动降档总开关（截图与基准测试需要固定档位时用）：
+     *   NBGame.debug.adapt(false) 冻结，NBGame.debug.adapt(true) 恢复
+     */
+    adapt(on) {
+      if (on !== undefined) adaptEnabled = !!on;
+      return adaptEnabled;
+    },
+
+    /**
+     * 画面特效总览 / 开关（性能 A/B 对比用）：
+     *   NBGame.debug.look()                       只读
+     *   NBGame.debug.look({ grade:false })        临时关掉调色
+     *   NBGame.debug.look({ contacts:false })     临时关掉接地阴影
+     */
+    look(fx) {
+      if (fx && typeof fx === 'object') {
+        if (fx.grade !== undefined) gradePass.enabled = !!fx.grade;
+        if (fx.contacts !== undefined) contactShadows?.setEnabled(!!fx.contacts);
+        if (fx.bloom !== undefined) bloomPass.enabled = !!fx.bloom;
+      }
+      return {
+        quality: settings.quality,
+        grade: gradePass.enabled,
+        gradeAberration: !!(gradePass.material.defines && gradePass.material.defines.GRADE_ABERR !== undefined),
+        bloom: { enabled: bloomPass.enabled, strength: Math.round(bloomPass.strength * 100) / 100, threshold: Math.round(bloomPass.threshold * 100) / 100 },
+        contacts: contactShadows ? { ...contactShadows.stats } : null,
+        wet: city ? { ...city.render.wet } : null,
+        shadowMap: renderer.shadowMap.enabled ? (city?.shadowInfo?.() ?? null) : null,
+        exposure: renderer.toneMappingExposure,
       };
     },
 

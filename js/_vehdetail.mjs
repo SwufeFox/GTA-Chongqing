@@ -62,6 +62,17 @@ G.scene = new THREE.Scene();
 const KINDS = ['sedan', 'sports', 'muscle', 'suv', 'van', 'taxi', 'truck', 'police', 'moto', 'ambulance'];
 const BODY_BUDGET = 2600;
 const WHEEL_BUDGET = 340;
+/* 车型轮径与车高（车高来自各车型 loft 的 roofY / 货箱顶，与 _occupycheck 的 ROOF 同源）。
+   轮胎直径 / 车高：轿车 0.42–0.60（轮胎不要长到齐腰高），
+   高车身 0.35–0.50（SUV/卡车/厢货的轮子相对车高更小；0.55–0.75 在几何上不可能）。 */
+const WHEEL_R_WANT = {
+  sedan: 0.33, taxi: 0.33, police: 0.33, muscle: 0.33, sports: 0.32,
+  suv: 0.38, van: 0.36, ambulance: 0.36, truck: 0.50, moto: 0.32,
+};
+const BODY_H = { sedan: 1.35, sports: 1.08, muscle: 1.25, suv: 1.61, van: 1.86, taxi: 1.35, truck: 2.34, police: 1.35, ambulance: 1.90 };
+const CAR_KINDS = new Set(['sedan', 'sports', 'muscle', 'taxi', 'police']);
+const TALL_KINDS = new Set(['suv', 'truck', 'van', 'ambulance']);
+const ARCH_FLARE_Y = 0.72;          // 轮眉顶（轮拱线）：轮胎顶不得高过它 5 cm 以上
 
 let fails = 0;
 const fail = (msg) => { fails++; console.error('FAIL ' + msg); };
@@ -103,7 +114,22 @@ for (const kind of KINDS) {
   const wheelTris = ud.wheels ? tris(ud.wheels.geometry) : -1;
   if (wheelTris < 0 || wheelTris > WHEEL_BUDGET) fail(`${kind}: 单轮 ${wheelTris} 三角形（预算 ${WHEEL_BUDGET}）`);
 
-  /* (ii.b) 轮距贴合：|zTrack| + 胎壁 ≤ 轴高处车身半宽 + 5 mm。
+  /* (ii.a) 轮径按车型：半径用上车轮实例的 y（轮轴高度），
+     并检查轮胎直径 / 车高比例、轮胎顶与轮拱线的关系。 */
+  const wR = ud.wheelR ?? (ud.wheelSlots && ud.wheelSlots.length ? ud.wheelSlots[0].y : 0);
+  if (Math.abs(wR - WHEEL_R_WANT[kind]) > 1e-6) {
+    fail(`${kind}: 轮半径 ${wR}（应为 ${WHEEL_R_WANT[kind]}）`);
+  }
+  const bodyH = BODY_H[kind];
+  const wheelRatio = bodyH ? (2 * wR) / bodyH : 0;
+  if (CAR_KINDS.has(kind)) {
+    if (wheelRatio < 0.42 || wheelRatio > 0.60) fail(`${kind}: 轮径/车高 ${wheelRatio.toFixed(3)} 不在 0.42–0.60`);
+    if (2 * wR > ARCH_FLARE_Y + 0.05) fail(`${kind}: 轮胎顶 ${(2 * wR).toFixed(3)} 高过轮拱线 ${ARCH_FLARE_Y} 超过 5 cm`);
+  } else if (TALL_KINDS.has(kind)) {
+    if (wheelRatio < 0.35 || wheelRatio > 0.50) fail(`${kind}: 轮径/车高 ${wheelRatio.toFixed(3)} 不在 0.35–0.50`);
+  }
+
+  /* (ii.b) 轮距贴合：|zTrack| + 胎壁 ≤ 车身半宽（TRACK_BODY_Y 高度采样）+ 5 mm。
      卡车 / 厢货 / 救护车保留原来的宽轮距（货箱与轮眉本来就宽），机车不参与。 */
   const wideStance = kind === 'truck' || kind === 'van' || kind === 'ambulance' || kind === 'moto';
   const trackZ = ud.wheelSlots && ud.wheelSlots.length ? Math.abs(ud.wheelSlots[0].z) : 0;
@@ -141,11 +167,13 @@ for (const kind of KINDS) {
     decals: ud.decals.length,
     track: trackZ,
     bodyHalf: ud.axleBodyHalf || 0,
+    wR,
+    ratio: wheelRatio,
   });
 }
 
 const ms = Date.now() - t0;
-console.log('kind        body  lights  wheel  wheel#  track  bodyHalf  decals');
+console.log('kind        body  lights  wheel  wheel#  track  bodyHalf  decals   wR   ratio');
 for (const r of rows) {
   console.log(
     r.kind.padEnd(11),
@@ -156,6 +184,8 @@ for (const r of rows) {
     r.track.toFixed(3).padStart(6),
     r.bodyHalf.toFixed(3).padStart(9),
     String(r.decals).padStart(7),
+    r.wR.toFixed(2).padStart(6),
+    r.ratio.toFixed(3).padStart(6),
   );
 }
 console.log(`\n预算：body ≤ ${BODY_BUDGET} / wheel ≤ ${WHEEL_BUDGET}；用时 ${ms} ms`);

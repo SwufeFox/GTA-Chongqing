@@ -47,7 +47,19 @@ export const VEHICLE_TYPES = {
 const LANE_OFFSET = 2.5;      // 靠右行驶的车道偏移（单位：米）
 const MAX_TRAFFIC = 28;       // 交通车总数上限（与 main.js 的 civilian 上限一致）
 const FAR_LOD = 80;           // 超过该距离的 AI 车降频更新
-const WHEEL_R = 0.42;
+const WHEEL_R = 0.42;                 // 兜底半径：没有登记的车型才用
+/* 轮距贴合的车身半宽参考高度：沿用旧轮轴高度，轮径变小不要连带把轮距收窄 */
+const TRACK_BODY_Y = 0.42;
+/* 轮径按车型收：轮胎直径 / 车高保持在 0.42–0.60（轿车）与 0.35–0.50（高车身），
+   否则 1.08 m 高的跑车会顶着几乎齐腰高的「马车轮」。 */
+const WHEEL_R_BY_KIND = {
+  sedan: 0.33, taxi: 0.33, police: 0.33, muscle: 0.33,
+  sports: 0.32,
+  suv: 0.38,
+  van: 0.36, ambulance: 0.36,
+  truck: 0.50,
+  moto: 0.32,
+};
 /* 车身倾角只跟随「路面」：四角采样先夹到中心 ±0.12 m（路缘 0.13 m 的量级），
    再由这两个上限兜底。见 updateVehiclePose 的四轮贴地段。 */
 const MAX_CORNER_STEP = 0.12;
@@ -846,6 +858,7 @@ function buildVehicleMesh(v) {
   const L = spec.len, W = spec.wid;
   const g = new THREE.Group();
   const kind = v.type;
+  const wR = WHEEL_R_BY_KIND[kind] ?? WHEEL_R;
 
   /* 车辆零件的可视部件表：距离 LOD 与灯/轮动画都从这里取。
      glass/lights/plate/wheels 各自一块网格，extras 只在近处显示。 */
@@ -864,7 +877,7 @@ function buildVehicleMesh(v) {
   let roofTop = roofY;          // 车顶 loft 的最高点（顶灯的安装基准）
   let hullSecs = null;          // 四轮车车身截面（灯组/侧转向灯贴面用）
   let zTrack = W * 0.47;        // 轮心 |z|（默认宽轮距：卡车 / 厢货）
-  let axleBodyHalf = 0;         // 轴高处车身半宽（轮距贴合校验）
+  let axleBodyHalf = 0;         // 轮距贴合用的车身半宽（TRACK_BODY_Y 高度）
 
   if (kind === 'moto') {
     /* --- 赛博重机：流线油箱整流罩 + 暴露车架引擎散热片 + 双倒置前叉 + 数字仪表 --- */
@@ -1019,15 +1032,17 @@ function buildVehicleMesh(v) {
     const hull = mkSec(lowerSec);
     const cabin = mkSec(cabinSec);
     hullSecs = hull;
-    /* 轮距从车身截面算：胎壁只比轴高处车身半宽凸出 3 mm（验收允许几毫米）。
-       车身是没有轮拱开口的封闭放样，收进车身 12 mm 会让轮辋被车身完全遮住。 */
+    /* 轮距从车身截面算：胎壁只比车身半宽凸出 3 mm（验收允许几毫米）。
+       参考高度固定用 0.42（旧轮轴高度）：轮径变小不该把轮距一起收窄，
+       否则 sedan 的轮子会缩进下裙、整辆车看起来像贴地滑行。
+       车身没有轮拱开口，收进车身 12 mm 会让轮辋被车身完全遮住。 */
     {
-      const tube = WHEEL_R * 0.21;
-      const bhF = hullHalfWidthAt(hull, L * 0.32, WHEEL_R, 3.8);
-      const bhR = hullHalfWidthAt(hull, -L * 0.32, WHEEL_R, 3.8);
+      const tube = wR * 0.21;
+      const bhF = hullHalfWidthAt(hull, L * 0.32, TRACK_BODY_Y, 3.8);
+      const bhR = hullHalfWidthAt(hull, -L * 0.32, TRACK_BODY_Y, 3.8);
       axleBodyHalf = Math.min(bhF, bhR);
       if (kind !== 'truck' && kind !== 'van' && kind !== 'ambulance') {
-        // 0.36·W 只是防止轮距过窄的保底；贴合车身优先（SUV 轴高处比门槛窄）
+        // 0.36·W 只是防止轮距过窄的保底；贴合车身优先
         zTrack = Math.max(0.36 * W, axleBodyHalf - tube + 0.003);
       }
     }
@@ -1091,14 +1106,14 @@ function buildVehicleMesh(v) {
     const flareD = kind === 'sports' || kind === 'suv' ? 0.06 : 0.05;
     if (hasFlare) {
       const wideStance = kind === 'truck' || kind === 'van' || kind === 'ambulance';
-      const archR = WHEEL_R + 0.04;
+      const archR = wR + 0.04;
       for (const wx of [L * 0.32, -L * 0.32]) {
         for (const sz of [-1, 1]) {
           for (const a of [Math.PI / 3, Math.PI / 2, (Math.PI * 2) / 3]) {
             const ax = wx + Math.cos(a) * archR;
-            const ay = WHEEL_R + Math.sin(a) * archR;
+            const ay = wR + Math.sin(a) * archR;
             // 轮眉中心贴着该处车身半宽（不是写死的 W*0.49），外表面外凸 2 cm
-            const zBody = wideStance ? W * 0.49 : hullHalfWidthAt(hull, ax, WHEEL_R, 3.8) + 0.02 - flareD * 0.5;
+            const zBody = wideStance ? W * 0.49 : hullHalfWidthAt(hull, ax, ay, 3.8) + 0.02 - flareD * 0.5;
             trim.push({
               geo: new THREE.BoxGeometry(0.27, flareH, flareD),
               x: ax,
@@ -1354,7 +1369,6 @@ function buildVehicleMesh(v) {
   const wheelCoords = kind === 'moto'
     ? [[L * 0.34, 0, true], [-L * 0.34, 0, false]]
     : [[L * 0.32, zTrack, true], [L * 0.32, -zTrack, true], [-L * 0.32, zTrack, false], [-L * 0.32, -zTrack, false]];
-  const wR = kind === 'moto' ? 0.36 : WHEEL_R;
   const calCol = (kind === 'sports' || kind === 'muscle') ? 0xd92638 : (kind === 'moto' ? 0x28c7d8 : 0x555c68);
   const wheels = new THREE.InstancedMesh(wheelGeometry(kind, wR, calCol), wheelMat, wheelCoords.length);
   wheels.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
@@ -1386,6 +1400,7 @@ function buildVehicleMesh(v) {
   ud.wheelSlots = wheelSlots;
   ud.trackZ = zTrack;
   ud.wheelTube = wR * 0.21;
+  ud.wheelR = wR;
   ud.axleBodyHalf = axleBodyHalf;
 
   /* --- 车灯：灯壳 / 透镜 / 转向灯 / 倒车灯 / 反光条全部合成一块（顶点色），
@@ -2077,7 +2092,7 @@ export function updateVehicle(v, dt, ctx) {
     const hFR = surfaceHeightAt(v.x + c3 * halfL + rx3 * halfW, v.z + s3 * halfL + rz3 * halfW);
     const hBL = surfaceHeightAt(v.x - c3 * halfL - rx3 * halfW, v.z - s3 * halfL - rz3 * halfW);
     const hBR = surfaceHeightAt(v.x - c3 * halfL + rx3 * halfW, v.z - s3 * halfL + rz3 * halfW);
-    /* 车轮必须落地：车身原点就是接地高度（轮胎外径 0.425、轮轴在 0.42），
+    /* 车轮必须落地：车身原点就是接地高度（轮轴在下文 wR，轮胎外径随车型），
        所以 v.y 直接缓到四轮平均路面高度 —— 不减 0.04，也不加余量。
        残差夹 3 cm：斜坡上四轮平均与中心点本来就有几厘米差。 */
     /* restY 用**未夹取**的四角均值：车还要能爬上真正的坡 / 路缘坡道。
@@ -2234,7 +2249,7 @@ function updateVehicleVisual(v, dt, lat, longitudinalAccel) {
   if (!ud) return;
 
   // 修复车轮旋转方向：沿 +X 前进需负向绕 Z 轴转动 (-roll)
-  const wR = v.type === 'moto' ? 0.36 : WHEEL_R;
+  const wR = ud.wheelR ?? WHEEL_R;
   const steerAngle = (v.steerCur ?? v.steer) * 0.5;
   v.steerAngle = steerAngle;
   // 车轮：4 个实例共 1 次绘制；只有近/中距离可见时才推进矩阵

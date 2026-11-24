@@ -966,10 +966,10 @@ function buildVehicleMesh(v) {
       ];
       roofY = 1.08;
       roofSec = [
-        { x: 0.04 * L, hw: 0.36 * W, yb: roofY - 0.10, yt: roofY - 0.045 },
-        { x: -0.06 * L, hw: 0.37 * W, yb: roofY - 0.03, yt: roofY + 0.025 },
-        { x: -0.18 * L, hw: 0.37 * W, yb: roofY - 0.03, yt: roofY + 0.025 },
-        { x: -0.22 * L, hw: 0.33 * W, yb: roofY - 0.12, yt: roofY - 0.06 },
+        { x: 0.04 * L, hw: 0.30 * W, yb: roofY - 0.10, yt: roofY - 0.045 },
+        { x: -0.06 * L, hw: 0.31 * W, yb: roofY - 0.04, yt: roofY + 0.015 },
+        { x: -0.18 * L, hw: 0.31 * W, yb: roofY - 0.04, yt: roofY + 0.015 },
+        { x: -0.22 * L, hw: 0.28 * W, yb: roofY - 0.12, yt: roofY - 0.06 },
       ];
     } else if (kind === 'muscle') {
       lowerSec = [
@@ -985,9 +985,9 @@ function buildVehicleMesh(v) {
       ];
       roofY = 1.25;
       roofSec = [
-        { x: -0.03 * L, hw: 0.38 * W, yb: roofY - 0.11, yt: roofY - 0.06 },
-        { x: -0.18 * L, hw: 0.38 * W, yb: roofY - 0.03, yt: roofY + 0.025 },
-        { x: -0.24 * L, hw: 0.34 * W, yb: roofY - 0.15, yt: roofY - 0.09 },
+        { x: -0.03 * L, hw: 0.31 * W, yb: roofY - 0.11, yt: roofY - 0.06 },
+        { x: -0.18 * L, hw: 0.31 * W, yb: roofY - 0.05, yt: roofY + 0.005 },
+        { x: -0.24 * L, hw: 0.28 * W, yb: roofY - 0.15, yt: roofY - 0.09 },
       ];
     } else {
       lowerSec = [
@@ -1003,10 +1003,10 @@ function buildVehicleMesh(v) {
       ];
       roofY = 1.35;
       roofSec = [
-        { x: 0.05 * L, hw: 0.36 * W, yb: roofY - 0.18, yt: roofY - 0.13 },
-        { x: -0.06 * L, hw: 0.40 * W, yb: roofY - 0.03, yt: roofY + 0.025 },
-        { x: -0.20 * L, hw: 0.40 * W, yb: roofY - 0.03, yt: roofY + 0.025 },
-        { x: -0.24 * L, hw: 0.34 * W, yb: roofY - 0.13, yt: roofY - 0.06 },
+        { x: 0.05 * L, hw: 0.30 * W, yb: roofY - 0.18, yt: roofY - 0.13 },
+        { x: -0.06 * L, hw: 0.32 * W, yb: roofY - 0.05, yt: roofY + 0.005 },
+        { x: -0.20 * L, hw: 0.32 * W, yb: roofY - 0.05, yt: roofY + 0.005 },
+        { x: -0.24 * L, hw: 0.29 * W, yb: roofY - 0.11, yt: roofY - 0.05 },
       ];
     }
 
@@ -1410,8 +1410,14 @@ function buildVehicleMesh(v) {
         lampParts.push({ geo: new THREE.BoxGeometry(0.035, 0.09, 0.075), x: -L * 0.498, y: 0.64, z: sz * (W * 0.265 + 0.15), color: amberCol });
         lampParts.push({ geo: new THREE.BoxGeometry(0.035, 0.07, 0.06), x: -L * 0.498, y: 0.64, z: sz * (W * 0.265 - 0.15), color: 0xe8f0ff });
       }
-      // 高位刹车灯
-      lampParts.push({ geo: new THREE.BoxGeometry(0.04, 0.04, 0.42), x: -L * 0.30, y: roofY - 0.02, color: redCol });
+      // 高位刹车灯：贴在车顶后沿 / 厢车尾部（不再悬在后窗上方）
+      const boxKind = kind === 'truck' || kind === 'van' || kind === 'ambulance';
+      lampParts.push({
+        geo: new THREE.BoxGeometry(0.04, 0.04, 0.42),
+        x: boxKind ? -L * 0.30 : -L * 0.245,
+        y: roofY - (boxKind ? 0.02 : 0.05),
+        color: redCol,
+      });
     }
     for (const sz of [-1, 1]) {
       lampParts.push({ geo: new THREE.BoxGeometry(0.02, 0.035, 0.17), x: -L * 0.492, y: 0.37, z: sz * W * 0.30, color: 0x8a1010 });

@@ -520,16 +520,16 @@ function wheelGeometry(kind, wR, calCol) {
   const parts = [];
   // 轮胎：环面胎体（截面 3 段、环向 11 段，侧壁圆润）
   parts.push({ geo: new THREE.TorusGeometry(major, tube, 3, 11), color: 0x0f1116 });
-  // 胎面块：8 块胶粒贴在胎冠（z 跨度小，几乎贴面，不飞出去）
-  const treadZ = 0.028;
-  const rr = wR + 0.004;
+  // 胎面块：8 块胶粒贴着胎冠（半径按 z 反算，几乎与胎面齐平，不形成锯齿）
+  const treadZ = 0.022;
+  const rr = major + Math.sqrt(tube * tube - treadZ * treadZ) + 0.003;
   for (let i = 0; i < 8; i++) {
     const a = (i / 8) * TAU + 0.14;
     const da = 0.105;
     const pt = (ang, zz) => [Math.cos(ang) * rr, Math.sin(ang) * rr, zz];
     parts.push({
       geo: quadGeo(pt(a - da, -treadZ), pt(a + da, -treadZ), pt(a + da, treadZ), pt(a - da, treadZ)),
-      color: 0x090b0f,
+      color: 0x1a1d24,
     });
   }
   // 五辐轮圈：从轮毂盖辐射到胎圈内缘，靠近外侧面（z≈+0.045），有内凹感

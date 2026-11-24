@@ -398,6 +398,53 @@ function shade(hex, amt) {
   return (r << 16) | (g2 << 8) | b;
 }
 
+/** 由四片顶点拼一片四边形（轮辐、胎面块、除霜线用）：法线按绕序自动算 */
+function quadGeo(a, b, c, d) {
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute([
+    a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2], d[0], d[1], d[2],
+  ], 3));
+  geo.setIndex([0, 1, 2, 0, 2, 3]);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/** 低多边形圆盘（轮毂盖 / 刹车盘）：面朝 +Z，sides 只影响轮廓 */
+function discGeo(r, sides, z = 0) {
+  const pos = [0, 0, z];
+  for (let i = 0; i < sides; i++) {
+    const a = (i / sides) * TAU;
+    pos.push(Math.cos(a) * r, Math.sin(a) * r, z);
+  }
+  const idx = [];
+  for (let i = 0; i < sides; i++) idx.push(0, 1 + i, 1 + ((i + 1) % sides));
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setIndex(idx);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/** 后窗除霜线：沿放样截面弧面贴一条窄带（x 固定，横向跨 z） */
+function deckStrip(secs, exponent, x, halfW, q0, q1, steps, grow) {
+  const s = hullSectionAt(secs, x);
+  const mid = (s.yb + s.yt) / 2, hh = (s.yt - s.yb) / 2;
+  const yAt = (q) => mid + hh * Math.pow(Math.max(0, 1 - Math.pow(Math.abs(q), exponent)), 1 / exponent);
+  const geos = [];
+  for (let i = 0; i < steps; i++) {
+    const qa = q0 + (q1 - q0) * (i / steps);
+    const qb = q0 + (q1 - q0) * ((i + 1) / steps);
+    const ya = yAt(qa) + grow, yb = yAt(qb) + grow;
+    // 绕序保证法线朝上（+Y），玻璃是单面材质
+    geos.push(quadGeo(
+      [x - halfW, ya, qa * s.hw], [x - halfW, yb, qb * s.hw],
+      [x + halfW, yb, qb * s.hw], [x + halfW, ya, qa * s.hw],
+    ));
+  }
+  if (geos.length === 1) return geos[0];
+  return mergeParts(geos.map((geo) => ({ geo })));
+}
+
 /* ------------------------------------------------------------
    车漆 / 头灯光斑 / 车牌
    ------------------------------------------------------------ */
@@ -424,15 +471,18 @@ const chromeMat = new THREE.MeshStandardMaterial({
   emissive: 0x06080c, emissiveIntensity: 0.25,
 });
 
-/** 轮胎/轮毂：哑光，单独一份材质，别让车漆的清漆把橡胶也刷成塑料 */
+/** 轮胎/轮毂：哑光，单独一份材质，别让车漆的清漆把橡胶也刷成塑料。
+    双面：轮辐与轮毂盖只有一片面，左右轮的轮心两侧都要看得到。 */
 const wheelMat = new THREE.MeshStandardMaterial({
-  vertexColors: true, roughness: 0.72, metalness: 0.28,
+  vertexColors: true, roughness: 0.72, metalness: 0.28, side: THREE.DoubleSide,
 });
 
 /* 玻璃 / 灯具 / 车牌 / 涂装全部共享材质：
    以前每辆车都在 buildVehicleMesh 里 new 一套，28 辆车就是 100+ 个材质变体，
    three 既不能合并状态，也要为每个材质单独排一次绘制。 */
+/* 窗框与后窗除霜线直接烘进玻璃网格的顶点色：不换材质、不贴图、不改透明度 */
 const glassMat = new THREE.MeshStandardMaterial({
+  vertexColors: true,
   color: 0x162636, roughness: 0.05, metalness: 0.14,
   transparent: true, opacity: 0.64,
   emissive: 0x08131d, emissiveIntensity: 0.45,
@@ -453,36 +503,74 @@ const plateMatCache = {};
 const decalMatCache = {};
 const wheelGeoCache = new Map();
 
-/** 车轮几何按车型缓存：同一车型的所有车共用一份轮胎/轮圈顶点 */
+/**
+ * 车轮几何按车型缓存：同一车型的所有车共用一份轮胎/轮圈顶点。
+ * 单个车轮 120 个三角形（旧版 504）：胎体 66 + 胎面块 16 +
+ * 五辐 10 + 轮毂盖 6 + 螺栓 8 + 轮辋内衬 6 + 刹车盘 6 + 卡钳 2。
+ * 轮辐/轮毂盖放在靠近外侧面的 z≈+0.045，左侧轮子靠实例矩阵 z 镜像，
+ * 左右轮都能看到轮圈（材质双面）。
+ */
 function wheelGeometry(kind, wR, calCol) {
   const key = `${kind}:${wR}:${calCol}`;
   let geo = wheelGeoCache.get(key);
   if (geo) return geo;
+  const moto = kind === 'moto';
+  const tube = wR * 0.21;                 // 胎壁厚度（约 9 cm）
+  const major = wR - tube;                // 胎面环中心半径
   const parts = [];
-  parts.push({ geo: new THREE.TorusGeometry(wR - 0.07, 0.075, 7, 16), color: 0x121318 });
-  const barrelGeo = new THREE.CylinderGeometry(wR * 0.65, wR * 0.65, 0.14, 14, 1);
-  barrelGeo.rotateX(Math.PI / 2);
-  parts.push({ geo: barrelGeo, color: kind === 'moto' ? 0x1e9cb8 : 0x242934 });
-  const discGeo = new THREE.CylinderGeometry(wR * 0.50, wR * 0.50, 0.04, 12, 1);
-  discGeo.rotateX(Math.PI / 2);
-  parts.push({ geo: discGeo, color: 0xaab4c4 });
-  for (const face of [1, -1]) {
-    for (let k = 0; k < 5; k++) {
-      const a = (k / 5) * Math.PI * 2;
-      parts.push({
-        geo: new THREE.BoxGeometry(wR * 0.50, 0.042, 0.025),
-        rotZ: a,
-        x: Math.cos(a) * wR * 0.35,
-        y: Math.sin(a) * wR * 0.35,
-        z: face * 0.056,
-        color: kind === 'moto' ? 0x3df0ff : 0xc8d0de,
-      });
-    }
-    parts.push({ geo: new THREE.BoxGeometry(0.11, 0.14, 0.05), x: -wR * 0.32, y: 0.08, z: face * 0.02, color: calCol });
+  // 轮胎：环面胎体（截面 3 段、环向 11 段，侧壁圆润）
+  parts.push({ geo: new THREE.TorusGeometry(major, tube, 3, 11), color: 0x0f1116 });
+  // 胎面块：8 块胶粒贴在胎冠（z 跨度小，几乎贴面，不飞出去）
+  const treadZ = 0.028;
+  const rr = wR + 0.004;
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * TAU + 0.14;
+    const da = 0.105;
+    const pt = (ang, zz) => [Math.cos(ang) * rr, Math.sin(ang) * rr, zz];
+    parts.push({
+      geo: quadGeo(pt(a - da, -treadZ), pt(a + da, -treadZ), pt(a + da, treadZ), pt(a - da, treadZ)),
+      color: 0x090b0f,
+    });
   }
-  const hubGeo = new THREE.CylinderGeometry(0.075, 0.075, 0.15, 8, 1);
-  hubGeo.rotateX(Math.PI / 2);
-  parts.push({ geo: hubGeo, color: 0xe4e9f2 });
+  // 五辐轮圈：从轮毂盖辐射到胎圈内缘，靠近外侧面（z≈+0.045），有内凹感
+  const rimR = major - tube + 0.006;
+  for (let k = 0; k < 5; k++) {
+    const a = (k / 5) * TAU - Math.PI / 2;
+    const c = [Math.cos(a), Math.sin(a)];
+    const n = [-c[1], c[0]];
+    const r0 = 0.065, w0 = 0.017, w1 = 0.036;
+    const p = (r, w) => [(c[0] * r + n[0] * w), (c[1] * r + n[1] * w), 0.045];
+    parts.push({
+      geo: quadGeo(p(r0, -w0), p(rimR, -w1), p(rimR, w1), p(r0, w0)),
+      color: moto ? 0x2ec4d8 : 0x8d97a5,
+    });
+  }
+  // 轮毂盖 + 4 颗螺栓（双面材质，左右轮都看得到）
+  parts.push({ geo: discGeo(0.052, 6, 0.058), color: 0xaab4c2 });
+  for (let k = 0; k < 4; k++) {
+    const a = (k / 4) * TAU + Math.PI / 4;
+    const cx = Math.cos(a) * 0.033, cy = Math.sin(a) * 0.033;
+    const s = 0.008;
+    parts.push({
+      geo: quadGeo(
+        [cx - s, cy - s, 0.061], [cx - s, cy + s, 0.061],
+        [cx + s, cy + s, 0.061], [cx + s, cy - s, 0.061],
+      ),
+      color: 0x6f7986,
+    });
+  }
+  // 轮辋内衬：深色挡板，挡住车身钣金从轮圈缝里透出来
+  parts.push({ geo: discGeo(rimR + 0.004, 6, 0.020), color: 0x22262e });
+  // 刹车盘（浅灰）在卡钳后面，辐条缝里看得见
+  parts.push({ geo: discGeo(major * 0.55, 6, 0.030), color: 0x8a94a2 });
+  {
+    const ca = 2.0, da = 0.42, r0 = major * 0.26, r1 = major * 0.56;
+    const p = (r, ang, zz) => [Math.cos(ang) * r, Math.sin(ang) * r, zz];
+    parts.push({
+      geo: quadGeo(p(r0, ca - da, 0.038), p(r1, ca - da, 0.038), p(r1, ca + da, 0.038), p(r0, ca + da, 0.038)),
+      color: calCol,
+    });
+  }
   geo = mergeParts(parts);
   geo.userData.shared = true;
   wheelGeoCache.set(key, geo);
@@ -508,8 +596,15 @@ function getLiveryTexture(kind) {
     g.fillRect(0, 56, 256, 28);
     g.fillStyle = '#f2b21c';
     for (let i = 0; i < 8; i++) g.fillRect(10 + i * 30, 16, 16, 8);
+    // 车门方格带（出租车 checker stripe）：两排 6 px 小格，约 5 cm
+    for (let row = 0; row < 2; row++) {
+      for (let i = 0; i < 40; i++) {
+        g.fillStyle = (i + row) % 2 ? '#0c1c16' : '#f2b21c';
+        g.fillRect(8 + i * 6, 64 + row * 6, 6, 6);
+      }
+    }
     g.font = 'bold 26px "Noto Sans SC", "Microsoft YaHei", sans-serif';
-    g.fillText('雾都出租 · 023', 128, 40);
+    g.fillText('雾都出租 · 023', 128, 38);
   } else if (kind === 'police') {
     g.fillStyle = '#101b30';
     g.fillRect(4, 10, 248, 76);
@@ -531,6 +626,11 @@ function getLiveryTexture(kind) {
     g.fillRect(0, 72, 256, 16);
     g.fillRect(28, 20, 14, 42);
     g.fillRect(14, 34, 42, 14);
+    // 侧裙的巴腾堡格带（红黄相间）
+    for (let i = 0; i < 16; i++) {
+      g.fillStyle = i % 2 ? '#f2b21c' : '#e6293d';
+      g.fillRect(i * 16, 74, 16, 13);
+    }
     g.font = 'bold 26px "Noto Sans SC", "Microsoft YaHei", sans-serif';
     g.fillText('120 急救 AMBULANCE', 156, 42);
   } else if (kind === 'surveillance') {
@@ -739,6 +839,7 @@ function buildVehicleMesh(v) {
   const accent = v.trim != null ? v.trim : shade(v.color, -46);
   let roofY = 1.35;
   let roofTop = roofY;          // 车顶 loft 的最高点（顶灯的安装基准）
+  let hullSecs = null;          // 四轮车车身截面（灯组/侧转向灯贴面用）
 
   if (kind === 'moto') {
     /* --- 赛博重机：流线油箱整流罩 + 暴露车架引擎散热片 + 双倒置前叉 + 数字仪表 --- */
@@ -767,7 +868,11 @@ function buildVehicleMesh(v) {
     }
     trim.push({ geo: new THREE.BoxGeometry(0.05, 0.04, W * 0.90), x: L * 0.22, y: 0.95, color: 0x1b1e28 });
     chrome.push({ geo: new THREE.CylinderGeometry(0.045, 0.038, L * 0.26, 8), x: -L * 0.32, y: 0.44, z: W * 0.26, rotZ: Math.PI / 2 - 0.18, color: 0xaab4c2 });
-    const shield = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.24, W * 0.42), glassMat);
+    const shieldGeo = new THREE.BoxGeometry(0.28, 0.24, W * 0.42);
+    // 玻璃材质开了顶点色（窗框/除霜线），这块风挡必须是纯白，否则会被压黑
+    shieldGeo.setAttribute('color', new THREE.BufferAttribute(
+      new Float32Array(shieldGeo.attributes.position.count * 3).fill(1), 3));
+    const shield = new THREE.Mesh(shieldGeo, glassMat);
     shield.position.set(L * 0.28, 0.96, 0);
     shield.rotation.z = 0.55;
     shield.userData.noShadow = true;
@@ -888,6 +993,7 @@ function buildVehicleMesh(v) {
     const mkSec = (arr) => arr.map(([fx, fw, yb, yt]) => ({ x: fx * L, hw: fw * W, yb, yt }));
     const hull = mkSec(lowerSec);
     const cabin = mkSec(cabinSec);
+    hullSecs = hull;
 
     paint.push({ geo: loftX(hull, 14, 3.8), color: v.color });
 
@@ -971,9 +1077,27 @@ function buildVehicleMesh(v) {
     const seatX = kind === 'truck' || kind === 'van' || kind === 'ambulance' ? L * 0.22 : 0;
     interior.push({ geo: new THREE.BoxGeometry(0.32, 0.22, W * 0.68), x: seatX + L * 0.09, y: cabBot + 0.08, color: 0x191d26 });
     interior.push({ geo: new THREE.TorusGeometry(0.14, 0.02, 6, 12), x: seatX + L * 0.05, y: cabBot + 0.20, z: -W * 0.18, rotY: Math.PI / 2, color: 0x262a34 });
+    const seatH = Math.min(0.42, cabH * 0.75);
     for (const sz of [-0.18, 0.18]) {
-      interior.push({ geo: new THREE.BoxGeometry(0.14, Math.min(0.42, cabH * 0.75), 0.32), x: seatX - L * 0.08, y: cabBot + 0.16, z: W * sz, rotZ: -0.14, color: 0x222630 });
+      interior.push({ geo: new THREE.BoxGeometry(0.14, seatH, 0.32), x: seatX - L * 0.08, y: cabBot + 0.16, z: W * sz, rotZ: -0.14, color: 0x222630 });
     }
+    // 4b. 仪表台上沿 / 挡把 / 手刹 / 后排长椅 / 头枕 / 遮阳板 / 车内后视镜
+    const seatTop = cabBot + 0.16 + seatH * 0.5;
+    interior.push({ geo: new THREE.BoxGeometry(0.26, 0.055, W * 0.60), x: seatX + L * 0.085, y: cabBot + 0.205, color: 0x141821 });
+    interior.push({ geo: new THREE.BoxGeometry(0.035, 0.15, 0.035), x: seatX + L * 0.025, y: cabBot + 0.115, z: -W * 0.05, color: 0x2a2f3a });
+    interior.push({ geo: new THREE.BoxGeometry(0.055, 0.05, 0.035), x: seatX + L * 0.02, y: cabBot + 0.195, z: -W * 0.05, color: 0x11141a });
+    interior.push({ geo: new THREE.BoxGeometry(0.18, 0.04, 0.045), x: seatX + L * 0.03, y: cabBot + 0.075, z: -W * 0.10, rotY: 0.28, color: 0x2a2f3a });
+    const benchX = Math.max(cabin[cabin.length - 1].x + 0.12, seatX - L * 0.24);
+    interior.push({ geo: new THREE.BoxGeometry(0.16, 0.26, W * 0.56), x: benchX, y: cabBot + 0.15, color: 0x1d222c });
+    for (const sz of [-0.18, 0.18]) {
+      const hY = Math.min(seatTop + 0.06, roofY - 0.10);
+      interior.push({ geo: new THREE.BoxGeometry(0.09, 0.09, 0.15), x: seatX - L * 0.09, y: hY, z: W * sz, color: 0x1d222c });
+    }
+    for (const sz of [-0.16, 0.16]) {
+      interior.push({ geo: new THREE.BoxGeometry(0.15, 0.02, 0.24), x: cabin[0].x + 0.13, y: roofY - 0.09, z: W * sz, rotZ: -0.08, color: 0x191d26 });
+    }
+    interior.push({ geo: new THREE.BoxGeometry(0.035, 0.05, 0.18), x: cabin[0].x + 0.10, y: roofY - 0.10, color: 0x20242c });
+    interior.push({ geo: new THREE.BoxGeometry(0.012, 0.07, 0.012), x: cabin[0].x + 0.075, y: roofY - 0.065, color: 0x14171d });
 
     // 5. 钣金接缝：门缝（三条竖缝 + 门把手高度的 2 cm 横缝）、机盖/尾盖切口、油箱盖
     //    缝是 15 mm 宽 × 20 mm 深的 trim 条，一半埋进车身、外露 4 mm；
@@ -1036,6 +1160,46 @@ function buildVehicleMesh(v) {
       });
     }
 
+    /* 5b. 车身珠宝：后视镜玻璃面 / 雨刷 / 天线 / 排气卷边 / 车标 / 车牌框
+       全部并进 paint/trim/chrome —— 不新增网格，也不新增 draw call。 */
+    // 后视镜玻璃面（深色反光，贴在镜壳朝后的那一面）
+    for (const sz of [-1, 1]) {
+      chrome.push({ geo: new THREE.BoxGeometry(0.008, 0.082, 0.072), x: L * 0.09 - 0.084, y: noseY + 0.32, z: sz * (W * 0.55), color: 0x263646 });
+    }
+    // 雨刷：挡风玻璃根部两根，斜停在风挡下沿（贴着机盖/风挡夹角）
+    for (const sz of [-0.15, 0.17]) {
+      trim.push({ geo: new THREE.BoxGeometry(0.020, 0.016, 0.30), x: cabFront + 0.045, y: cabin[0].yb + 0.018, z: W * sz, rotY: 0.32, color: 0x0e1015 });
+    }
+    // 后翼子板天线：两节折弯，第二节再往后倒
+    {
+      const ax = -L * 0.34;
+      const aSec = hullSectionAt(hull, ax);
+      const ay = aSec.yt - 0.06;
+      const az = -(hullHalfWidthAt(hull, ax, ay, 3.8) - 0.02);
+      trim.push({ geo: new THREE.BoxGeometry(0.012, 0.34, 0.012), x: ax, y: ay + 0.15, z: az, rotZ: 0.16, color: 0x11141a });
+      trim.push({ geo: new THREE.BoxGeometry(0.010, 0.24, 0.010), x: ax - 0.075, y: ay + 0.40, z: az, rotZ: 0.55, color: 0x11141a });
+    }
+    // 排气尾喉的镀铬卷边：套在原排气口外侧
+    for (const sz of [-1, 1]) {
+      chrome.push({ geo: new THREE.CylinderGeometry(0.063, 0.063, 0.028, 8, 1, true), x: -L * 0.50 - 0.082, y: 0.33, z: sz * W * 0.28, rotZ: Math.PI / 2, color: 0xd8e0ec });
+    }
+    // 车标：尾盖一枚镀铬矩形 + 两道竖条，前格栅一枚同款小标
+    chrome.push({ geo: new THREE.BoxGeometry(0.012, 0.034, 0.11), x: -L * 0.492, y: 0.735, z: 0, color: 0xc6d0dc });
+    chrome.push({ geo: new THREE.BoxGeometry(0.010, 0.010, 0.07), x: -L * 0.492, y: 0.700, z: 0, color: 0x9aa6b4 });
+    chrome.push({ geo: new THREE.BoxGeometry(0.010, 0.010, 0.05), x: -L * 0.492, y: 0.682, z: 0, color: 0x9aa6b4 });
+    chrome.push({ geo: new THREE.BoxGeometry(0.014, 0.036, 0.10), x: L * 0.508, y: noseY + 0.055, z: 0, color: 0xc6d0dc });
+    // 车牌框：前后各一圈 12 mm 镀铬细边（贴在号牌外侧 4 mm）
+    const plateFrame = (px, py, wz, wy, dir) => {
+      const xo = px + dir * 0.005;
+      const ry = dir > 0 ? Math.PI / 2 : -Math.PI / 2;
+      chrome.push({ geo: new THREE.PlaneGeometry(wz, 0.012), x: xo, y: py + wy * 0.5, rotY: ry, color: 0xc6d0dc });
+      chrome.push({ geo: new THREE.PlaneGeometry(wz, 0.012), x: xo, y: py - wy * 0.5, rotY: ry, color: 0xc6d0dc });
+      chrome.push({ geo: new THREE.PlaneGeometry(0.012, wy), x: xo, y: py, z: wz * 0.5, rotY: ry, color: 0xc6d0dc });
+      chrome.push({ geo: new THREE.PlaneGeometry(0.012, wy), x: xo, y: py, z: -wz * 0.5, rotY: ry, color: 0xc6d0dc });
+    };
+    plateFrame(-L * 0.49 - 0.09, 0.55, 0.52, 0.16, -1);
+    plateFrame(L * 0.49 + 0.085, 0.48, 0.48, 0.14, 1);
+
     // 6. 车型专属外观部件
     if (kind === 'sports') {
       paint.push({ geo: new THREE.BoxGeometry(0.08, 0.04, W * 0.84), x: -L * 0.44, y: 0.94, color: accent });
@@ -1046,12 +1210,21 @@ function buildVehicleMesh(v) {
       }
       chrome.push({ geo: new THREE.CylinderGeometry(0.055, 0.06, 0.14, 8), x: -L * 0.50, y: 0.33, z: W * 0.34, rotZ: Math.PI / 2, color: 0xbac4d4 });
       chrome.push({ geo: new THREE.CylinderGeometry(0.055, 0.06, 0.14, 8), x: -L * 0.50, y: 0.33, z: -W * 0.34, rotZ: Math.PI / 2, color: 0xbac4d4 });
+      // 侧裙 / 门槛饰板
+      for (const sz of [-1, 1]) {
+        trim.push({ geo: new THREE.BoxGeometry(L * 0.34, 0.05, 0.06), x: -L * 0.02, y: 0.305, z: sz * (W * 0.495), color: 0x14171e });
+      }
     } else if (kind === 'muscle') {
       paint.push({ geo: new THREE.BoxGeometry(L * 0.38, 0.02, 0.14), x: L * 0.26, y: 0.78, z: 0.14, color: accent });
       paint.push({ geo: new THREE.BoxGeometry(L * 0.38, 0.02, 0.14), x: L * 0.26, y: 0.78, z: -0.14, color: accent });
       chrome.push({ geo: new THREE.BoxGeometry(0.46, 0.16, 0.36), x: L * 0.22, y: 0.86, color: 0xbcc6d4 });
       paint.push({ geo: new THREE.BoxGeometry(0.10, 0.10, 0.30), x: L * 0.44, y: 0.88, color: 0x991826 });
       trim.push({ geo: new THREE.BoxGeometry(0.14, 0.08, W * 0.82), x: -L * 0.45, y: 0.86, rotZ: -0.25, color: 0x181a22 });
+      // 尾翼端板 + 侧裙（肌肉车的低趴姿态）
+      for (const sz of [-1, 1]) {
+        trim.push({ geo: new THREE.BoxGeometry(0.10, 0.15, 0.03), x: -L * 0.45, y: 0.80, z: sz * (W * 0.41), rotZ: -0.25, color: 0x181a22 });
+        trim.push({ geo: new THREE.BoxGeometry(L * 0.32, 0.05, 0.06), x: -L * 0.01, y: 0.305, z: sz * (W * 0.495), color: 0x14171e });
+      }
     } else if (kind === 'suv') {
       trim.push({ geo: new THREE.BoxGeometry(L * 0.42, 0.05, 0.06), x: -L * 0.15, y: roofY + 0.05, z: W * 0.34, color: 0x1b1e28 });
       trim.push({ geo: new THREE.BoxGeometry(L * 0.42, 0.05, 0.06), x: -L * 0.15, y: roofY + 0.05, z: -W * 0.34, color: 0x1b1e28 });
@@ -1068,8 +1241,23 @@ function buildVehicleMesh(v) {
       trim.push({ geo: new THREE.BoxGeometry(0.16, 0.06, W * 0.62), x: L * 0.50, y: 0.68, color: 0x161920 });
       trim.push({ geo: new THREE.CylinderGeometry(0.008, 0.012, 0.55, 6), x: -L * 0.44, y: 1.12, z: W * 0.36, color: 0x1b1f28 });
       trim.push({ geo: new THREE.CylinderGeometry(0.008, 0.012, 0.55, 6), x: -L * 0.44, y: 1.12, z: -W * 0.36, color: 0x1b1f28 });
+      // A 柱探照灯：支架 + 灯头（灯头在前，夜里车灯亮时随灯组一起亮）
+      const spotY = roofY - 0.18;
+      chrome.push({ geo: new THREE.BoxGeometry(0.045, 0.15, 0.035), x: L * 0.10 + 0.015, y: spotY - 0.075, z: W * 0.40, color: 0x1b1f28 });
+      chrome.push({ geo: new THREE.CylinderGeometry(0.052, 0.052, 0.085, 8), x: L * 0.10 + 0.055, y: spotY, z: W * 0.40, rotZ: Math.PI / 2, color: 0x2a303c });
     } else if (kind === 'taxi') {
       paint.push({ geo: new THREE.BoxGeometry(L * 0.72, 0.14, W * 0.95), x: 0, y: 0.56, color: 0x188a56 });
+    }
+
+    // 泥挡（卡车 / 厢货 / 救护车）与卡车前拖车钩
+    if (kind === 'truck' || kind === 'van' || kind === 'ambulance') {
+      for (const sz of [-1, 1]) {
+        trim.push({ geo: new THREE.BoxGeometry(0.04, 0.30, 0.17), x: -L * 0.32 - 0.13, y: 0.20, z: sz * (W * 0.47), color: 0x101319 });
+      }
+    }
+    if (kind === 'truck') {
+      chrome.push({ geo: new THREE.BoxGeometry(0.10, 0.05, 0.10), x: L * 0.50, y: 0.37, color: 0x9aa4b4 });
+      chrome.push({ geo: new THREE.BoxGeometry(0.03, 0.16, 0.03), x: L * 0.53, y: 0.30, rotZ: 0.22, color: 0x9aa4b4 });
     }
 
     // 通用排气 & 保险杠
@@ -1078,7 +1266,18 @@ function buildVehicleMesh(v) {
     trim.push({ geo: new THREE.BoxGeometry(0.16, 0.22, W * 0.98), x: L * 0.49, y: 0.50, color: 0x12141a });
     trim.push({ geo: new THREE.BoxGeometry(0.16, 0.22, W * 0.98), x: -L * 0.49, y: 0.50, color: 0x12141a });
 
-    const glassMesh = new THREE.Mesh(loftX(cabin, 14, 3.2), glassMat);
+    /* 玻璃仍是一块网格、一份材质：窗框（腰线 + 上沿）和后窗除霜线
+       全部烘进顶点色，不加贴图、不改透明度，draw call 不变。 */
+    const glassParts = [{ geo: loftX(cabin, 14, 3.2) }];
+    glassParts.push({ geo: surfaceBand(cabin, -0.44, -0.31, 3.2, 0.008, 1), color: 0x17242f });
+    glassParts.push({ geo: surfaceBand(cabin, 0.80, 0.90, 3.2, 0.008, 1), color: 0x17242f });
+    for (let i = 0; i < 3; i++) {
+      glassParts.push({
+        geo: deckStrip(cabin, 3.2, cabRear + L * (0.02 + i * 0.03), 0.005, -0.62, 0.62, 2, 0.006),
+        color: 0x3c4c5c,
+      });
+    }
+    const glassMesh = new THREE.Mesh(mergeParts(glassParts), glassMat);
     glassMesh.userData.noShadow = true;
     g.add(glassMesh);
     ud.glass = glassMesh;
@@ -1104,10 +1303,17 @@ function buildVehicleMesh(v) {
   const wheelSlots = [];
   {
     const m = new THREE.Matrix4();
+    const p = new THREE.Vector3();
+    const q = new THREE.Quaternion();
+    const s = new THREE.Vector3();
     for (let i = 0; i < wheelCoords.length; i++) {
       const [xPos, zPos, isFront] = wheelCoords[i];
-      wheelSlots.push({ x: xPos, y: wR, z: zPos, front: isFront });
-      m.makeTranslation(xPos, wR, zPos);
+      // 左侧轮子沿 z 镜像：轮辐/轮毂朝车外，左右两侧都看得到轮圈
+      const mirror = zPos < 0 ? -1 : 1;
+      wheelSlots.push({ x: xPos, y: wR, z: zPos, front: isFront, mirror });
+      p.set(xPos, wR, zPos);
+      s.set(1, 1, mirror);
+      m.compose(p, q, s);
       wheels.setMatrixAt(i, m);
     }
     wheels.instanceMatrix.needsUpdate = true;
@@ -1118,29 +1324,62 @@ function buildVehicleMesh(v) {
   ud.wheels = wheels;
   ud.wheelSlots = wheelSlots;
 
-  /* --- 车灯：主灯 + 日行眉灯 + 尾灯合成一块（顶点色），刹车/熄灭靠换材质 --- */
+  /* --- 车灯：灯壳 / 透镜 / 转向灯 / 倒车灯 / 反光条全部合成一块（顶点色），
+     刹车与熄灭仍靠换共享材质，draw call 不变 --- */
   const lampParts = [];
+  const lensCol = 0xfff4d0, amberCol = 0xffa020, redCol = 0xff2a18;
   if (kind === 'moto') {
-    lampParts.push({ geo: new THREE.BoxGeometry(0.08, 0.14, 0.20), x: L * 0.44, y: 0.72, z: 0, color: 0xfff4d0 });
-    lampParts.push({ geo: new THREE.BoxGeometry(0.06, 0.10, 0.20), x: -L * 0.46, y: 0.72, z: 0, color: 0xff2a18 });
-  } else {
-    if (kind === 'muscle') {
-      lampParts.push({ geo: new THREE.BoxGeometry(0.06, 0.12, 0.13), x: L * 0.486, y: 0.62, z: W * 0.32, color: 0xfff4d0 });
-      lampParts.push({ geo: new THREE.BoxGeometry(0.06, 0.12, 0.13), x: L * 0.486, y: 0.62, z: W * 0.21, color: 0xfff4d0 });
-      lampParts.push({ geo: new THREE.BoxGeometry(0.06, 0.12, 0.13), x: L * 0.486, y: 0.62, z: -W * 0.21, color: 0xfff4d0 });
-      lampParts.push({ geo: new THREE.BoxGeometry(0.06, 0.12, 0.13), x: L * 0.486, y: 0.62, z: -W * 0.32, color: 0xfff4d0 });
-    } else {
-      lampParts.push({ geo: new THREE.BoxGeometry(0.06, 0.15, 0.30), x: L * 0.486, y: 0.62, z: W * 0.27, color: 0xfff4d0 });
-      lampParts.push({ geo: new THREE.BoxGeometry(0.06, 0.15, 0.30), x: L * 0.486, y: 0.62, z: -W * 0.27, color: 0xfff4d0 });
+    // 主灯：灯壳 + 白透镜 + 前叉两侧小转向灯
+    lampParts.push({ geo: new THREE.BoxGeometry(0.05, 0.16, 0.23), x: L * 0.442, y: 0.72, color: 0x1a1d24 });
+    lampParts.push({ geo: new THREE.BoxGeometry(0.03, 0.11, 0.17), x: L * 0.470, y: 0.72, color: lensCol });
+    for (const sz of [-1, 1]) {
+      lampParts.push({ geo: new THREE.BoxGeometry(0.03, 0.045, 0.055), x: L * 0.455, y: 0.655, z: sz * 0.085, color: amberCol });
     }
-    lampParts.push({ geo: new THREE.BoxGeometry(0.04, 0.025, 0.32), x: L * 0.490, y: 0.70, z: W * 0.27, color: 0xdcf8ff });
-    lampParts.push({ geo: new THREE.BoxGeometry(0.04, 0.025, 0.32), x: L * 0.490, y: 0.70, z: -W * 0.27, color: 0xdcf8ff });
+    // 尾灯壳 + 红色灯片 + 后反光片
+    lampParts.push({ geo: new THREE.BoxGeometry(0.05, 0.12, 0.19), x: -L * 0.462, y: 0.72, color: 0x2a0e0e });
+    lampParts.push({ geo: new THREE.BoxGeometry(0.025, 0.08, 0.13), x: -L * 0.478, y: 0.72, color: redCol });
+    lampParts.push({ geo: new THREE.BoxGeometry(0.02, 0.035, 0.07), x: -L * 0.470, y: 0.58, color: 0x8a1010 });
+  } else {
+    // 前灯：灯壳 + 白透镜 + 外侧琥珀转向灯 + 日行眉灯 + 翼子板侧转向灯
+    for (const sz of [-1, 1]) {
+      lampParts.push({ geo: new THREE.BoxGeometry(0.05, 0.17, 0.42), x: L * 0.482, y: 0.625, z: sz * W * 0.265, color: 0x181b22 });
+      if (kind === 'muscle') {
+        lampParts.push({ geo: new THREE.BoxGeometry(0.055, 0.115, 0.12), x: L * 0.492, y: 0.625, z: sz * W * 0.32, color: lensCol });
+        lampParts.push({ geo: new THREE.BoxGeometry(0.055, 0.115, 0.12), x: L * 0.492, y: 0.625, z: sz * W * 0.21, color: lensCol });
+        lampParts.push({ geo: new THREE.BoxGeometry(0.045, 0.085, 0.07), x: L * 0.492, y: 0.625, z: sz * (W * 0.40), color: amberCol });
+      } else {
+        lampParts.push({ geo: new THREE.BoxGeometry(0.035, 0.12, 0.27), x: L * 0.498, y: 0.625, z: sz * W * 0.265, color: lensCol });
+        lampParts.push({ geo: new THREE.BoxGeometry(0.035, 0.10, 0.075), x: L * 0.498, y: 0.625, z: sz * (W * 0.265 + 0.155), color: amberCol });
+      }
+      lampParts.push({ geo: new THREE.BoxGeometry(0.04, 0.025, 0.32), x: L * 0.492, y: 0.712, z: sz * W * 0.265, color: 0xdcf8ff });
+    }
+    // 侧转向灯贴在翼子板圆弧上（用车身截面算 |z|，不硬编码半宽）
+    const repZ = hullSecs ? hullHalfWidthAt(hullSecs, L * 0.30, 0.72, 3.8) + 0.004 : W * 0.475;
+    for (const sz of [-1, 1]) {
+      lampParts.push({ geo: new THREE.BoxGeometry(0.05, 0.045, 0.02), x: L * 0.30, y: 0.72, z: sz * repZ, color: amberCol });
+    }
+    // 尾灯：红刹车/示宽 + 琥珀转向 + 白倒车 + 后杠反光条
     if (kind === 'sports') {
-      lampParts.push({ geo: new THREE.BoxGeometry(0.06, 0.11, W * 0.84), x: -L * 0.488, y: 0.64, z: 0, color: 0xff2a18 });
+      lampParts.push({ geo: new THREE.BoxGeometry(0.06, 0.11, W * 0.84), x: -L * 0.488, y: 0.64, color: redCol });
+      for (const sz of [-1, 1]) {
+        lampParts.push({ geo: new THREE.BoxGeometry(0.03, 0.06, 0.07), x: -L * 0.498, y: 0.64, z: sz * W * 0.34, color: amberCol });
+        lampParts.push({ geo: new THREE.BoxGeometry(0.03, 0.05, 0.06), x: -L * 0.498, y: 0.64, z: sz * W * 0.14, color: 0xe8f0ff });
+      }
     } else {
-      lampParts.push({ geo: new THREE.BoxGeometry(0.06, 0.15, 0.30), x: -L * 0.486, y: 0.64, z: W * 0.27, color: 0xff2a18 });
-      lampParts.push({ geo: new THREE.BoxGeometry(0.06, 0.15, 0.30), x: -L * 0.486, y: 0.64, z: -W * 0.27, color: 0xff2a18 });
-      lampParts.push({ geo: new THREE.BoxGeometry(0.04, 0.04, 0.42), x: -L * 0.30, y: roofY - 0.02, z: 0, color: 0xff2a18 });
+      for (const sz of [-1, 1]) {
+        lampParts.push({ geo: new THREE.BoxGeometry(0.06, 0.15, 0.26), x: -L * 0.488, y: 0.64, z: sz * W * 0.265, color: redCol });
+        lampParts.push({ geo: new THREE.BoxGeometry(0.035, 0.09, 0.075), x: -L * 0.498, y: 0.64, z: sz * (W * 0.265 + 0.15), color: amberCol });
+        lampParts.push({ geo: new THREE.BoxGeometry(0.035, 0.07, 0.06), x: -L * 0.498, y: 0.64, z: sz * (W * 0.265 - 0.15), color: 0xe8f0ff });
+      }
+      // 高位刹车灯
+      lampParts.push({ geo: new THREE.BoxGeometry(0.04, 0.04, 0.42), x: -L * 0.30, y: roofY - 0.02, color: redCol });
+    }
+    for (const sz of [-1, 1]) {
+      lampParts.push({ geo: new THREE.BoxGeometry(0.02, 0.035, 0.17), x: -L * 0.492, y: 0.37, z: sz * W * 0.30, color: 0x8a1010 });
+    }
+    // 警车 A 柱探照灯灯面（夜里随灯组一起亮）
+    if (kind === 'police') {
+      lampParts.push({ geo: new THREE.BoxGeometry(0.008, 0.078, 0.078), x: L * 0.10 + 0.100, y: roofY - 0.18, z: W * 0.40, color: lensCol });
     }
   }
   const lights = new THREE.Mesh(mergeParts(lampParts), v.headlights ? lampMat : lampOffMat);
@@ -1938,6 +2177,7 @@ function updateVehicleVisual(v, dt, lat, longitudinalAccel) {
       _wheelE.set(0, slot.front ? -steerAngle : 0, v.wheelRoll);
       _wheelQ.setFromEuler(_wheelE);
       _wheelP.set(slot.x, slot.y, slot.z);
+      _wheelS.set(1, 1, slot.mirror || 1);
       _wheelM.compose(_wheelP, _wheelQ, _wheelS);
       wheels.setMatrixAt(i, _wheelM);
     }

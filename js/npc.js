@@ -13,7 +13,9 @@ import { getLastKnownPos } from './wanted.js';
 
 const rng = makeRng(5150077);
 
-/* 六套山城雾都重庆着装原型 + 警员/潮汐守卫专属阵营剪影 */
+/* 六套山城雾都重庆着装原型 + 警员/潮汐守卫专属阵营剪影。
+   新一轮补三套亮色（米白雨衣 / 浅灰大衣 / 酒红夹克）：人群不再是清一色深蓝，
+   白天在沥青和亮楼面之间都能靠明度读出前后层次。 */
 const OUTFITS = [
   { id: 'commuter', shirt: 0x5c5346, pants: 0x1e222e, shoe: 0x16171d, hair: 0x18161d, skin: 0xe6bfa0, accent: 0xb88b5a, coat: true, bag: true },
   { id: 'raincoat', shirt: 0x243049, pants: 0x222834, shoe: 0x14171e, hair: 0x1d1916, skin: 0xd8a882, accent: 0x8a2a3c, hood: true },
@@ -21,6 +23,10 @@ const OUTFITS = [
   { id: 'street',   shirt: 0x8f2d46, pants: 0x202330, shoe: 0xd8dce4, hair: 0x241914, skin: 0xe4ba96, accent: 0x3df0ff, shades: true, hood: true },
   { id: 'suit',     shirt: 0x2a3142, pants: 0x222736, shoe: 0x13151a, hair: 0x17151c, skin: 0xebc6a8, accent: 0xd8dde8, tie: true },
   { id: 'local',    shirt: 0x3f5e56, pants: 0x2b2d38, shoe: 0x221d1a, hair: 0x2b231e, skin: 0xcf9b76, accent: 0xd4a45a, scarf: true },
+  /* 亮色补充：雾都的雨衣本来就是米白胶布，大衣常见浅灰；酒红给人群一个重音 */
+  { id: 'rainwhite', shirt: 0xe4e0d6, pants: 0x2a2f3a, shoe: 0x232630, hair: 0x2b241c, skin: 0xe8c3a4, accent: 0x2f6f7a, hood: true },
+  { id: 'greycoat',  shirt: 0xb9bcc2, pants: 0x33363e, shoe: 0x1c1e24, hair: 0x4a4038, skin: 0xd9a882, accent: 0x8a6a3c, coat: true },
+  { id: 'maroon',    shirt: 0x8e2c3a, pants: 0x24262e, shoe: 0x1a1b21, hair: 0x1b1713, skin: 0xdca27e, accent: 0xe0b070, bag: true },
 ];
 
 const PED_RADIUS = 0.34;
@@ -35,6 +41,10 @@ const CROSS_WAIT_CHECK = 0.25;
 const PHONE_CHANCE = 0.25;
 /* 髋部高度：腿 mesh 的支点，也是走路时腿摆动的转轴 */
 const PED_HIP_Y = 0.90;
+
+/* 人体标定（未乘体型缩放）：下巴 / 眼线 / 颅顶 / 肩线。
+   自检（_npccheck）用它核对「头高 ≈ 身高 1/7.5」，镜头取景也用同一组数。 */
+export const PED_METRICS = { chin: 1.545, eye: 1.672, crown: 1.782, shoulder: 1.402 };
 
 /* 模块内时钟：恐慌计时不依赖 G.time（Node 里也能跑） */
 let pedClock = 0;

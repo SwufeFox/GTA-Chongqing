@@ -155,6 +155,7 @@ const hasNaN = (geo) => {
 
 let maxPedTris = 0, minPedH = 9, maxPedH = 0, badPed = 0;
 let maxPedMeshes = 0, pedNaN = 0;
+let minHeadFrac = 9, maxHeadFrac = 0;
 const pedBox = new THREE.Box3();
 for (const n of G.npcs) {
   if (!n || !n.mesh) continue;
@@ -173,10 +174,16 @@ for (const n of G.npcs) {
   maxPedTris = Math.max(maxPedTris, tris);
   minPedH = Math.min(minPedH, h);
   maxPedH = Math.max(maxPedH, h);
+  /* 头身比：头高（下巴→颅顶）× 体型缩放 / 全身高。参考 1/7.5，超出 1/6.5 就是大头 */
+  const headFrac = ((npc.PED_METRICS.crown - npc.PED_METRICS.chin) * Math.abs(n.mesh.scale.y)) / h;
+  minHeadFrac = Math.min(minHeadFrac, headFrac);
+  maxHeadFrac = Math.max(maxHeadFrac, headFrac);
   const finite = Number.isFinite(n.mesh.position.x) && Number.isFinite(n.mesh.position.y) && Number.isFinite(n.mesh.position.z);
   if (!finite || h < 1.6 || h > 2.0 || tris > 4000) badPed++;
 }
 const pedMeshOk = badPed === 0 && pedNaN === 0;
+/* 1/8.4 ~ 1/6.4：比 1/7.5 留一点浮动，但绝不允许再往「大头娃娃」走 */
+const pedHeadOk = minHeadFrac >= 1 / 8.4 && maxHeadFrac <= 1 / 6.4;
 
 /* 玩家：躯体网格数不变（武器模型未动），三角面 ≤ 旧版 9120 × 1.35
    （9120 = 旧版 10008 总面数 − 武器模型 888） */
@@ -196,11 +203,14 @@ const playerMeshOk = plMeshes === 89 && plNaN === 0 && plH >= 1.7 && plH <= 1.9 
   plBodyTris <= Math.round(PLAYER_BODY_TRIS_BEFORE * 1.35);
 
 console.log(`  info pedMesh: tris≤${maxPedTris} meshes≤${maxPedMeshes} h=${minPedH.toFixed(3)}–${maxPedH.toFixed(3)} (${G.npcs.length} 个)`);
+console.log(`  info pedHead: 下巴 ${npc.PED_METRICS.chin} / 眼线 ${npc.PED_METRICS.eye} / 肩线 ${npc.PED_METRICS.shoulder} / 颅顶 ${npc.PED_METRICS.crown}（未缩放）`);
+console.log(`  info pedHead: 头高 ${(minHeadFrac * 100).toFixed(1)}–${(maxHeadFrac * 100).toFixed(1)}% 身高（≈1/${(1 / maxHeadFrac).toFixed(1)}–1/${(1 / minHeadFrac).toFixed(1)}）`);
 console.log(`  info playerMesh: ${plMeshes} 网格 / 躯体 ${plBodyTris} 三角形（旧 ${PLAYER_BODY_TRIS_BEFORE}）/ h=${plH.toFixed(3)}`);
 
 /* fail 在本节之后才统计，先用一个数组收集 */
 const meshChecks = [
   ['pedMesh', pedMeshOk, `异常 ${badPed} / NaN ${pedNaN}`],
+  ['pedHead', pedHeadOk, `头高占比 ${(minHeadFrac * 100).toFixed(1)}–${(maxHeadFrac * 100).toFixed(1)}%`],
   ['playerMesh', playerMeshOk, `${plMeshes} 网格 / ${plBodyTris} 三角形 / h=${plH.toFixed(3)}`],
 ];
 

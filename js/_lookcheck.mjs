@@ -62,7 +62,8 @@ const { G, buildColliderIndex } = await import('./state.js');
 const { buildCity, facadeAO } = await import('./city.js');
 const { QUALITY_PRESETS, fxPreset } = await import('./quality.js');
 const { GRADE_PRESETS, GRADE_TINT, GRADE_FRAG, gradeValues } = await import('./render/grade.js');
-const { createContactShadows, contactFade, contactCaps, CONTACT_RANGE, CAST_CAPS, sunModel } = await import('./render/contact.js');
+const { createContactShadows, contactFade, contactCaps, contactDaylight, CONTACT_RANGE, CAST_CAPS, sunModel,
+  CAST_OPACITY, CAST_FLOOR, castAlphaAt, castFloorFade } = await import('./render/contact.js');
 const { createLightPools, poolColor, POOL_RANGE, POOL_CAP, STREAK_CAP } = await import('./render/lightpools.js');
 const { LAMP, DAY } = await import('./art/palette.js');
 
@@ -210,11 +211,27 @@ const cs = createContactShadows(scene, { tier: 'high' });
   ok(cs.cast !== undefined && cs.cast.visible === true, '假投影：低画质白天可见（shadowMap 关闭）');
   ok(nine.cast.vehicles === Math.min(G.vehicles.length, CAST_CAPS.vehicles),
     '假投影：车实例数 = min(范围内车, 96)', `${nine.cast.vehicles}`);
-  ok(nine.cast.peds === 0, '假投影：低档不写行人实例');
-  ok(nine.cast.player === 1, '假投影：玩家自己也有方向影（低档唯一的人）');
-  ok(nine.cast.total === nine.cast.vehicles + 1, '假投影：单个 mesh 合并车/玩家');
+  ok(nine.cast.peds === Math.min(G.npcs.length, CAST_CAPS.peds), '假投影：低档也写行人实例', `${nine.cast.peds}`);
+  ok(nine.cast.player === 1, '假投影：玩家自己也有方向影');
+  ok(nine.cast.total === nine.cast.vehicles + nine.cast.peds + 1, '假投影：单个 mesh 合并车/人/玩家');
   ok(nine.cast.length > 2.4, '假投影：09:00 影子明显拉长', nine.cast.length.toFixed(2));
-  ok(nine.cast.alpha > 0.2 && nine.cast.alpha <= 0.35, '假投影：不透明度 ≈ 0.35×日光', nine.cast.alpha.toFixed(2));
+  ok(nine.cast.alpha > 0.4 && nine.cast.alpha <= CAST_OPACITY, '假投影：基础不透明度 = 0.6×日光', nine.cast.alpha.toFixed(2));
+  // 不透明度下限：09:00 前 10 辆车都在 30 m 内 → 至少 8 个实例 ≥ 0.2
+  const castA = cs.cast.geometry.getAttribute('aAlpha').array;
+  let deep = 0;
+  for (let i = 0; i < 10 && i < nine.cast.vehicles; i++) if (castA[i] >= 0.2) deep++;
+  ok(deep >= 8, '假投影：30 m 内至少 8 个车实例 alpha ≥ 0.2', `${deep}/10`);
+  let pedDeep = 0;
+  for (let i = CAST_CAPS.vehicles; i < CAST_CAPS.vehicles + nine.cast.peds; i++) if (castA[i] >= 0.2) pedDeep++;
+  ok(pedDeep >= 20, '假投影：近处行人实例也达到下限', `${pedDeep}/${nine.cast.peds}`);
+  ok(nine.cast.alpha > 0, '假投影：stats.alpha 有效');
+  // 曲线：25 m 内满额下限，80 m 处归零
+  ok(Math.abs(castFloorFade(10) - 1) < 1e-9 && castFloorFade(25) === 1, '假投影：下限在 25 m 内满额');
+  ok(castFloorFade(80) === 0 && castFloorFade(60) > 0 && castFloorFade(60) < 1, '假投影：下限 80 m 归零');
+  ok(castAlphaAt(20, contactDaylight(9), 0.7) >= CAST_FLOOR, '假投影：09:00 20 m 处不低于下限',
+    castAlphaAt(20, contactDaylight(9), 0.7).toFixed(2));
+  ok(castAlphaAt(79, 1, 0.7) < 0.02, '假投影：79 m 处淡到近零', castAlphaAt(79, 1, 0.7).toFixed(3));
+  ok(castAlphaAt(60, 0.3, 0.1) < CAST_FLOOR, '假投影：太阳过低时不下沉下限');
   // 实例中心背离太阳（09:00 太阳在 +x，影子中心应在物体 -x 侧）
   const m0 = cs.cast.instanceMatrix.array;
   ok(m0[12] < G.vehicles[0].x - 0.2, '假投影：09:00 影子朝西（背离太阳）', `${m0[12].toFixed(1)} vs ${G.vehicles[0].x.toFixed(1)}`);
@@ -227,9 +244,9 @@ const cs = createContactShadows(scene, { tier: 'high' });
   G.timeOfDay = 12;
   const noonCast = cs.update(0.016, G);
   ok(noonCast.cast.length < nineLen - 0.9, '假投影：正午明显短于 09:00', `${noonCast.cast.length.toFixed(2)} vs ${nineLen.toFixed(2)}`);
-  G.timeOfDay = 23;
+  G.timeOfDay = 22;
   cs.update(0.016, G);
-  ok(cs.cast.visible === false, '假投影：夜间隐藏');
+  ok(cs.cast.visible === false, '假投影：22:00 隐藏');
 
   // 真实阴影打开（medium/high）→ 假投影隐藏，避免双影
   G.timeOfDay = 12;

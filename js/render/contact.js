@@ -59,7 +59,33 @@ export const CAST_K = 0.55;
 /** 假投影用的物体高度（米） */
 export const CAST_HEIGHT = { vehicles: 1.2, peds: 1.0 };
 /** 假投影基础不透明度（再 × 日光系数 × 距离淡出） */
-export const CAST_OPACITY = 0.35;
+export const CAST_OPACITY = 0.6;
+/** 假投影不透明度下限：25 m 内日光足够时至少这么深（否则远车几乎看不见） */
+export const CAST_FLOOR = 0.22;
+/** 不透明度下限的作用半径：25 m 内满额，80 m 归零 */
+export const CAST_FLOOR_RANGE = { full: 25, end: 80 };
+/** 太阳高度角（正弦）高于此值才启用下限 */
+export const CAST_FLOOR_ELEV = 0.15;
+
+/** 下限的距离权重：25 m 内 1，80 m 处 0（线性） */
+export function castFloorFade(dist, range = CAST_FLOOR_RANGE) {
+  if (!(dist > range.full)) return 1;
+  if (dist >= range.end) return 0;
+  return 1 - (dist - range.full) / (range.end - range.full);
+}
+
+/**
+ * 单实例假投影不透明度。
+ * 取「常规衰减」和「日光足够时 25 m 内的下限」两者的较大值：
+ *   alpha = max(CAST_OPACITY·daylight·fade, CAST_FLOOR·step·floorFade)
+ * 这样近处影子始终读得出方向，远处仍然在 80 m 内淡到 0。
+ */
+export function castAlphaAt(dist, daylight, elev, floorAmt = CAST_FLOOR) {
+  const base = CAST_OPACITY * daylight * contactFade(dist);
+  const step = elev > CAST_FLOOR_ELEV ? 1 : 0;
+  const floor = floorAmt * step * castFloorFade(dist);
+  return base > floor ? base : floor;
+}
 
 /**
  * 便宜的太阳模型（只给假投影用，不参与 city.js 的打光）：
@@ -267,11 +293,12 @@ export function createContactShadows(scene, opts = {}) {
    * 四边形近端落在 k·height 处（接触阴影盖住这段缝），整体沿影子方向拉长；
    * 长轴 = 世界 z 经 yaw 旋转后的方向 → yaw = atan2(影子 x, 影子 z)。
    */
-  function writeCastOne(idx, e, height, width, length, dirX, dirZ, base, px, pz) {
+  function writeCastOne(idx, e, height, width, length, dirX, dirZ, base, elev, px, pz) {
     const ddx = e.x - px, ddz = e.z - pz;
     const d2 = ddx * ddx + ddz * ddz;
     if (!(d2 < CONTACT_RANGE * CONTACT_RANGE)) return 0;   // 同时挡掉 NaN
-    const fade = contactFade(Math.sqrt(d2));
+    const dist = Math.sqrt(d2);
+    const fade = contactFade(dist);
     if (fade <= 0.002) return 0;
 
     const off = CAST_K * height + length * 0.5;   // 近端 k·height，中心再推半长
@@ -286,7 +313,7 @@ export function createContactShadows(scene, opts = {}) {
     scl.set(width, 1, length);
     mtx.compose(pos, quat, scl);
     cast.mesh.setMatrixAt(idx, mtx);
-    cast.alpha[idx] = base * fade;
+    cast.alpha[idx] = castAlphaAt(dist, base, elev);
     return 1;
   }
 
@@ -294,13 +321,13 @@ export function createContactShadows(scene, opts = {}) {
    * 批量写同一类物体的假投影。
    * @param {number} start cast 层里的起始实例下标
    */
-  function writeCast(list, cap, height, width, length, start, dirX, dirZ, base, px, pz) {
+  function writeCast(list, cap, height, width, length, start, dirX, dirZ, base, elev, px, pz) {
     let n = 0;
     if (cap <= 0) return 0;
     for (let i = 0; i < list.length && n < cap; i++) {
       const e = list[i];
       if (!e) continue;
-      n += writeCastOne(start + n, e, height, width, length, dirX, dirZ, base, px, pz);
+      n += writeCastOne(start + n, e, height, width, length, dirX, dirZ, base, elev, px, pz);
     }
     return n;
   }
@@ -343,15 +370,14 @@ export function createContactShadows(scene, opts = {}) {
       // 影子方向 = 背离太阳（sun.x/z 指向太阳）
       const dx = -sun.x, dz = -sun.z;
       cv = writeCast(G.vehicles || [], Math.min(CAST_CAPS.vehicles, G.vehicles ? G.vehicles.length : 0),
-        CAST_HEIGHT.vehicles, 1.2, castLen, CAST_VEH_OFF, dx, dz, castBase, p.x, p.z);
-      if (want.peds > 0) {
-        cp = writeCast(G.npcs || [], Math.min(CAST_CAPS.peds, G.npcs ? G.npcs.length : 0),
-          CAST_HEIGHT.peds, 0.9, castLen * 0.85, CAST_PED_OFF, dx, dz, castBase * 0.8, p.x, p.z);
-      }
-      // 玩家：低档唯一有方向影的人；坐车里时车已经有影，跳过避免重叠
+        CAST_HEIGHT.vehicles, 1.2, castLen, CAST_VEH_OFF, dx, dz, castBase, sun.elev, p.x, p.z);
+      // 行人：低档也要（tier 只关接触阴影 blob，不关方向影）
+      cp = writeCast(G.npcs || [], Math.min(CAST_CAPS.peds, G.npcs ? G.npcs.length : 0),
+        CAST_HEIGHT.peds, 0.9, castLen * 0.85, CAST_PED_OFF, dx, dz, castBase * 0.8, sun.elev, p.x, p.z);
+      // 玩家：坐车里时车已经有影，跳过避免重叠
       if (!p.inVehicle) {
         cpl = writeCastOne(CAST_PLAYER_OFF, p, CAST_HEIGHT.peds, 0.8, castLen * 0.8,
-          dx, dz, castBase * 0.9, p.x, p.z);
+          dx, dz, castBase * 0.9, sun.elev, p.x, p.z);
       }
       const total = cv + cp + cpl;
       cast.mesh.count = total;

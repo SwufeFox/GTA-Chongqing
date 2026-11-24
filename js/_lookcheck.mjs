@@ -6,7 +6,9 @@
      2. 接地阴影实例数与「在范围内的车/人」一致，矩阵无 NaN
      3. 湿路 / 干燥的粗糙度与环境反射确实不同
      4. quality.js 的 fx 档位门控（低档无行人阴影 / 无水洼 / 无色散）
-     5. 烘焙立面 AO 确实压暗了贴地顶点（且没有把整栋楼压黑）
+     5. 夜间路灯光池：22:00 实例数 = 范围内灯头（≤64）、颜色符合钠灯/LED 配比、
+        白天 lampK 归零时整组隐藏、湿路加反光条且仍是一次 draw call
+     6. 烘焙立面 AO 确实压暗了贴地顶点（且没有把整栋楼压黑）
    用法：node js/_lookcheck.mjs
    ============================================================ */
 
@@ -61,6 +63,8 @@ const { buildCity, facadeAO } = await import('./city.js');
 const { QUALITY_PRESETS, fxPreset } = await import('./quality.js');
 const { GRADE_PRESETS, GRADE_TINT, GRADE_FRAG, gradeValues } = await import('./render/grade.js');
 const { createContactShadows, contactFade, contactCaps, CONTACT_RANGE } = await import('./render/contact.js');
+const { createLightPools, poolColor, POOL_RANGE, POOL_CAP, STREAK_CAP } = await import('./render/lightpools.js');
+const { LAMP } = await import('./art/palette.js');
 
 let failed = 0;
 let passed = 0;
@@ -208,7 +212,80 @@ const cs = createContactShadows(scene, { tier: 'high' });
   city.setWetness(0);
 }
 
-/* ---------------- 5. 烘焙立面 AO ---------------- */
+/* ---------------- 5. 路灯光池（夜间） ---------------- */
+{
+  const c = cellToWorld(57, 58);
+  const px = c.x + 6, pz = c.z + 2;
+  // 范围内灯头数（纯几何，不依赖渲染）
+  let near = 0;
+  for (const L of city.lampSpots) {
+    const dx = L.x - px, dz = L.z - pz;
+    if (dx * dx + dz * dz < POOL_RANGE * POOL_RANGE) near++;
+  }
+  ok(near > 0, '城市有 90 m 内的路灯灯头', String(near));
+
+  const pools = createLightPools(scene, city.lampSpots);
+  G.timeOfDay = 22;
+  city.update(0, 22);
+  const lampK = city.lampLevel();
+  ok(lampK > 0.3, '22:00 路灯亮着（lampK > 0.3）', String(lampK));
+
+  const st = pools.update(px, pz, lampK, 0);
+  ok(st.pools === Math.min(near, POOL_CAP), '22:00 光池数 = min(范围内灯头, 64)', `${st.pools}/${near}`);
+  ok(st.visible === true && pools.mesh.visible === true, '22:00 光池可见');
+  ok(pools.mesh.count === st.pools, '光池实例数 = draw count');
+
+  // 颜色：钠灯 LAMP.mix + LED 其余
+  const expectC = new THREE.Color(LAMP.sodium).lerp(new THREE.Color(LAMP.led), 1 - LAMP.mix);
+  const got = poolColor(new THREE.Color());
+  ok(Math.abs(got.r - expectC.r) < 1e-6 && Math.abs(got.g - expectC.g) < 1e-6 && Math.abs(got.b - expectC.b) < 1e-6,
+    '光池颜色 = 钠灯/ LED 配比');
+  const ic = pools.mesh.instanceColor && pools.mesh.instanceColor.array;
+  ok(!!ic, '光池有 instanceColor');
+  let colOk = true;
+  for (let i = 0; i < POOL_CAP + STREAK_CAP; i++) {
+    if (Math.abs(ic[i * 3] - expectC.r) > 1e-6 || Math.abs(ic[i * 3 + 1] - expectC.g) > 1e-6 ||
+        Math.abs(ic[i * 3 + 2] - expectC.b) > 1e-6) { colOk = false; break; }
+  }
+  ok(colOk, '每个实例的 instanceColor 都是同一暖色');
+
+  // 矩阵 / alpha 无 NaN
+  const mArr = pools.mesh.instanceMatrix.array;
+  const aArr = pools.mesh.geometry.getAttribute('aAlpha').array;
+  let bad = 0;
+  for (let i = 0; i < st.pools * 16; i++) if (!Number.isFinite(mArr[i])) bad++;
+  for (let i = 0; i < st.pools; i++) if (!(aArr[i] > 0 && aArr[i] <= 1)) bad++;
+  ok(bad === 0, '光池矩阵与透明度有限且在范围内', String(bad));
+
+  // 湿路：亮度上升 + 反光条（同一个 draw call）
+  const dry = pools.update(px, pz, lampK, 0);
+  const aDry = aArr[0];                 // 干路 alpha 快照（缓冲区会被下一次 update 复用）
+  const wet = pools.update(px, pz, lampK, 1);
+  const aWet = aArr[0];
+  ok(wet.streaks > 0 && wet.streaks <= STREAK_CAP, '湿路加反光条（≤ 24 实例）', String(wet.streaks));
+  ok(wet.pools + wet.streaks === pools.mesh.count, '光池 + 反光条仍是一次 draw call 的实例数');
+  ok(aWet >= aDry, '湿路光池不暗于干路', `${aDry.toFixed(3)} → ${aWet.toFixed(3)}`);
+  ok(aArr[0] > 0, '光池透明度为正');
+  ok(aArr[POOL_CAP] > 0 && aArr[POOL_CAP] < aArr[0], '反光条比光池暗');
+
+  // 白天：lampK 归零 → 整组隐藏、0 实例
+  G.timeOfDay = 12;
+  city.update(0, 12);
+  const dayK = city.lampLevel();
+  const day = pools.update(px, pz, dayK, 0);
+  ok(dayK < 0.05, '12:00 路灯熄灭', String(dayK));
+  ok(day.pools === 0 && day.streaks === 0 && day.visible === false && pools.mesh.visible === false,
+    '12:00 光池隐藏且不产生实例');
+
+  // 关掉开关后同样不画
+  pools.setEnabled(false);
+  const off = pools.update(px, pz, 1, 1);
+  ok(off.pools === 0 && pools.mesh.visible === false, 'setEnabled(false) 后不产生实例');
+  pools.setEnabled(true);
+  pools.dispose();
+}
+
+/* ---------------- 6. 烘焙立面 AO ---------------- */
 {
   ok(facadeAO(0, 0) < 0.62 && facadeAO(0, 0) > 0.5, '立面 AO：贴地为 0.55', String(facadeAO(0, 0)));
   ok(facadeAO(30, 0) > 0.99, '立面 AO：高处不压暗', String(facadeAO(30, 0)));
@@ -245,5 +322,5 @@ if (failed) {
   console.log(`\nFAIL ${failed} 项`);
   process.exit(1);
 }
-console.log(`PASS 画面侧检查（调色 / 接地阴影 / 湿路 / 档位门控 / 立面 AO）`);
+console.log(`PASS 画面侧检查（调色 / 接地阴影 / 湿路 / 路灯光池 / 档位门控 / 立面 AO）`);
 process.exit(0);

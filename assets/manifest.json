@@ -2,5 +2,11 @@
   "version": 1,
   "_comment": "Schema: models[key] = { url: string (GLB, relative to site root), scale?: number, lod1?: string }. textures[key] = { url: string (WebP/PNG) }. Keys follow docs/ASSET-CONTRACT.md: car_<type>, ped_<role>_<a|b|c>, bld_<kind>, prop_<name>; every model needs an _lod1 sibling key. Empty objects mean the runtime falls back to procedural geometry.",
   "models": {},
-  "textures": {}
+  "textures": {
+    "asphalt": { "url": "assets/textures/asphalt.webp", "colorSpace": "srgb", "repeat": [1, 1] },
+    "sidewalk": { "url": "assets/textures/sidewalk.webp", "colorSpace": "srgb", "repeat": [1, 1] },
+    "facade_glass": { "url": "assets/textures/facade_glass.webp", "colorSpace": "srgb", "repeat": [1, 1] },
+    "facade_concrete": { "url": "assets/textures/facade_concrete.webp", "colorSpace": "srgb", "repeat": [1, 1] },
+    "facade_oldtown": { "url": "assets/textures/facade_oldtown.webp", "colorSpace": "srgb", "repeat": [1, 1] }
+  }
 }

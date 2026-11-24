@@ -3,7 +3,7 @@
    ------------------------------------------------------------
    每种车（含机车）建一辆，断言：
      (i)  车身合并网格恰好 1 块（顶点色车漆材质），玻璃 / 灯组 / 车牌各 1 块；
-     (ii) 车轮是 InstancedMesh，实例数 4（机车 2），单轮几何 ≤ 120 三角形；
+     (ii) 车轮是 InstancedMesh，实例数 4（机车 2），单轮几何 ≤ 340 三角形；
      (iii) 车身网格 ≤ 2600 三角形、顶点全为有限数；
      (iv) 灯组网格带顶点色属性（刹车换材质仍靠顶点色区分红/琥珀/白）；
      (v)  车牌 ud.plate 存在，玻璃网格带顶点色（窗框 / 除霜线）。
@@ -61,7 +61,7 @@ G.scene = new THREE.Scene();
 
 const KINDS = ['sedan', 'sports', 'muscle', 'suv', 'van', 'taxi', 'truck', 'police', 'moto', 'ambulance'];
 const BODY_BUDGET = 2600;
-const WHEEL_BUDGET = 120;
+const WHEEL_BUDGET = 340;
 
 let fails = 0;
 const fail = (msg) => { fails++; console.error('FAIL ' + msg); };

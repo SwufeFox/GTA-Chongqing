@@ -2588,6 +2588,9 @@ export function buildCity(scene, map, opts = {}) {
     const markBuf = new Map();
     const curbChunks = new Map();
     const propGeos = new Map();
+    /* 结构基座单独一组：低画质会隐藏 detailMeshes（装饰），但坡地建筑靠它落地，
+       吊脚楼靠它支撑，桥梁靠它过江——这些必须三档常驻。 */
+    const plinthGeos = new Map();
     const palmGeos = new Map();
     const poleGeos = new Map();
     const lampGeos = new Map();
@@ -2990,8 +2993,8 @@ export function buildCity(scene, map, opts = {}) {
                 groundPatch(roadBuf, x0, z0, x1, z1, 0.02, roadColor, ROAD_SUBDIV);
                 const overWater = isWater(cx + 1, cy) || isWater(cx - 1, cy) || isWater(cx, cy + 1) || isWater(cx, cy - 1);
                 if (overWater && (cx + cy) % 2 === 0) {
-                    pushChunked(propGeos, cylGeo(1.9, 2.5, Math.max(1, deckY - 0.6), 10, wc, (deckY - 0.6) / 2, zc, '#6e737c'));
-                    pushChunked(propGeos, boxGeo(6.4, 1.1, 6.4, wc, deckY - 1.1, zc, '#585d66'));
+                    pushChunked(plinthGeos, cylGeo(1.9, 2.5, Math.max(1, deckY - 0.6), 10, wc, (deckY - 0.6) / 2, zc, '#6e737c'));
+                    pushChunked(plinthGeos, boxGeo(6.4, 1.1, 6.4, wc, deckY - 1.1, zc, '#585d66'));
                 }
                 const hw = CELL / 2;
                 const bU = isBridge(cx, cy - 1), bD = isBridge(cx, cy + 1), bL = isBridge(cx - 1, cy), bR = isBridge(cx + 1, cy);
@@ -3002,21 +3005,21 @@ export function buildCity(scene, map, opts = {}) {
                     const PH = 26;
                     if (horizSpan) {
                         for (const s of [-1, 1]) {
-                            pushChunked(propGeos, boxGeo(1.8, PH, 1.8, wc, deckY + PH / 2, zc + s * (hw - 0.8), '#8a929e'));
+                            pushChunked(plinthGeos, boxGeo(1.8, PH, 1.8, wc, deckY + PH / 2, zc + s * (hw - 0.8), '#8a929e'));
                             for (const dir of [-1, 1]) {
-                                pushChunked(propGeos, boxGeo(0.14, 24, 0.14, wc + dir * 6.5, deckY + 12, zc + s * (hw - 0.6), '#b8c4d4', { z: -dir * 0.62 }));
+                                pushChunked(plinthGeos, boxGeo(0.14, 24, 0.14, wc + dir * 6.5, deckY + 12, zc + s * (hw - 0.6), '#b8c4d4', { z: -dir * 0.62 }));
                             }
                         }
-                        pushChunked(propGeos, boxGeo(1.6, 2.2, CELL, wc, deckY + PH - 2.0, zc, '#7a828e'));
+                        pushChunked(plinthGeos, boxGeo(1.6, 2.2, CELL, wc, deckY + PH - 2.0, zc, '#7a828e'));
                         pushChunked(lampGeos, boxGeo(2.0, 0.4, 4.0, wc, deckY + PH + 0.3, zc, '#ff5c8a'));
                     } else {
                         for (const s of [-1, 1]) {
-                            pushChunked(propGeos, boxGeo(1.8, PH, 1.8, wc + s * (hw - 0.8), deckY + PH / 2, zc, '#8a929e'));
+                            pushChunked(plinthGeos, boxGeo(1.8, PH, 1.8, wc + s * (hw - 0.8), deckY + PH / 2, zc, '#8a929e'));
                             for (const dir of [-1, 1]) {
-                                pushChunked(propGeos, boxGeo(0.14, 24, 0.14, wc + s * (hw - 0.6), deckY + 12, zc + dir * 6.5, '#b8c4d4', { x: dir * 0.62 }));
+                                pushChunked(plinthGeos, boxGeo(0.14, 24, 0.14, wc + s * (hw - 0.6), deckY + 12, zc + dir * 6.5, '#b8c4d4', { x: dir * 0.62 }));
                             }
                         }
-                        pushChunked(propGeos, boxGeo(CELL, 2.2, 1.6, wc, deckY + PH - 2.0, zc, '#7a828e'));
+                        pushChunked(plinthGeos, boxGeo(CELL, 2.2, 1.6, wc, deckY + PH - 2.0, zc, '#7a828e'));
                         pushChunked(lampGeos, boxGeo(4.0, 0.4, 2.0, wc, deckY + PH + 0.3, zc, '#ff5c8a'));
                     }
                 } else if (overWater && (cx + cy) % 2 === 1) {
@@ -3257,9 +3260,9 @@ export function buildCity(scene, map, opts = {}) {
                         const ox = (k & 1 ? 1 : -1) * (CELL / 2 - 3.5);
                         const oz = (k & 2 ? 1 : -1) * (CELL / 2 - 3.5);
                         const pTop = hAtWorld(wc + ox, zc + oz);
-                        pushChunked(propGeos, cylGeo(0.55, 0.65, Math.max(0.5, pTop - 0.2), 6, wc + ox, (pTop - 0.2) / 2, zc + oz, '#5d6169'));
+                        pushChunked(plinthGeos, cylGeo(0.55, 0.65, Math.max(0.5, pTop - 0.2), 6, wc + ox, (pTop - 0.2) / 2, zc + oz, '#5d6169'));
                     }
-                    pushChunked(propGeos, boxGeo(CELL - 4, 0.5, CELL - 4, wc, edgeY - 0.35, zc, '#4e525a'));
+                    pushChunked(plinthGeos, boxGeo(CELL - 4, 0.5, CELL - 4, wc, edgeY - 0.35, zc, '#4e525a'));
                 } else if (cellHeight >= 14) {
                     // 高落差：加一道竖直崖面，从水面下沿一直拉到岸顶
                     cliffPatch(cliffBuf, lx - CELL / 2, lz, lx + CELL / 2, lz, WATER_Y - 2.5, edgeA, edgeB, cliffCol, [dir.dx, 0]);
@@ -3512,7 +3515,7 @@ export function buildCity(scene, map, opts = {}) {
                 setColor(body, rowWall);
                 pushChunked(wallGeos, body);
                 pushChunked(propGeos, boxGeo(slabW + 0.6, 0.4, slabD + 0.6, bx, cfb.top + rowH + 0.2, bz, d ? d.roof : '#4a4553'));
-                addPlinth(propGeos, slabW, slabD, bx, bz, cfb, rowWall);
+                addPlinth(plinthGeos, slabW, slabD, bx, bz, cfb, rowWall);
                 colliders.push({ x: bx, z: bz, hw: slabW / 2, hd: slabD / 2, h: cfb.top + rowH });
                 // 板楼之间的小路绿化
                 pushChunked(propGeos, boxGeo(slabW * 0.5, 0.9, 1.6, bx, cfb.top + 0.45, bz + slabD / 2 + 3, '#3f7a3c'));
@@ -3557,7 +3560,7 @@ export function buildCity(scene, map, opts = {}) {
                 const shedWall = pick(rng, INDUSTRIAL_WALL);
                 setColor(body, shedWall);
                 pushChunked(wallGeos, body);
-                addPlinth(propGeos, shedW, shedD, bx, bz, ifb, shedWall);
+                addPlinth(plinthGeos, shedW, shedD, bx, bz, ifb, shedWall);
                 // 锯齿形厂房屋顶
                 const teeth = 5;
                 for (let t = 0; t < teeth; t++) {
@@ -3596,7 +3599,7 @@ export function buildCity(scene, map, opts = {}) {
                 const fb = footBase(bx, bz, bw, bd);
                 const gy = fb.top;
                 const oldWall = pick(rng, OLDTOWN_WALLS);
-                addPlinth(propGeos, bw, bd, bx, bz, fb, oldWall);
+                addPlinth(plinthGeos, bw, bd, bx, bz, fb, oldWall);
                 const body = cityBoxGeometry(bw, h, bd, bx, gy + h / 2, bz);
                 applyFacadeUV(body, bw, h, bd, 2.6);
                 setColor(body, oldWall);
@@ -3734,18 +3737,18 @@ export function buildCity(scene, map, opts = {}) {
                 for (let k = 0; k < nLeg; k++) {
                     const ox = (k & 1 ? 1 : -1) * (bw / 2 - 2.5);
                     const oz = (k & 2 ? 1 : -1) * (bd / 2 - 2.5);
-                    pushChunked(propGeos, cylGeo(0.5, 0.62, lift, 6, bx + ox, fb.top + lift / 2, bz + oz, '#5f5348'));
+                    pushChunked(plinthGeos, cylGeo(0.5, 0.62, lift, 6, bx + ox, fb.top + lift / 2, bz + oz, '#5f5348'));
                     // 横穿木梁
-                    pushChunked(propGeos, boxGeo(bw - 4, 0.36, 0.36, bx, fb.top + lift * 0.55, bz + oz, '#4a3c30'));
+                    pushChunked(plinthGeos, boxGeo(bw - 4, 0.36, 0.36, bx, fb.top + lift * 0.55, bz + oz, '#4a3c30'));
                 }
-                pushChunked(propGeos, boxGeo(bw - 1, 0.6, bd - 1, bx, fb.top + lift - 0.3, bz, '#4e453c'));
+                pushChunked(plinthGeos, boxGeo(bw - 1, 0.6, bd - 1, bx, fb.top + lift - 0.3, bz, '#4e453c'));
                 // 巴渝檐下暖色灯笼
                 const lan = boxGeo(0.55, 0.7, 0.55, bx, baseY + 0.3, bz + bd / 2 + 0.55, null);
                 setGlow(lan, '#ffbd66', 1.1);
                 pushChunked(lampGeos, lan);
             } else {
                 // 坡地：基座填掉高差并压到地面线以下，避免建筑一端悬空 / 黑色接缝
-                addPlinth(propGeos, bw, bd, bx, bz, fb, wallCol);
+                addPlinth(plinthGeos, bw, bd, bx, bz, fb, wallCol);
             }
 
             const body = glassy
@@ -4773,6 +4776,9 @@ export function buildCity(scene, map, opts = {}) {
     addChunkMeshes(shopGeos, mergeGeos, matShop, 'Shopfronts', false, true);
     addChunkMeshes(glassGeos, aoMerge, matGlass, 'GlassBuildings', true, true);
     addChunkMeshes(roofGeos, mergeGeos, matRoof, 'Roofs', true, true);
+    /* 结构基座 / 吊脚楼支柱 / 桥墩：三档常驻，不进 detailMeshes —— 低画质隐藏装饰时
+       建筑不能悬空、桥面不能失去支撑。顶点色携带分区石材色。 */
+    addChunkMeshes(plinthGeos, mergeGeos, matProp, 'Plinths', true, true);
     detailMeshes.push(...addChunkMeshes(roofDetailGeos, mergeGeos, matProp, 'RoofDetails', true, true));
     detailMeshes.push(...addChunkMeshes(propGeos, mergeGeos, matProp, 'Props', true, true));
     detailMeshes.push(...addChunkMeshes(palmGeos, mergeGeos, matPalm, 'Palms', true, true));

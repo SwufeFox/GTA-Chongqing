@@ -13,6 +13,7 @@ import { BLOOM, EXPOSURE } from './art/palette.js';
  *  - bloom：泛光强度 / 半径 / 阈值
  *  - shadow：阴影贴图边长（0 = 关闭阴影）
  *  - detail：城市细节层（道具、远景小件）
+ *  - fx：接地阴影 / 水洼 / SSAO / 色散 / 阴影盒半宽
  */
 export const QUALITY_PRESETS = {
   low: {
@@ -21,7 +22,13 @@ export const QUALITY_PRESETS = {
     bloom: { strength: 0, radius: BLOOM.radius, threshold: 1.15 },
     shadow: 0,
     detail: false,
-    exposure: EXPOSURE,
+    // 胶片调色（对比 + 暗角）会再压一档亮度：曝光补偿到 1.15，
+    // 保证正午是全天最亮、可读的画面（ACES 的 toe 本身也吃中间调）
+    exposure: EXPOSURE * 1.15,
+    /* 新增特效开关（渲染侧唯一真源，lookcheck 断言这张表）：
+       contact 接地阴影对象、puddles 湿路水洼、ssao 屏幕空间 AO、
+       aberration 色散、shadowHalf 太阳阴影半宽（米） */
+    fx: { contact: 'vehicles', puddles: false, ssao: false, aberration: false, shadowHalf: 60 },
   },
   medium: {
     pixelRatio: 1.0,
@@ -29,17 +36,25 @@ export const QUALITY_PRESETS = {
     bloom: { strength: 0.18, radius: BLOOM.radius, threshold: 1.05 },
     shadow: 1024,
     detail: true,
-    exposure: EXPOSURE,
+    exposure: EXPOSURE * 1.15,
+    fx: { contact: 'all', puddles: true, ssao: false, aberration: false, shadowHalf: 60 },
   },
   high: {
     pixelRatio: 1.25,
     scale: { min: 0.75, max: 1.0 },
     bloom: { strength: 0.22, radius: BLOOM.radius, threshold: 1.05 },
-    shadow: 2048,
+    shadow: 3072,
     detail: true,
-    exposure: EXPOSURE,
+    exposure: EXPOSURE * 1.15,
+    fx: { contact: 'all', puddles: true, ssao: false, aberration: true, shadowHalf: 55 },
   },
 };
+
+/** 读一档的特效开关；非法档位回落到 low（渲染侧不要各自 if） */
+export function fxPreset(level) {
+  const p = QUALITY_PRESETS[level] || QUALITY_PRESETS.low;
+  return p.fx || QUALITY_PRESETS.low.fx;
+}
 
 const KEY = 'gta-cq.quality';
 const ORDER = ['low', 'medium', 'high'];

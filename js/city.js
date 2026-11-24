@@ -10,7 +10,9 @@
 import * as THREE from '../vendor/three.module.js';
 import { MAP_W, MAP_H, CELL, DISTRICTS, LANDMARKS, START_CELL, cellToWorld } from './mapdata.js';
 import { DAY, DUSK, NIGHT, BLOOM, EXPOSURE, NEON_SHARE, WINDOW_NIGHT, LAMP } from './art/palette.js';
-import { ASPHALT_HALF } from './world/streets.js';
+import { ASPHALT_HALF, ASPHALT_LIFT } from './world/streets.js';
+import { fxPreset, QUALITY_PRESETS } from './quality.js';
+import { G } from './state.js';
 
 // 静态网格按世界格分块，兼顾视锥裁剪和绘制次数。
 const CHUNK_CELLS = 30;
@@ -65,6 +67,18 @@ function makeRng(seed) {
 
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 const lerp = (a, b, t) => a + (b - a) * t;
+/**
+ * 立面烘焙 AO 的纯函数部分（lookcheck 直接测这条曲线）：
+ *   dy = 离地高度（米），ny = 顶点法线的 y 分量。
+ * 贴地 0.3 m 处 0.55（街面遮光最重），9 m 以上回到 1（不压暗）；
+ * 法线朝下的面（檐底 / 阳台底）再乘 0.86。
+ */
+export function facadeAO(dy, ny) {
+    const base = 0.55 + 0.45 * smoothstep(0.3, 9.0, Number.isFinite(dy) ? dy : 99);
+    return (ny < -0.45 ? 0.86 : 1) * base;
+}
+
+const smoothstep = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
 const rr = (rng, a, b) => a + rng() * (b - a);
 const ri = (rng, a, b) => Math.floor(a + rng() * (b - a + 1));
 const pick = (rng, arr) => arr[Math.min(arr.length - 1, Math.floor(rng() * arr.length))];
@@ -2026,6 +2040,20 @@ export function buildCity(scene, map, opts = {}) {
         matCurb, matNeonV, matNeonVGlow, matNeonH, matNeonHGlow,
         matProp, matPalm, matLamp, matLandmark, matLandmarkGlow);
 
+    /* ---------------- 湿路 / 水洼 ---------------- */
+    // 干路面的基准值：setWetness 只在「湿」这一维上插值，永远能精确回到干态。
+    const WET_BASE = {
+        roadRough: matRoad.roughness, roadEnv: matRoad.envMapIntensity,
+        sideRough: matSidewalk.roughness, sideEnv: matSidewalk.envMapIntensity,
+        markRough: matMark.roughness,
+    };
+    // 渲染侧 / lookcheck 读这张快照（不是每帧新建对象）
+    const wetState = { k: 0, roughness: WET_BASE.roadRough, env: WET_BASE.roadEnv, puddles: 0 };
+    let puddleMesh = null;
+    let puddleOn = false;           // 中/高画质才画水洼
+    let puddlePlacedAt = -1;        // 上次铺水洼时的玩家位置（-1 = 还没铺）
+    let puddlePX = 0, puddlePZ = 0;
+
     /* ---------------- 高度场 / 地形 ---------------- */
 
     // 高度约定（与 js/state.js 的 heightAtWorld 严格一致）：
@@ -2074,6 +2102,32 @@ export function buildCity(scene, map, opts = {}) {
             x: (cx + 0.5) * CELL - halfW,
             z: (cy + 0.5) * CELL - halfH,
         };
+    }
+
+    /**
+     * 烘焙立面 AO：一次性改顶点色（运行期零成本）。
+     *   · 贴地 9 m 之内压暗到 0.55 —— 街面反射光进不去、雨棚/招牌挡光
+     *   · 法线朝下的面（檐底 / 阳台底 / 招牌底）再压 8%
+     * 高度用 hAtWorld 取地表，所以坡地上不会把整栋楼当成一个平面。
+     */
+    function bakeFacadeAO(geo) {
+        if (!geo) return geo;
+        const pos = geo.getAttribute('position');
+        const col = geo.getAttribute('color');
+        if (!pos || !col) return geo;
+        const nor = geo.getAttribute('normal');
+        const arr = col.array;
+        const n = pos.count;
+        for (let i = 0; i < n; i++) {
+            const dy = pos.getY(i) - hAtWorld(pos.getX(i), pos.getZ(i));
+            const k = facadeAO(dy, nor ? nor.getY(i) : 0);
+            const o = i * 3;
+            arr[o] *= k;
+            arr[o + 1] *= k;
+            arr[o + 2] *= k;
+        }
+        col.needsUpdate = true;
+        return geo;
     }
 
     /**
@@ -3785,10 +3839,11 @@ export function buildCity(scene, map, opts = {}) {
     addChunkMeshes(curbChunks, bufferGeometry, matCurb, 'Curbs', false, true);
     addChunkMeshes(cliffBuf, bufferGeometry, matGround, 'Cliffs', false, true);
     addChunkMeshes(markBuf, bufferGeometry, matMark, 'LaneMarks', false, true);
-    addChunkMeshes(wallGeos, mergeGeos, matWall, 'Buildings', true, true);
-    addChunkMeshes(wallGeos2, mergeGeos, matWall2, 'BuildingsB', true, true);
+    const aoMerge = (src) => bakeFacadeAO(mergeGeos(src));
+    addChunkMeshes(wallGeos, aoMerge, matWall, 'Buildings', true, true);
+    addChunkMeshes(wallGeos2, aoMerge, matWall2, 'BuildingsB', true, true);
     addChunkMeshes(shopGeos, mergeGeos, matShop, 'Shopfronts', false, true);
-    addChunkMeshes(glassGeos, mergeGeos, matGlass, 'GlassBuildings', true, true);
+    addChunkMeshes(glassGeos, aoMerge, matGlass, 'GlassBuildings', true, true);
     addChunkMeshes(roofGeos, mergeGeos, matRoof, 'Roofs', true, true);
     detailMeshes.push(...addChunkMeshes(roofDetailGeos, mergeGeos, matProp, 'RoofDetails', true, true));
     detailMeshes.push(...addChunkMeshes(propGeos, mergeGeos, matProp, 'Props', true, true));
@@ -3829,6 +3884,103 @@ export function buildCity(scene, map, opts = {}) {
         const w = cellToWorld(START_CELL.cx, START_CELL.cy);
         focus.x = w.x;
         focus.z = w.z;
+    }
+
+    /* ---------------- 湿路水洼（实例化，1 次 draw call） ---------------- */
+    const PUDDLE_MAX = 24;
+    const puddleMat = new THREE.MeshStandardMaterial({
+        color: 0x9fb0c8, roughness: 0.05, metalness: 0.82, envMapIntensity: 1.7,
+        transparent: true, opacity: 0, alphaMap: glowTex, depthWrite: false,
+        polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -3,
+    });
+    ownedMaterials.push(puddleMat);
+    const puddleGeo = new THREE.PlaneGeometry(1, 1);
+    puddleGeo.rotateX(-Math.PI / 2);
+    puddleMesh = new THREE.InstancedMesh(puddleGeo, puddleMat, PUDDLE_MAX);
+    puddleMesh.name = 'Puddles';
+    puddleMesh.frustumCulled = false;
+    puddleMesh.visible = false;
+    puddleMesh.count = 0;
+    puddleMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    group.add(puddleMesh);
+
+    const puddleRng = makeRng(90210);
+    const _pm = new THREE.Matrix4();
+    const _pq = new THREE.Quaternion();
+    const _pv = new THREE.Vector3();
+    const _ps = new THREE.Vector3();
+    const _pAxis = new THREE.Vector3(0, 1, 0);
+
+    /** 在玩家 30 m 内的路面上铺 24 块水洼（只做一次 / 移动超过 12 m 才重铺） */
+    function placePuddles(px, pz) {
+        let n = 0;
+        for (let i = 0; i < PUDDLE_MAX; i++) {
+            let x = px, z = pz, ok = false;
+            for (let attempt = 0; attempt < 8; attempt++) {
+                const a = puddleRng() * Math.PI * 2;
+                const r = 4 + puddleRng() * 26;
+                x = px + Math.cos(a) * r;
+                z = pz + Math.sin(a) * r;
+                const cx = Math.floor((x + halfW) / CELL);
+                const cz = Math.floor((z + halfH) / CELL);
+                if (cx < 0 || cz < 0 || cx >= MAP_W || cz >= MAP_H) continue;
+                const idx = cz * MAP_W + cx;
+                if (!map.road || map.road[idx] !== 1) continue;
+                if (map.cells && map.cells[idx] === 0) continue;   // 水面不铺
+                ok = true;
+                break;
+            }
+            _pv.set(x, hAtWorld(x, z) + ASPHALT_LIFT + 0.025, z);
+            _pq.setFromAxisAngle(_pAxis, puddleRng() * Math.PI);
+            const sc = ok ? 2.2 + puddleRng() * 4.6 : 0;
+            _ps.set(sc, 1, sc * 0.72);
+            _pm.compose(_pv, _pq, _ps);
+            puddleMesh.setMatrixAt(i, _pm);
+            if (ok) n++;
+        }
+        puddleMesh.count = PUDDLE_MAX;
+        puddleMesh.instanceMatrix.needsUpdate = true;
+        wetState.puddles = n;
+        return n;
+    }
+
+    /** 玩家走远就把水洼重铺到他附近（雨天静止站桩时不重铺） */
+    function followPuddles() {
+        const dx = focus.x - puddlePX, dz = focus.z - puddlePZ;
+        if (puddlePlacedAt < 0 || dx * dx + dz * dz > 12 * 12) {
+            placePuddles(focus.x, focus.z);
+            puddlePlacedAt = 1;
+            puddlePX = focus.x;
+            puddlePZ = focus.z;
+        }
+    }
+
+    /**
+     * 设置路面湿度 0..1：干燥 ↔ 湿滑的插值。
+     * 雨水由 G.weather 的现有状态机驱动（update 里每帧平滑），没有第二个天气时钟。
+     * 低档也要湿（roughness/env），但低档不画水洼。
+     */
+    function setWetness(k) {
+        const w = clamp(Number.isFinite(k) ? k : 0, 0, 1);
+        wetState.k = w;
+        matRoad.roughness = lerp(WET_BASE.roadRough, 0.28, w);
+        matRoad.envMapIntensity = lerp(WET_BASE.roadEnv, 2.05, w);
+        // 湿沥青反照率低 ~10%（干 1.0 → 湿 0.90）
+        matRoad.color.setRGB(1 - 0.10 * w, 1 - 0.10 * w, 1 - 0.085 * w);
+        matSidewalk.roughness = lerp(WET_BASE.sideRough, 0.52, w);
+        matSidewalk.envMapIntensity = lerp(WET_BASE.sideEnv, 1.55, w);
+        matMark.roughness = lerp(WET_BASE.markRough, 0.42, w);
+        puddleMat.opacity = w * 0.5;
+        puddleMesh.visible = puddleOn && w > 0.03;
+        if (!puddleMesh.visible) {
+            puddlePlacedAt = -1;
+            wetState.puddles = 0;
+        } else {
+            followPuddles();
+        }
+        wetState.roughness = matRoad.roughness;
+        wetState.env = matRoad.envMapIntensity;
+        return wetState;
     }
 
     /* ---------------- 昼夜状态 ---------------- */
@@ -4023,6 +4175,8 @@ export function buildCity(scene, map, opts = {}) {
     function setQuality(level) {
         qualityLevel = level;
         const q = level === 'low' ? 0 : (level === 'medium' ? 1 : 2);
+        const preset = QUALITY_PRESETS[level] || QUALITY_PRESETS.high;
+        const fx = fxPreset(level);
         dayShadowOk = q >= 1;
         // castShadow 由 applyDaylight 按太阳强度统一裁决，这里只声明「重算一次」
         shadowDirty = true;
@@ -4032,9 +4186,21 @@ export function buildCity(scene, map, opts = {}) {
             sun.shadow.map = null;
         }
         if (q >= 1) {
-            const size = q >= 2 ? 2048 : 1024;
-            if (sun.shadow.mapSize.x !== size) sun.shadow.mapSize.set(size, size);
+            // 高：3072² + ±55 m（贴着玩家的更小阴影盒 = 同分辨率下更细）；
+            // 中：1024² + ±60 m；低：没有阴影。
+            const size = preset.shadow | 0;
+            if (size > 0 && sun.shadow.mapSize.x !== size) sun.shadow.mapSize.set(size, size);
+            const half = fx.shadowHalf || 60;
+            const sc = sun.shadow.camera;
+            if (sc.right !== half) {
+                sc.left = -half; sc.right = half;
+                sc.top = half; sc.bottom = -half;
+                sc.updateProjectionMatrix();
+            }
         }
+        // 水洼只在有湿度的中/高档可见；湿路面参数本身三档都生效
+        puddleOn = !!fx.puddles;
+        setWetness(wetState.k);
         applyDaylightNow();
         for (const m of detailMeshes) m.visible = q >= 1;
         stars.visible = q >= 1 && state.stars > 0.02;
@@ -4068,6 +4234,14 @@ export function buildCity(scene, map, opts = {}) {
             focus.y = playerPos.y ?? 0;
             focus.z = playerPos.z;
         }
+        // 湿路：天气状态机（weather.js）是唯一真源，这里只做 0..1 的指数平滑
+        const kind = G.weather ? G.weather.kind : 'clear';
+        const wetTarget = kind === 'rain' ? 1 : (kind === 'drizzle' ? 0.7 : 0);
+        if (Math.abs(wetTarget - wetState.k) > 0.004) {
+            setWetness(wetState.k + (wetTarget - wetState.k) * (1 - Math.exp(-0.45 * Math.max(0, d))));
+        }
+        // 雨停前玩家一直移动：水洼跟着玩家重新铺（12 m 一跳，不是每帧）
+        if (puddleMesh.visible) followPuddles();
         // 昼夜材质重算只在时刻推进 ≥0.01 小时（24 分钟一昼夜 ≈ 0.6 s）、
         // 停电过渡或画质切换时执行；其余时候只做天空/星空的跟随。
         if (daylightDirty ||
@@ -4123,8 +4297,17 @@ export function buildCity(scene, map, opts = {}) {
         dispose: dispose,
         setQuality: setQuality,
         setBlackout: (on) => { blackoutTarget = on ? 1 : 0; },
+        // 湿路（0..1）：main / 调试 / lookcheck 都可直接调用，天气状态机是正常入口
+        setWetness: (k) => setWetness(k),
+        wetness: () => wetState,
+        // 阴影配置（调试 / lookcheck：验证档位真的改了贴图边长与阴影盒）
+        shadowInfo: () => ({
+            size: sun.shadow.mapSize.x,
+            half: sun.shadow.camera.right,
+            cast: sun.castShadow,
+        }),
         // B5：调色板驱动的渲染参数（渲染器/后处理应读这里，不要各自硬编码）
-        render: { exposure: EXPOSURE, bloom: BLOOM },
+        render: { exposure: EXPOSURE, bloom: BLOOM, wet: wetState },
         // 附加信息，便于其它系统（交通、天气、任务）使用
         stats: {
             buildings: buildingCount,

@@ -135,6 +135,75 @@ if (spawned < 40 || guardSpawned < 4) {
   process.exit(1);
 }
 
+/* ---------- 模型自检：包围盒 / NaN / 三角形预算 ----------
+   行人是「每人一份」的合并几何：body + 2 arm + 2 leg（+ 守卫的枪）。
+   这里在进入模拟之前量一遍，保证外观迭代没有偷偷长胖、没有错位的顶点。 */
+const { createPlayer } = await import('./player.js');
+
+const meshTris = (mesh) => {
+  const g = mesh.geometry;
+  const posCount = g.attributes.position.count;
+  const byIndex = g.index ? g.index.count / 3 : posCount / 3;
+  /* 合并后的几何必须是非索引的：两种算法结果一致，也说明顶点数对得上 */
+  return { tris: byIndex, vtxMatch: Math.abs(byIndex - posCount / 3) < 1e-6 };
+};
+const hasNaN = (geo) => {
+  const a = geo.attributes.position.array;
+  for (let i = 0; i < a.length; i++) if (!Number.isFinite(a[i])) return true;
+  return false;
+};
+
+let maxPedTris = 0, minPedH = 9, maxPedH = 0, badPed = 0;
+let maxPedMeshes = 0, pedNaN = 0;
+const pedBox = new THREE.Box3();
+for (const n of G.npcs) {
+  if (!n || !n.mesh) continue;
+  n.mesh.updateMatrixWorld(true);
+  let tris = 0, meshes = 0;
+  n.mesh.traverse((o) => {
+    if (!o.isMesh) return;
+    meshes++;
+    const m = meshTris(o);
+    tris += m.tris;
+    if (!m.vtxMatch || hasNaN(o.geometry)) pedNaN++;
+  });
+  maxPedMeshes = Math.max(maxPedMeshes, meshes);
+  pedBox.setFromObject(n.mesh);
+  const h = pedBox.max.y - pedBox.min.y;
+  maxPedTris = Math.max(maxPedTris, tris);
+  minPedH = Math.min(minPedH, h);
+  maxPedH = Math.max(maxPedH, h);
+  const finite = Number.isFinite(n.mesh.position.x) && Number.isFinite(n.mesh.position.y) && Number.isFinite(n.mesh.position.z);
+  if (!finite || h < 1.6 || h > 2.0 || tris > 4000) badPed++;
+}
+const pedMeshOk = badPed === 0 && pedNaN === 0;
+
+/* 玩家：躯体网格数不变（武器模型未动），三角面 ≤ 旧版 9120 × 1.35
+   （9120 = 旧版 10008 总面数 − 武器模型 888） */
+const PLAYER_BODY_TRIS_BEFORE = 9120;
+const pl = createPlayer();
+pl.obj.updateMatrixWorld(true);
+let plMeshes = 0, plTris = 0;
+pl.obj.traverse((o) => { if (o.isMesh) { plMeshes++; plTris += meshTris(o).tris; } });
+const gunRoot = pl.arms[1].userData.elbow.children.find((o) => o.type === 'Group');
+let gunTris = 0;
+if (gunRoot) gunRoot.traverse((o) => { if (o.isMesh) gunTris += meshTris(o).tris; });
+const plBodyTris = plTris - gunTris;
+const plBox3 = new THREE.Box3().setFromObject(pl.obj);
+const plH = plBox3.max.y - plBox3.min.y;
+const plNaN = (() => { let bad = 0; pl.obj.traverse((o) => { if (o.isMesh && hasNaN(o.geometry)) bad++; }); return bad; })();
+const playerMeshOk = plMeshes === 89 && plNaN === 0 && plH >= 1.7 && plH <= 1.9 &&
+  plBodyTris <= Math.round(PLAYER_BODY_TRIS_BEFORE * 1.35);
+
+console.log(`  info pedMesh: tris≤${maxPedTris} meshes≤${maxPedMeshes} h=${minPedH.toFixed(3)}–${maxPedH.toFixed(3)} (${G.npcs.length} 个)`);
+console.log(`  info playerMesh: ${plMeshes} 网格 / 躯体 ${plBodyTris} 三角形（旧 ${PLAYER_BODY_TRIS_BEFORE}）/ h=${plH.toFixed(3)}`);
+
+/* fail 在本节之后才统计，先用一个数组收集 */
+const meshChecks = [
+  ['pedMesh', pedMeshOk, `异常 ${badPed} / NaN ${pedNaN}`],
+  ['playerMesh', playerMeshOk, `${plMeshes} 网格 / ${plBodyTris} 三角形 / h=${plH.toFixed(3)}`],
+];
+
 /* ---------- 10 辆 AI 车：在行人图旁边的车道上跑 8~14 m/s ---------- */
 vehicles.spawnTraffic(10);                              // 一次补满，不够再补差额
 let carCount = 0;
@@ -396,6 +465,11 @@ for (const [name, value, ok, unit] of checks) {
 }
 console.log(`  log  hurried            ${hurried}（中签加速过街，只记录不判定）`);
 console.log(`  （samples ${allSamples}，walk ${sidewalkN}，graph nodes ${g ? g.stats.nodes : 0}）`);
+/* 模型自检结果（上面已经量完，这里只并入判定） */
+for (const [name, ok, extra] of meshChecks) {
+  if (!ok) fail++;
+  console.log(`  ${ok ? 'ok  ' : 'FAIL'} ${name.padEnd(18)} ${extra}`);
+}
 
 /* ---------- 守卫 / 徒步警员的交战路径（指标之外，只验证不崩且会举枪） ---------- */
 let combatOk = true;

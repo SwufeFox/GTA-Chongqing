@@ -394,6 +394,23 @@ const pedMat = new THREE.MeshStandardMaterial({
   vertexColors: true, roughness: 0.86, metalness: 0.04, emissive: 0x0a0a0d,
 });
 
+/* 造型细节专用随机流：不消耗模块主 rng，行人行为（闲站 / 朝向 / 步相）的
+   随机序列与旧版逐位一致，只让外观有更多变体。 */
+const vRng = makeRng(0x51a7e3);
+
+/** 同色系压暗 / 提亮一档：接缝、鞋底、褶线靠顶点色拉开层次，不新增材质 */
+function shade(hex, k) {
+  const r = Math.max(0, Math.min(255, Math.round(((hex >> 16) & 255) * k)));
+  const g2 = Math.max(0, Math.min(255, Math.round(((hex >> 8) & 255) * k)));
+  const b = Math.max(0, Math.min(255, Math.round((hex & 255) * k)));
+  return (r << 16) | (g2 << 8) | b;
+}
+
+/** 开口圆环（袖口 / 膝缝 / 裤脚 / 发带）：8 段只要 16 个三角形 */
+function bandY(rTop, rBot, h, seg = 8) {
+  return new THREE.CylinderGeometry(rTop, rBot, h, seg, 1, true);
+}
+
 /** 造一个雕刻感雾都行人 / 警员 / 潮汐守卫人形 */
 function makePedMesh(tint, role = 'civilian') {
   const g = new THREE.Group();
@@ -410,6 +427,13 @@ function makePedMesh(tint, role = 'civilian') {
   const face = 0x12121a;
 
   const style = (isCop || isGuard) ? 0 : randInt(rng, 0, 4);
+  /* 外观变体全部走独立随机流：兜帽放下 / 竖起、胡须、眼镜、发型 */
+  const hairTone = shade(hair, 0.82 + vRng() * 0.36);
+  const hairStyle = vRng();
+  const hoodUp = !!outfit.hood && vRng() < 0.35;
+  const beard = !isCop && !isGuard && vRng() < 0.20;
+  const glasses = !isCop && !isGuard && !outfit.shades && vRng() < 0.15;
+  const flared = outfit.id === 'street';      // 喇叭裤只给街头套装
 
   const bodyParts = [
     // 收腰放样躯干（不再是方盒子拼装）
@@ -426,21 +450,47 @@ function makePedMesh(tint, role = 'civilian') {
     },
     { geo: loftY([{ y: 0.79, hw: 0.145, hd: 0.095 }, { y: 0.90, hw: 0.158, hd: 0.102 }], 12), color: pants },
     { geo: loftY([{ y: 0.935, hw: 0.166, hd: 0.108 }, { y: 0.985, hw: 0.164, hd: 0.108 }], 14), color: belt },
+    /* 皮带扣：暗金 / 冷银，腰线因此不再是一条均匀的深色带 */
+    { w: 0.042, h: 0.030, d: 0.016, y: 0.960, z: 0.112, color: (isCop || isGuard) ? 0xa8b0bd : accent },
+    /* 领口：一圈略深的立领，把脖子和胸口分开 */
+    { geo: bandY(0.084, 0.092, 0.040, 10), y: 1.452, color: shade(shirt, 0.84) },
+    /* 肩缝：顺肩线斜铺的窄条，远看就是制服的拼接线 */
+    { w: 0.100, h: 0.012, d: 0.085, x: -0.132, y: 1.398, z: 0, rz: 0.24, color: shade(shirt, 1.12) },
+    { w: 0.100, h: 0.012, d: 0.085, x: 0.132, y: 1.398, z: 0, rz: -0.24, color: shade(shirt, 1.12) },
     { geo: new THREE.CylinderGeometry(0.048, 0.056, 0.10, 10), y: 1.50, color: skin },
+    /* 头颅：8 段放样 —— 下颌 / 颧骨 / 眉线 / 颅顶各自有折点，不再是鸡蛋 */
     {
       geo: loftY([
         { y: 1.50, hw: 0.045, hd: 0.048 },
-        { y: 1.55, hw: 0.072, hd: 0.078 },
-        { y: 1.61, hw: 0.090, hd: 0.096 },
-        { y: 1.67, hw: 0.094, hd: 0.100 },
-        { y: 1.74, hw: 0.082, hd: 0.088 },
-        { y: 1.78, hw: 0.052, hd: 0.056 },
+        { y: 1.545, hw: 0.062, hd: 0.072 },
+        { y: 1.585, hw: 0.078, hd: 0.090 },
+        { y: 1.620, hw: 0.090, hd: 0.098 },
+        { y: 1.662, hw: 0.094, hd: 0.101 },
+        { y: 1.702, hw: 0.092, hd: 0.098 },
+        { y: 1.745, hw: 0.086, hd: 0.092 },
+        { y: 1.782, hw: 0.052, hd: 0.056 },
       ], 14),
       color: skin,
     },
     { geo: roundedBox(0.026, 0.042, 0.030, 0.010, 1), y: 1.638, z: 0.092, rx: 0.10, color: skin },
-    { geo: new THREE.SphereGeometry(0.021, 7, 5), x: -0.092, y: 1.648, z: 0, sx: 0.5, sz: 0.85, color: skin },
-    { geo: new THREE.SphereGeometry(0.021, 7, 5), x: 0.092, y: 1.648, z: 0, sx: 0.5, sz: 0.85, color: skin },
+    /* 眉骨 + 眉毛：眼睛上方压出一条阴影，脸就有表情了 */
+    { w: 0.148, h: 0.015, d: 0.024, y: 1.688, z: 0.090, color: shade(skin, 0.94) },
+    { w: 0.048, h: 0.009, d: 0.014, x: -0.036, y: 1.684, z: 0.098, rz: 0.08, color: hairTone },
+    { w: 0.048, h: 0.009, d: 0.014, x: 0.036, y: 1.684, z: 0.098, rz: -0.08, color: hairTone },
+    /* 颧骨 + 下巴 + 下颌角：低多边形里最省三角形的「人脸结构」 */
+    { geo: new THREE.SphereGeometry(0.020, 6, 4), x: -0.056, y: 1.646, z: 0.082, sy: 0.62, sz: 0.70, color: shade(skin, 1.03) },
+    { geo: new THREE.SphereGeometry(0.020, 6, 4), x: 0.056, y: 1.646, z: 0.082, sy: 0.62, sz: 0.70, color: shade(skin, 1.03) },
+    { w: 0.060, h: 0.022, d: 0.022, y: 1.572, z: 0.080, color: shade(skin, 1.02) },
+    { w: 0.020, h: 0.030, d: 0.026, x: -0.052, y: 1.586, z: 0.070, rz: 0.20, color: shade(skin, 0.9) },
+    { w: 0.020, h: 0.030, d: 0.026, x: 0.052, y: 1.586, z: 0.070, rz: -0.20, color: shade(skin, 0.9) },
+    /* 鼻翼阴影 */
+    { w: 0.006, h: 0.007, d: 0.008, x: -0.012, y: 1.622, z: 0.100, color: shade(skin, 0.72) },
+    { w: 0.006, h: 0.007, d: 0.008, x: 0.012, y: 1.622, z: 0.100, color: shade(skin, 0.72) },
+    /* 耳朵 + 耳孔 */
+    { geo: new THREE.SphereGeometry(0.022, 6, 5), x: -0.092, y: 1.648, z: 0, sx: 0.5, sz: 0.85, color: skin },
+    { geo: new THREE.SphereGeometry(0.022, 6, 5), x: 0.092, y: 1.648, z: 0, sx: 0.5, sz: 0.85, color: skin },
+    { w: 0.005, h: 0.013, d: 0.010, x: -0.101, y: 1.645, z: 0.004, color: shade(skin, 0.70) },
+    { w: 0.005, h: 0.013, d: 0.010, x: 0.101, y: 1.645, z: 0.004, color: shade(skin, 0.70) },
   ];
 
   if (isCop) {
@@ -460,50 +510,116 @@ function makePedMesh(tint, role = 'civilian') {
     bodyParts.push({ geo: roundedBox(0.12, 0.05, 0.16, 0.015, 2), x: 0.17, y: 1.41, z: 0, rz: -0.25, color: 0x191d24 });
     bodyParts.push({ w: 0.18, h: 0.025, d: 0.02, x: 0, y: 1.29, z: 0.138, color: accent });
     bodyParts.push({ geo: new THREE.SphereGeometry(0.118, 12, 10), y: 1.69, sx: 0.96, sy: 1.05, sz: 1.06, color: 0x1d2129 });
-    bodyParts.push({ geo: roundedBox(0.175, 0.052, 0.04, 0.012, 1), y: 1.67, z: 0.096, color: accent });
+    /* 头盔是完整球体（半径 0.125），护目镜要压到球面之外才看得见整条 */
+    bodyParts.push({ geo: roundedBox(0.180, 0.050, 0.022, 0.008, 1), y: 1.678, z: 0.140, color: accent });
+    bodyParts.push({ w: 0.150, h: 0.012, d: 0.012, y: 1.646, z: 0.136, color: shade(0x1d2129, 0.6) });
   } else {
     // 平民服饰细节
     if (outfit.coat) {
       bodyParts.push({ geo: loftY([{ y: 0.68, hw: 0.20, hd: 0.125 }, { y: 0.98, hw: 0.176, hd: 0.115 }], 14), color: shirt });
+      /* 长大衣：翻领 + 门襟 + 下摆开衩 + 口袋盖 */
+      bodyParts.push({ w: 0.058, h: 0.150, d: 0.020, x: -0.062, y: 1.355, z: 0.120, rz: 0.30, color: shade(shirt, 1.16) });
+      bodyParts.push({ w: 0.058, h: 0.150, d: 0.020, x: 0.062, y: 1.355, z: 0.120, rz: -0.30, color: shade(shirt, 1.16) });
+      bodyParts.push({ w: 0.024, h: 0.070, d: 0.014, y: 1.298, z: 0.126, color: shade(shirt, 0.72) });
+      bodyParts.push({ w: 0.022, h: 0.150, d: 0.100, x: -0.072, y: 0.724, z: 0.010, color: shade(shirt, 0.62) });
+      bodyParts.push({ w: 0.022, h: 0.150, d: 0.100, x: 0.072, y: 0.724, z: 0.010, color: shade(shirt, 0.62) });
+      bodyParts.push({ w: 0.086, h: 0.018, d: 0.022, x: -0.118, y: 0.862, z: 0.108, rz: -0.10, color: shade(shirt, 0.80) });
+      bodyParts.push({ w: 0.086, h: 0.018, d: 0.022, x: 0.118, y: 0.862, z: 0.108, rz: 0.10, color: shade(shirt, 0.80) });
     }
-    if (outfit.hood) {
-      bodyParts.push({ geo: roundedBox(0.20, 0.12, 0.11, 0.03, 2), y: 1.46, z: -0.075, color: shirt });
+    if (outfit.hood && !hoodUp) {
+      /* 兜帽放下：在后颈叠成一圈软领 */
+      bodyParts.push({ geo: loftY([
+        { y: 1.418, hw: 0.128, hd: 0.104 },
+        { y: 1.470, hw: 0.142, hd: 0.118 },
+        { y: 1.520, hw: 0.118, hd: 0.100 },
+      ], 12), z: -0.052, color: shade(shirt, 0.94) });
+      bodyParts.push({ w: 0.190, h: 0.026, d: 0.060, y: 1.505, z: -0.086, rx: 0.24, color: shade(shirt, 0.80) });
     }
     if (outfit.scarf) {
-      bodyParts.push({ geo: new THREE.TorusGeometry(0.088, 0.028, 6, 12), y: 1.47, rx: Math.PI / 2, color: accent });
+      bodyParts.push({ geo: new THREE.TorusGeometry(0.086, 0.026, 5, 12), y: 1.470, rx: Math.PI / 2, color: accent });
+      /* 第二圈围巾 + 垂在胸前的围巾尾（走起来会跟着躯干摆） */
+      bodyParts.push({ geo: bandY(0.074, 0.084, 0.048, 10), y: 1.436, color: shade(accent, 0.88) });
+      bodyParts.push({ w: 0.058, h: 0.190, d: 0.024, x: 0.028, y: 1.352, z: 0.116, rz: 0.13, rx: 0.08, color: shade(accent, 0.94) });
+      bodyParts.push({ w: 0.050, h: 0.055, d: 0.026, x: 0.038, y: 1.246, z: 0.124, rz: 0.20, color: shade(accent, 0.78) });
     }
     if (outfit.tie) {
       bodyParts.push({ w: 0.11, h: 0.16, d: 0.014, x: 0, y: 1.33, z: 0.128, color: accent });
       bodyParts.push({ w: 0.032, h: 0.22, d: 0.016, x: 0, y: 1.24, z: 0.134, color: 0x7a1c28 });
+      bodyParts.push({ w: 0.040, h: 0.026, d: 0.020, x: 0, y: 1.408, z: 0.126, color: shade(accent, 0.7) });
     }
     if (outfit.pack) {
       bodyParts.push({ geo: roundedBox(0.26, 0.34, 0.15, 0.03, 2), y: 1.21, z: -0.175, color: 0x1c222e });
-      bodyParts.push({ w: 0.22, h: 0.025, d: 0.02, x: 0, y: 1.26, z: -0.25, color: accent });
+      bodyParts.push({ w: 0.22, h: 0.025, d: 0.02, x: 0, y: 1.26, z: -0.252, color: accent });
+      /* 双肩带：翻过肩膀接回胸前，背包不再是贴在背上的盒子 */
+      for (const s2 of [-1, 1]) {
+        bodyParts.push({ w: 0.036, h: 0.022, d: 0.235, x: s2 * 0.080, y: 1.398, z: -0.008, color: 0x1c222e });
+        bodyParts.push({ w: 0.036, h: 0.245, d: 0.018, x: s2 * 0.080, y: 1.238, z: 0.126, color: 0x1c222e });
+        bodyParts.push({ w: 0.036, h: 0.030, d: 0.020, x: s2 * 0.080, y: 1.148, z: 0.134, color: accent });
+      }
     }
     if (outfit.bag) {
-      bodyParts.push({ w: 0.038, h: 0.50, d: 0.24, x: 0.02, y: 1.18, z: 0.0, rz: 0.52, color: belt });
-      bodyParts.push({ geo: roundedBox(0.08, 0.18, 0.22, 0.02, 2), x: -0.19, y: 0.95, z: -0.02, color: accent });
+      /* 斜挎包：肩带从右肩压过胸口到左胯，包体挂在腰侧 */
+      bodyParts.push({ w: 0.046, h: 0.265, d: 0.016, x: 0.086, y: 1.330, z: 0.136, rz: -0.55, color: belt });
+      bodyParts.push({ w: 0.046, h: 0.280, d: 0.016, x: -0.022, y: 1.164, z: 0.124, rz: -0.62, color: belt });
+      bodyParts.push({ w: 0.032, h: 0.028, d: 0.016, x: 0.040, y: 1.238, z: 0.142, color: accent });
+      bodyParts.push({ geo: roundedBox(0.09, 0.18, 0.22, 0.02, 2), x: -0.192, y: 0.945, z: -0.015, color: accent });
+      bodyParts.push({ w: 0.070, h: 0.042, d: 0.014, x: -0.192, y: 0.958, z: 0.096, color: shade(accent, 0.7) });
     }
-    // 发型 / 帽子
+    /* 发型 / 帽子：五种轮廓，全部是 body 网格里的顶点色零件 */
     if (outfit.cap) {
       bodyParts.push({ geo: new THREE.SphereGeometry(0.104, 10, 8, 0, Math.PI * 2, 0, Math.PI * 0.55), y: 1.71, color: 0x1d2330 });
       bodyParts.push({ w: 0.15, h: 0.016, d: 0.08, x: 0, y: 1.72, z: 0.09, rx: 0.12, color: accent });
-    } else if (style === 3) {
-      bodyParts.push({ geo: new THREE.SphereGeometry(0.098, 10, 8), y: 1.74, sy: 0.4, z: -0.01, color: hair });
+    } else if (hoodUp) {
+      /* 兜帽竖起：颅顶罩 + 后脑罩 + 两侧护耳 + 额前帽檐，脸露在外面 */
+      bodyParts.push({ geo: loftY([
+        { y: 1.690, hw: 0.112, hd: 0.110 },
+        { y: 1.762, hw: 0.110, hd: 0.108 },
+        { y: 1.832, hw: 0.078, hd: 0.082 },
+      ], 12), z: -0.016, color: shirt });
+      bodyParts.push({ w: 0.200, h: 0.230, d: 0.055, y: 1.665, z: -0.118, color: shade(shirt, 0.90) });
+      bodyParts.push({ w: 0.045, h: 0.180, d: 0.130, x: -0.098, y: 1.660, z: -0.014, color: shade(shirt, 0.94) });
+      bodyParts.push({ w: 0.045, h: 0.180, d: 0.130, x: 0.098, y: 1.660, z: -0.014, color: shade(shirt, 0.94) });
+      bodyParts.push({ w: 0.190, h: 0.022, d: 0.048, y: 1.724, z: 0.086, rx: 0.22, color: shade(shirt, 0.76) });
+      bodyParts.push({ geo: bandY(0.086, 0.096, 0.040, 10), y: 1.498, color: shade(shirt, 0.80) });
     } else {
+      // 发帽：比头骨大 2~3 mm，前额留出发际线
       bodyParts.push({
         geo: loftY([
-          { y: 1.68, hw: 0.100, hd: 0.096 },
-          { y: 1.75, hw: 0.101, hd: 0.101 },
-          { y: 1.80, hw: 0.072, hd: 0.076 },
+          { y: 1.686, hw: 0.100, hd: 0.099 },
+          { y: 1.748, hw: 0.102, hd: 0.102 },
+          { y: 1.804, hw: 0.074, hd: 0.078 },
         ], 14),
-        z: -0.01, color: hair,
+        z: -0.012, color: hairTone,
       });
+      if (hairStyle < 0.24) {
+        // 短寸：发际线压到眉上，两鬓刮出硬边
+        bodyParts.push({ w: 0.180, h: 0.020, d: 0.040, y: 1.706, z: 0.074, rx: -0.22, color: shade(hairTone, 1.12) });
+        bodyParts.push({ w: 0.016, h: 0.080, d: 0.052, x: -0.094, y: 1.658, z: 0.006, color: hairTone });
+        bodyParts.push({ w: 0.016, h: 0.080, d: 0.052, x: 0.094, y: 1.658, z: 0.006, color: hairTone });
+      } else if (hairStyle < 0.46) {
+        // 长直发：后片垂到肩胛 + 两侧发绺包住耳朵
+        bodyParts.push({ w: 0.180, h: 0.270, d: 0.060, y: 1.606, z: -0.112, color: hairTone });
+        bodyParts.push({ w: 0.030, h: 0.170, d: 0.080, x: -0.090, y: 1.626, z: 0.014, color: shade(hairTone, 0.90) });
+        bodyParts.push({ w: 0.030, h: 0.170, d: 0.080, x: 0.090, y: 1.626, z: 0.014, color: shade(hairTone, 0.90) });
+      } else if (hairStyle < 0.64) {
+        // 丸子头：后脑发髻 + 发带
+        bodyParts.push({ geo: new THREE.SphereGeometry(0.046, 8, 6), y: 1.762, z: -0.108, sx: 1.05, sy: 0.92, color: hairTone });
+        bodyParts.push({ geo: bandY(0.022, 0.026, 0.030, 6), y: 1.734, z: -0.090, rx: 1.18, color: accent });
+      } else if (hairStyle < 0.82) {
+        // 马尾：后脑束起、斜垂到肩
+        bodyParts.push({ w: 0.042, h: 0.052, d: 0.044, y: 1.706, z: -0.100, color: shade(hairTone, 0.86) });
+        bodyParts.push({ w: 0.054, h: 0.155, d: 0.056, y: 1.620, z: -0.124, rx: -0.30, color: hairTone });
+        bodyParts.push({ w: 0.038, h: 0.115, d: 0.046, y: 1.522, z: -0.152, rx: -0.55, color: shade(hairTone, 1.10) });
+      } else {
+        // 贴头短发：压扁的壳，露出耳廓
+        bodyParts.push({ geo: new THREE.SphereGeometry(0.097, 10, 6, 0, Math.PI * 2, 0, Math.PI * 0.56), y: 1.700, sz: 1.02, color: hairTone });
+      }
+      // 碎发：沿用主 rng 的 style（随机序列保持不变），只多两撮
       if (style === 1 || style === 4) {
-        bodyParts.push({
-          geo: roundedBox(0.18, style === 4 ? 0.26 : 0.13, 0.075, 0.025, 2),
-          y: style === 4 ? 1.64 : 1.72, z: -0.095, color: hair,
-        });
+        bodyParts.push({ w: 0.034, h: 0.120, d: 0.042, x: -0.070, y: 1.662, z: 0.062, rz: 0.20, color: shade(hairTone, 1.16) });
+      }
+      if (style === 2) {
+        bodyParts.push({ w: 0.100, h: 0.014, d: 0.022, x: 0.024, y: 1.744, z: 0.070, rz: -0.12, color: shade(hairTone, 1.26) });
       }
     }
   }
@@ -511,21 +627,48 @@ function makePedMesh(tint, role = 'civilian') {
   if (!isGuard) {
     if (outfit.shades && !isCop) {
       bodyParts.push({ w: 0.165, h: 0.038, d: 0.018, x: 0, y: 1.675, z: 0.098, color: face });
+      bodyParts.push({ w: 0.170, h: 0.008, d: 0.020, x: 0, y: 1.696, z: 0.100, color: shade(face, 1.7) });
     } else {
       bodyParts.push({ w: 0.030, h: 0.022, d: 0.014, x: -0.042, y: 1.675, z: 0.095, color: face });
       bodyParts.push({ w: 0.030, h: 0.022, d: 0.014, x: 0.042, y: 1.675, z: 0.095, color: face });
     }
     bodyParts.push({ w: 0.046, h: 0.012, d: 0.012, x: 0, y: 1.59, z: 0.094, color: 0x6a3828 });
+    if (glasses) {
+      /* 细框眼镜：深色镜片 + 金属上沿 + 鼻梁 + 两条镜腿 */
+      for (const s2 of [-1, 1]) {
+        bodyParts.push({ w: 0.044, h: 0.030, d: 0.010, x: s2 * 0.042, y: 1.676, z: 0.102, color: 0x14161f });
+        bodyParts.push({ w: 0.046, h: 0.005, d: 0.012, x: s2 * 0.042, y: 1.694, z: 0.103, color: 0x8f9aa8 });
+        bodyParts.push({ w: 0.005, h: 0.006, d: 0.072, x: s2 * 0.086, y: 1.688, z: 0.062, color: 0x8f9aa8 });
+      }
+      bodyParts.push({ w: 0.018, h: 0.006, d: 0.010, y: 1.688, z: 0.104, color: 0x8f9aa8 });
+    }
+    if (beard) {
+      /* 胡子：唇上短髭 + 下巴 + 两颊，配合同色眉毛 */
+      bodyParts.push({ w: 0.048, h: 0.011, d: 0.014, y: 1.610, z: 0.096, color: hairTone });
+      bodyParts.push({ w: 0.062, h: 0.030, d: 0.026, y: 1.582, z: 0.078, color: hairTone });
+      bodyParts.push({ w: 0.016, h: 0.055, d: 0.024, x: -0.048, y: 1.606, z: 0.086, rz: 0.10, color: hairTone });
+      bodyParts.push({ w: 0.016, h: 0.055, d: 0.024, x: 0.048, y: 1.606, z: 0.086, rz: -0.10, color: hairTone });
+    }
   }
 
   const smoke = !isCop && !isGuard && rng() < 0.16;
+  const handColor = isGuard ? 0x181a20 : skin;
   const makeArmMesh = (isRight) => {
     const parts = [
       { geo: new THREE.SphereGeometry(0.062, 8, 6), y: -0.02, color: shirt },
       { geo: new THREE.CylinderGeometry(0.058, 0.048, 0.22, 10), y: -0.13, color: shirt },
       { geo: new THREE.CylinderGeometry(0.048, 0.040, 0.18, 10), y: -0.31, color: shirt },
-      { geo: new THREE.CylinderGeometry(0.044, 0.042, 0.032, 10), y: -0.39, color: accent },
-      { geo: new THREE.SphereGeometry(0.045, 8, 6), y: -0.445, z: 0.005, sx: 0.9, sy: 1.15, sz: 0.75, color: isGuard ? 0x181a20 : skin },
+      /* 袖口：深一档的布边，抬手时袖口有厚度 */
+      { geo: bandY(0.047, 0.045, 0.026, 8), y: -0.372, color: shade(shirt, 0.80) },
+      { geo: new THREE.CylinderGeometry(0.044, 0.042, 0.032, 10), y: -0.392, color: accent },
+      /* 手：掌 + 四指块 + 拇指，2~3 米能读出「手」而不是一个球 */
+      { geo: loftY([
+        { y: -0.404, hw: 0.043, hd: 0.030 },
+        { y: -0.452, hw: 0.047, hd: 0.032 },
+        { y: -0.480, hw: 0.044, hd: 0.029 },
+      ], 8), z: 0.004, color: handColor },
+      { w: 0.052, h: 0.040, d: 0.040, y: -0.498, z: 0.010, rx: 0.14, color: handColor },
+      { w: 0.016, h: 0.038, d: 0.024, x: isRight ? -0.030 : 0.030, y: -0.452, z: 0.014, rz: isRight ? 0.55 : -0.55, color: handColor },
     ];
     if (smoke && isRight) {
       parts.push({ geo: new THREE.CylinderGeometry(0.008, 0.008, 0.09, 6), y: -0.445, z: 0.072, rx: 0.78, color: 0xf2ede0 });
@@ -541,9 +684,16 @@ function makePedMesh(tint, role = 'civilian') {
     const parts = [
       { geo: new THREE.SphereGeometry(0.072, 8, 6), y: -0.02, color: pants },
       { geo: new THREE.CylinderGeometry(0.074, 0.060, 0.40, 10), y: -0.22, color: pants },
-      { geo: new THREE.CylinderGeometry(0.060, 0.048, 0.38, 10), y: -0.61, color: pants },
+      /* 膝缝：略粗于裤管的深色环，抬腿时能看见膝关节 */
+      { geo: bandY(0.064, 0.060, 0.020, 8), y: -0.402, color: shade(pants, 0.80) },
+      /* 小腿：喇叭裤（街头套装）下摆外扩，其余收回脚踝 */
+      { geo: new THREE.CylinderGeometry(0.060, flared ? 0.070 : 0.048, 0.38, 10), y: -0.61, color: pants },
+      { geo: bandY(0.062, 0.058, 0.016, 8), y: -0.794, color: shade(pants, 0.88) },
       { geo: roundedBox(0.128, 0.088, 0.24, 0.028, 2), y: -0.845, z: 0.034, color: shoe },
       { geo: roundedBox(0.132, 0.026, 0.25, 0.010, 1), y: -0.882, z: 0.034, color: 0x0e0f14 },
+      /* 鞋底亮条 + 后跟块：鞋不再是贴在脚上的两块砖 */
+      { w: 0.136, h: 0.010, d: 0.254, y: -0.877, z: 0.034, color: 0x44474f },
+      { w: 0.108, h: 0.024, d: 0.072, y: -0.896, z: -0.052, color: 0x2a2c33 },
     ];
     if (isGuard) {
       parts.push({ geo: roundedBox(0.088, 0.085, 0.036, 0.014, 1), y: -0.42, z: 0.056, color: 0x16181f });
@@ -1642,9 +1792,17 @@ function applyAnimation(ped, dt) {
     const by = idle ? Math.sin(pedClock * 1.4 + ped.walkPhase) * 0.006 : Math.abs(s) * (fleeing ? 0.055 : 0.03) * swing;
     const bz = idle ? Math.sin(pedClock * 0.9 + ped.walkPhase) * 0.018 : s * (fleeing ? 0.075 : 0.045) * swing;
     const bx = (fleeing && !idle ? -0.22 * Math.max(0.35, swing) : 0) + (phone ? 0.14 : 0);
+    /* 躯干反向旋转：肩线比髋部慢半拍，走起来不再像一块木板 */
+    const byaw = idle ? Math.sin(pedClock * 0.6 + ped.walkPhase) * 0.012 : -s * 0.09 * swing;
+    /* 头部减震：步幅上浮时躯干略后仰，头顶的俯仰摆幅比肩线小一档 */
+    const headPitch = idle ? 0 : -Math.abs(s) * 0.022 * swing;
+    /* 呼吸 / 重心：闲站时慢慢左右换脚，靠 position.x 复用，不新增对象 */
+    const shiftX = idle ? Math.sin(pedClock * 0.55 + ped.walkPhase) * 0.012 : 0;
+    ud.body.position.x = damp(ud.body.position.x, shiftX, 6, dt);
     ud.body.position.y = damp(ud.body.position.y, by, 14, dt);
+    ud.body.rotation.y = damp(ud.body.rotation.y, byaw, 10, dt);
     ud.body.rotation.z = damp(ud.body.rotation.z, bz, 14, dt);
-    ud.body.rotation.x = damp(ud.body.rotation.x, bx, 12, dt);
+    ud.body.rotation.x = damp(ud.body.rotation.x, bx + headPitch, 12, dt);
   }
 
   const legAmp = idle ? 0 : (fleeing ? 0.68 : 0.48) * swing;
@@ -1652,6 +1810,10 @@ function applyAnimation(ped, dt) {
   const targetLegR = -legAmp * s;
   if (ud.legL) ud.legL.rotation.x = damp(ud.legL.rotation.x, targetLegL, 14, dt);
   if (ud.legR) ud.legR.rotation.x = damp(ud.legR.rotation.x, targetLegR, 14, dt);
+  /* 踝部滚动：承重侧脚掌外缘先着地，整条腿绕髋微微侧倾（廉价、无新对象） */
+  const ankleRoll = idle ? 0 : s * 0.035 * swing;
+  if (ud.legL) ud.legL.rotation.z = damp(ud.legL.rotation.z, ankleRoll, 12, dt);
+  if (ud.legR) ud.legR.rotation.z = damp(ud.legR.rotation.z, ankleRoll, 12, dt);
 
   let targetArmL = idle ? Math.sin(pedClock * 1.4 + ped.walkPhase) * 0.025 : -legAmp * 0.72 * s;
   let targetArmR = idle ? -Math.sin(pedClock * 1.4 + ped.walkPhase) * 0.025 : legAmp * 0.72 * s;

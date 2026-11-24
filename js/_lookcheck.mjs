@@ -62,7 +62,7 @@ const { G, buildColliderIndex } = await import('./state.js');
 const { buildCity, facadeAO } = await import('./city.js');
 const { QUALITY_PRESETS, fxPreset } = await import('./quality.js');
 const { GRADE_PRESETS, GRADE_TINT, GRADE_FRAG, gradeValues } = await import('./render/grade.js');
-const { createContactShadows, contactFade, contactCaps, CONTACT_RANGE } = await import('./render/contact.js');
+const { createContactShadows, contactFade, contactCaps, CONTACT_RANGE, CAST_CAPS, sunModel } = await import('./render/contact.js');
 const { createLightPools, poolColor, POOL_RANGE, POOL_CAP, STREAK_CAP } = await import('./render/lightpools.js');
 const { LAMP, DAY } = await import('./art/palette.js');
 
@@ -187,6 +187,70 @@ const cs = createContactShadows(scene, { tier: 'high' });
   const wetAlpha = cs.update(0.016, G);
   ok(dryAlpha.daylight >= wetAlpha.daylight, '接触阴影：雨天不增强');
   G.weather = { kind: 'clear', since: 0, mix: 0 };
+}
+
+/* ---------------- 3b. 低画质方向性假投影 ---------------- */
+{
+  const sun = { elev: 0, azimuth: 0, x: 0, z: 0, low: 0 };
+  sunModel(6, sun);
+  ok(Math.abs(sun.elev) < 1e-9 && sun.x > 0.99, '假投影太阳模型：06:00 东方地平线');
+  sunModel(12, sun);
+  ok(Math.abs(sun.elev - 1) < 1e-9 && Math.abs(sun.z - 1) < 1e-9, '假投影太阳模型：12:00 天顶');
+  sunModel(18, sun);
+  ok(Math.abs(sun.elev) < 1e-9 && sun.x < -0.99, '假投影太阳模型：18:00 西方地平线');
+  sunModel(23, sun);
+  ok(sun.elev < 0, '假投影太阳模型：夜间太阳落到地平线以下');
+
+  const c = cellToWorld(57, 58);
+  G.renderer = { shadowMap: { enabled: false } };   // 低画质：真实阴影关闭
+  G.weather = { kind: 'clear', since: 0, mix: 0 };
+  G.timeOfDay = 9;
+  cs.setTier('low');
+  const nine = cs.update(0.016, G);
+  ok(cs.cast !== undefined && cs.cast.visible === true, '假投影：低画质白天可见（shadowMap 关闭）');
+  ok(nine.cast.vehicles === Math.min(G.vehicles.length, CAST_CAPS.vehicles),
+    '假投影：车实例数 = min(范围内车, 96)', `${nine.cast.vehicles}`);
+  ok(nine.cast.peds === 0, '假投影：低档不写行人实例');
+  ok(nine.cast.player === 1, '假投影：玩家自己也有方向影（低档唯一的人）');
+  ok(nine.cast.total === nine.cast.vehicles + 1, '假投影：单个 mesh 合并车/玩家');
+  ok(nine.cast.length > 2.4, '假投影：09:00 影子明显拉长', nine.cast.length.toFixed(2));
+  ok(nine.cast.alpha > 0.2 && nine.cast.alpha <= 0.35, '假投影：不透明度 ≈ 0.35×日光', nine.cast.alpha.toFixed(2));
+  // 实例中心背离太阳（09:00 太阳在 +x，影子中心应在物体 -x 侧）
+  const m0 = cs.cast.instanceMatrix.array;
+  ok(m0[12] < G.vehicles[0].x - 0.2, '假投影：09:00 影子朝西（背离太阳）', `${m0[12].toFixed(1)} vs ${G.vehicles[0].x.toFixed(1)}`);
+  ok(m0[14] < G.vehicles[0].z - 0.2, '假投影：09:00 影子朝北（背离太阳的 z 分量）');
+  let castNan = 0;
+  for (let i = 0; i < nine.cast.total * 16; i++) if (!Number.isFinite(m0[i])) castNan++;
+  ok(castNan === 0, '假投影矩阵无 NaN', `${castNan}`);
+  const nineLen = nine.cast.length;   // stats 是同一对象，后续 update 会原地改写
+
+  G.timeOfDay = 12;
+  const noonCast = cs.update(0.016, G);
+  ok(noonCast.cast.length < nineLen - 0.9, '假投影：正午明显短于 09:00', `${noonCast.cast.length.toFixed(2)} vs ${nineLen.toFixed(2)}`);
+  G.timeOfDay = 23;
+  cs.update(0.016, G);
+  ok(cs.cast.visible === false, '假投影：夜间隐藏');
+
+  // 真实阴影打开（medium/high）→ 假投影隐藏，避免双影
+  G.timeOfDay = 12;
+  G.renderer.shadowMap.enabled = true;
+  const hi = cs.update(0.016, G);
+  ok(cs.cast.visible === false && hi.cast.total === 0, '假投影：真实阴影开启时隐藏（不叠影）');
+
+  // 中档合并行人：仍是一个 mesh、一次 draw
+  G.renderer.shadowMap.enabled = false;
+  cs.setTier('medium');
+  const medCast = cs.update(0.016, G);
+  ok(medCast.cast.peds === Math.min(G.npcs.length, CAST_CAPS.peds), '假投影：合并 mesh 也覆盖行人（中/高）', `${medCast.cast.peds}`);
+  ok(medCast.cast.total === medCast.cast.vehicles + medCast.cast.peds + 1, '假投影：车+人+玩家写进同一缓冲');
+
+  // 关整组时立即隐藏
+  cs.setEnabled(false);
+  ok(cs.cast.visible === false && cs.cast.count === 0, '假投影：setEnabled(false) 立即隐藏');
+  cs.setEnabled(true);
+  delete G.renderer;
+  G.timeOfDay = 12.5;
+  cs.setTier('high');
 }
 
 /* ---------------- 4. 湿路 / 干燥 ---------------- */

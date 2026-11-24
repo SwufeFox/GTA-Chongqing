@@ -1,10 +1,14 @@
 /* ============================================================
-   render/contact.js — 接地阴影（接触阴影）
+   render/contact.js — 接地阴影（接触阴影 + 低画质方向性假投影）
    ------------------------------------------------------------
    一辆车、一个行人脚下各贴一张径向渐变的黑色软影：
      · 一个 InstancedMesh = 1 次 draw call（车一组、人一组，最多 2 次）
      · 贴图是程序化 canvas 径向渐变，所有实例共用
      · 透明度跟日光（太阳高度角）、距离（80 m 内淡出）走
+   另外一层「方向性假投影」补低画质（shadowMap 关闭）时缺失的太阳投影：
+     · 只有一个 InstancedMesh（车 + 人合并），白天 1 次 draw call
+     · 只在 renderer.shadowMap.enabled === false 时显示（逐帧读，避免双影）
+     · 每实例沿背离太阳的水平方向拉长，正午短、早晚长
    没有逐帧分配：矩阵 / 透明度都写进预分配缓冲。
    ============================================================ */
 
@@ -44,6 +48,44 @@ export function contactDaylight(timeOfDay) {
   const s = Math.sin(el);                       // 太阳高度（-1..1）
   const day = Math.max(0, Math.min(1, (s + 0.05) / 0.55));
   return 0.16 + 0.84 * day * day * (3 - 2 * day);
+}
+
+/* ---------------- 低画质方向性假投影 ---------------- */
+
+/** 假投影实例上限：车 96 + 人 96 合并进同一个 InstancedMesh（1 次 draw call） */
+export const CAST_CAPS = { vehicles: 96, peds: 96 };
+/** 假投影沿太阳方位偏移的比例（× 物体高度） */
+export const CAST_K = 0.55;
+/** 假投影用的物体高度（米） */
+export const CAST_HEIGHT = { vehicles: 1.2, peds: 1.0 };
+/** 假投影基础不透明度（再 × 日光系数 × 距离淡出） */
+export const CAST_OPACITY = 0.35;
+
+/**
+ * 便宜的太阳模型（只给假投影用，不参与 city.js 的打光）：
+ *   06:00 东升、18:00 西落，白天 12 小时走半个圆弧。
+ *   elevation = sin(π·(t−6)/12)          0 = 地平线，1 = 天顶（即太阳高度角的正弦）
+ *   azimuth   = −π/2 + π·(t−6)/12        −π/2 = 东，0 = 正午，+π/2 = 西
+ *   指向太阳的水平单位向量 = (−sin(az), cos(az))：
+ *     06:00 → (+1,0) 东，12:00 → (0,+1)，18:00 → (−1,0) 西。
+ *   这一映射和 city.js 的太阳方位（az = π·(t−5.5)/13）相差 < 3°，
+ *   所以假投影的方向和天空里那颗太阳对得上；只是时间窗更规整。
+ * 结果写进调用方给的 out（无分配）。
+ * @param {number} timeOfDay
+ * @param {{elev:number,azimuth:number,x:number,z:number,low:number}} out
+ */
+export function sunModel(timeOfDay, out) {
+  const t = (((Number(timeOfDay) || 0) % 24) + 24) % 24;
+  const f = (t - 6) / 12;
+  const elev = Math.sin(Math.PI * f);
+  const az = -Math.PI / 2 + Math.PI * f;
+  out.elev = elev;
+  out.azimuth = az;
+  out.x = -Math.sin(az);       // 水平方向指向太阳
+  out.z = Math.cos(az);
+  // 低太阳因子：天顶 0、地平线 1（影子长度用）
+  out.low = Math.sqrt(Math.max(0, 1 - elev * elev));
+  return out;
 }
 
 /* ---------------- 纹理：柔和的径向渐变 ---------------- */
@@ -139,6 +181,13 @@ export function createContactShadows(scene, opts = {}) {
   const cfg = { tier: opts.tier || 'low' };
   const veh = createLayer(scene, tex, CONTACT_CAPS.high.vehicles, 'ContactShadowsVehicles');
   const ped = createLayer(scene, tex, CONTACT_CAPS.high.peds, 'ContactShadowsPeds');
+  // 方向性假投影：车 + 人 + 玩家共用一个 mesh（96 + 96 + 1），只在 shadowMap 关闭时显示
+  const cast = createLayer(scene, tex, CAST_CAPS.vehicles + CAST_CAPS.peds + 1, 'CastShadowsLow');
+  cast.mesh.renderOrder = 0;      // 先画假投影，接触阴影（renderOrder 1）盖在上面
+  cast.mesh.visible = false;
+  const CAST_VEH_OFF = 0;
+  const CAST_PED_OFF = CAST_CAPS.vehicles;
+  const CAST_PLAYER_OFF = CAST_CAPS.vehicles + CAST_CAPS.peds;
 
   // 预分配的逐帧暂存（无 alloc）
   const mtx = new THREE.Matrix4();
@@ -146,7 +195,11 @@ export function createContactShadows(scene, opts = {}) {
   const quat = new THREE.Quaternion();
   const scl = new THREE.Vector3();
   const euler = new THREE.Euler(0, 0, 0, 'YXZ');
-  const stats = { vehicles: 0, peds: 0, total: 0, tier: cfg.tier, daylight: 1, opacity: 0 };
+  const sun = { elev: 0, azimuth: 0, x: 0, z: 0, low: 0 };
+  const stats = {
+    vehicles: 0, peds: 0, total: 0, tier: cfg.tier, daylight: 1, opacity: 0,
+    cast: { vehicles: 0, peds: 0, player: 0, total: 0, visible: false, sunElev: 0, azimuth: 0, length: 0, alpha: 0 },
+  };
 
   let enabled = true;
 
@@ -161,6 +214,7 @@ export function createContactShadows(scene, opts = {}) {
   /** 整组开关（性能 A/B 对比 / 调试用） */
   function setEnabled(on) {
     enabled = !!on;
+    if (!enabled) { cast.mesh.count = 0; cast.mesh.visible = false; }
     setTier(cfg.tier);
     return enabled;
   }
@@ -209,6 +263,49 @@ export function createContactShadows(scene, opts = {}) {
   }
 
   /**
+   * 写一个「背离太阳」的拉长假投影实例。成功返回 1，被淘汰返回 0。
+   * 四边形近端落在 k·height 处（接触阴影盖住这段缝），整体沿影子方向拉长；
+   * 长轴 = 世界 z 经 yaw 旋转后的方向 → yaw = atan2(影子 x, 影子 z)。
+   */
+  function writeCastOne(idx, e, height, width, length, dirX, dirZ, base, px, pz) {
+    const ddx = e.x - px, ddz = e.z - pz;
+    const d2 = ddx * ddx + ddz * ddz;
+    if (!(d2 < CONTACT_RANGE * CONTACT_RANGE)) return 0;   // 同时挡掉 NaN
+    const fade = contactFade(Math.sqrt(d2));
+    if (fade <= 0.002) return 0;
+
+    const off = CAST_K * height + length * 0.5;   // 近端 k·height，中心再推半长
+    const ox = e.x + dirX * off, oz = e.z + dirZ * off;
+    let gy = surfaceHeightAt(ox, oz);
+    if (!Number.isFinite(gy)) gy = surfaceHeightAt(e.x, e.z);   // 偏到墙上时退回脚下
+    if (!Number.isFinite(gy)) return 0;
+
+    pos.set(ox, gy + 0.04, oz);
+    euler.set(0, Math.atan2(dirX, dirZ), 0);
+    quat.setFromEuler(euler);
+    scl.set(width, 1, length);
+    mtx.compose(pos, quat, scl);
+    cast.mesh.setMatrixAt(idx, mtx);
+    cast.alpha[idx] = base * fade;
+    return 1;
+  }
+
+  /**
+   * 批量写同一类物体的假投影。
+   * @param {number} start cast 层里的起始实例下标
+   */
+  function writeCast(list, cap, height, width, length, start, dirX, dirZ, base, px, pz) {
+    let n = 0;
+    if (cap <= 0) return 0;
+    for (let i = 0; i < list.length && n < cap; i++) {
+      const e = list[i];
+      if (!e) continue;
+      n += writeCastOne(start + n, e, height, width, length, dirX, dirZ, base, px, pz);
+    }
+    return n;
+  }
+
+  /**
    * 每渲染帧调用一次。读 G.vehicles / G.npcs / G.player，不分配内存。
    * @param {number} dt
    * @param {object} G 全局状态（lookcheck 里可注入假数据）
@@ -231,16 +328,58 @@ export function createContactShadows(scene, opts = {}) {
     const op = 0.42 + 0.16 * day;
     veh.mesh.material.uniforms.uOpacity.value = op;
     ped.mesh.material.uniforms.uOpacity.value = op;
+
+    /* ---- 方向性假投影：只在真实阴影贴图关闭时出现（逐帧读开关，换档即生效） ---- */
+    sunModel(G.timeOfDay, sun);
+    const sm = G.renderer && G.renderer.shadowMap;
+    const shadowMapOn = !sm || sm.enabled !== false;   // 未知状态按「有真实阴影」处理，宁可不出假影
+    const castLen = 1.6 + 1.5 * sun.low;
+    const castBase = CAST_OPACITY * base;
+    let cv = 0, cp = 0, cpl = 0;
+    if (shadowMapOn || sun.elev <= 0.02) {
+      cast.mesh.count = 0;
+      cast.mesh.visible = false;
+    } else {
+      // 影子方向 = 背离太阳（sun.x/z 指向太阳）
+      const dx = -sun.x, dz = -sun.z;
+      cv = writeCast(G.vehicles || [], Math.min(CAST_CAPS.vehicles, G.vehicles ? G.vehicles.length : 0),
+        CAST_HEIGHT.vehicles, 1.2, castLen, CAST_VEH_OFF, dx, dz, castBase, p.x, p.z);
+      if (want.peds > 0) {
+        cp = writeCast(G.npcs || [], Math.min(CAST_CAPS.peds, G.npcs ? G.npcs.length : 0),
+          CAST_HEIGHT.peds, 0.9, castLen * 0.85, CAST_PED_OFF, dx, dz, castBase * 0.8, p.x, p.z);
+      }
+      // 玩家：低档唯一有方向影的人；坐车里时车已经有影，跳过避免重叠
+      if (!p.inVehicle) {
+        cpl = writeCastOne(CAST_PLAYER_OFF, p, CAST_HEIGHT.peds, 0.8, castLen * 0.8,
+          dx, dz, castBase * 0.9, p.x, p.z);
+      }
+      const total = cv + cp + cpl;
+      cast.mesh.count = total;
+      cast.mesh.visible = total > 0;
+      cast.mesh.instanceMatrix.needsUpdate = total > 0;
+      cast.alphaAttr.needsUpdate = total > 0;
+      cast.mesh.material.uniforms.uOpacity.value = 1;
+    }
+
     stats.vehicles = nv;
     stats.peds = np;
     stats.total = nv + np;
     stats.daylight = day;
     stats.opacity = op;
+    stats.cast.vehicles = cv;
+    stats.cast.peds = cp;
+    stats.cast.player = cpl;
+    stats.cast.total = cv + cp + cpl;
+    stats.cast.visible = cast.mesh.visible;
+    stats.cast.sunElev = sun.elev;
+    stats.cast.azimuth = sun.azimuth;
+    stats.cast.length = castLen;
+    stats.cast.alpha = castBase;
     return stats;
   }
 
   function dispose() {
-    for (const l of [veh, ped]) {
+    for (const l of [veh, ped, cast]) {
       if (l.mesh.parent) l.mesh.parent.remove(l.mesh);
       l.mesh.geometry.dispose();
       l.mesh.material.dispose();
@@ -253,6 +392,7 @@ export function createContactShadows(scene, opts = {}) {
   return {
     vehicles: veh.mesh,
     peds: ped.mesh,
+    cast: cast.mesh,
     stats,
     setTier,
     setEnabled,

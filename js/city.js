@@ -258,6 +258,38 @@ function canvasTexture(canvas, opt) {
 /** 赛博夜窗灯：适度饱和的暖黄 / 霓虹青 / 品红 / 暖白，既有夜色层次又不成马赛克 */
 const CYBER_WINDOW_COLORS = ['#c99e52', '#4c9eb5', '#9e5676', '#b88346', '#4a9484', '#d4c290'];
 
+/** 日间窗玻璃修正（一次、缓存在 Texture.userData）：
+ *  生成立面的窗洞像素接近纯黑（luma < 0.12），白天像破洞。把这类像素向
+ *  冷天光 #2c3a4a 混合 25%，保留窗格层次；emissiveMap 完全不动，夜景照旧。
+ *  返回处理后的贴图，并记录改动像素数。 */
+function liftDaytimeWindows(tex, label) {
+    if (!tex || !tex.image) return tex;
+    if (tex.userData && tex.userData.dayLift) return tex.userData.dayLift;
+    const S = 1024;
+    const c = newCanvas(S, S);
+    const ctx = c.getContext('2d');
+    ctx.drawImage(tex.image, 0, 0, S, S);
+    const img = ctx.getImageData(0, 0, S, S);
+    const d = img.data;
+    let changed = 0;
+    for (let i = 0; i < d.length; i += 4) {
+        const lum = (d[i] * 0.2126 + d[i + 1] * 0.7152 + d[i + 2] * 0.0722) / 255;
+        if (lum < 0.12) {
+            d[i] = d[i] * 0.75 + 0x2c * 0.25;
+            d[i + 1] = d[i + 1] * 0.75 + 0x3a * 0.25;
+            d[i + 2] = d[i + 2] * 0.75 + 0x4a * 0.25;
+            changed++;
+        }
+    }
+    ctx.putImageData(img, 0, 0);
+    const out = canvasTexture(c, { wrap: true, aniso: 4 });
+    out.userData.dayLiftPixels = changed;
+    tex.userData = tex.userData || {};
+    tex.userData.dayLift = out;
+    console.log(`[city] 日间窗玻璃提亮 ${label}: ${changed} 像素`);
+    return out;
+}
+
 /**
  * 生成立面纹理 × 程序化窗格合成（仅旧城 plaster 用）。
  * 生成图本身没有窗洞，直接替换会丢掉白天的窗框/空调/层线；这里用 multiply
@@ -1042,6 +1074,24 @@ function boxGeo(w, h, d, x, y, z, color, rot) {
     }
     if (color) setColor(g, color);
     return g;
+}
+
+/** 坡地基座：从 fb.top 一直压到 fb.bottom 以下 0.4 m，避免地形接缝露出负空间。
+ *  颜色取分区墙色的 0.55 倍（或专用石灰色 #6a6460），最暗也保留可读的石灰。
+ *  最底部再叠 0.3 m 更暗的勒脚条：只在地面线以下，读成基础而不是悬空黑缝。 */
+function addPlinth(chunks, w, d, x, z, fb, wallHex) {
+    const drop = 0.4;
+    const bottom = fb.bottom - drop;
+    const top = fb.top;
+    if (!(top - bottom > 0.5)) return;
+    const c = new THREE.Color(wallHex || '#6a6460');
+    c.multiplyScalar(0.55);
+    // 深色分区乘 0.55 后会接近纯黑；给一个 sRGB ≈ #3a3532 的下限。
+    const lit = Math.max(c.r, c.g, c.b);
+    if (lit < 0.045) c.setRGB(0.045, 0.042, 0.038);
+    pushChunked(chunks, boxGeo(w, top - bottom, d, x, (top + bottom) / 2, z, '#' + c.getHexString()));
+    const fc = c.clone().multiplyScalar(0.55);
+    pushChunked(chunks, boxGeo(w + 0.06, 0.3, d + 0.06, x, bottom + 0.15, z, '#' + fc.getHexString()));
 }
 
 const leafRotation = new THREE.Matrix4();
@@ -2295,6 +2345,9 @@ export function buildCity(scene, map, opts = {}) {
     const texFacadeConcrete = texture('facade_concrete');
     const texFacadeGlass = texture('facade_glass');
     const texFacadeOldtown = texture('facade_oldtown');
+    // 只处理白天可见的窗洞玻璃；玻璃幕墙同样受益（深色分格不再纯黑）。
+    const texFacadeConcreteDay = liftDaytimeWindows(texFacadeConcrete, 'facade_concrete');
+    const texFacadeGlassDay = liftDaytimeWindows(texFacadeGlass, 'facade_glass');
     const facadeWall2Map = texFacadeOldtown ? makeHybridFacade(texFacadeOldtown, facadeWall2) : null;
     const waterNormal = makeWaterNormal();
     const glowTex = makeGlowTexture();
@@ -2309,13 +2362,15 @@ export function buildCity(scene, map, opts = {}) {
         surfTerrain.map, surfTerrain.rough,
         neonAtlasV.texture, neonAtlasH.texture, hqSignTex, clubSignTex);
     if (facadeWall2Map) ownedTextures.push(facadeWall2Map);
+    if (texFacadeConcreteDay) ownedTextures.push(texFacadeConcreteDay);
+    if (texFacadeGlassDay) ownedTextures.push(texFacadeGlassDay);
 
     const matWall = new THREE.MeshStandardMaterial({
-        map: texFacadeConcrete || facadeWall.map, emissiveMap: facadeWall.emissive, emissive: 0xffffff, emissiveIntensity: 0,
+        map: texFacadeConcreteDay || facadeWall.map, emissiveMap: facadeWall.emissive, emissive: 0xffffff, emissiveIntensity: 0,
         vertexColors: true, roughness: 0.86, metalness: 0,
     });
     const matGlass = new THREE.MeshStandardMaterial({
-        map: texFacadeGlass || facadeGlass.map, emissiveMap: facadeGlass.emissive, emissive: 0xffffff, emissiveIntensity: 0,
+        map: texFacadeGlassDay || facadeGlass.map, emissiveMap: facadeGlass.emissive, emissive: 0xffffff, emissiveIntensity: 0,
         vertexColors: true, roughness: 0.18, metalness: 0.16, envMapIntensity: 1.6,
     });
     // 第二套住宅立面（与 matWall 交错使用，避免全城同一个花色）
@@ -2329,9 +2384,10 @@ export function buildCity(scene, map, opts = {}) {
     });
     /* 生成立面的线性反照率远低于原程序化立面（sRGB 均值：混凝土 0.49 / 旧城 0.62 /
        玻璃 0.38，程序化墙底约 0.89），直接贴到 matWall 上会把背光立面压成黑块。
-       这里用材质 color 做一次线性增益（不改 emissiveMap，夜间窗灯照常对齐），
-       把三种立面的曝光拉回程序化版本的水平。 */
-    const GEN_FACADE_GAIN = 2.9;
+       这里用材质 color 做一次线性增益（不改 emissiveMap，夜间窗灯照常对齐）。
+       4.0 是实测值：12:00 背光旧城墙面裁切亮度 76.5，程序化基线 74.3（+3%），
+       落在 ±25% 目标内；砖缝/混凝土分格对比仍然清晰，没有洗白。 */
+    const GEN_FACADE_GAIN = 4.0;
     if (texFacadeConcrete) matWall.color.setScalar(GEN_FACADE_GAIN);
     if (facadeWall2Map) matWall2.color.setScalar(GEN_FACADE_GAIN);
     if (texFacadeGlass) matGlass.color.setScalar(GEN_FACADE_GAIN);
@@ -3452,12 +3508,11 @@ export function buildCity(scene, map, opts = {}) {
                 const cfb = footBase(bx, bz, slabW, slabD);
                 const body = cityBoxGeometry(slabW, rowH, slabD, bx, cfb.top + rowH / 2, bz);
                 applyFacadeUV(body, slabW, rowH, slabD, 3.2);
-                setColor(body, d ? pick(rng, wallPalette(d)) : '#8d8798');
+                const rowWall = d ? pick(rng, wallPalette(d)) : '#8d8798';
+                setColor(body, rowWall);
                 pushChunked(wallGeos, body);
                 pushChunked(propGeos, boxGeo(slabW + 0.6, 0.4, slabD + 0.6, bx, cfb.top + rowH + 0.2, bz, d ? d.roof : '#4a4553'));
-                if (cfb.bottom < cfb.top - 0.4) {
-                    pushChunked(propGeos, boxGeo(slabW, cfb.top - cfb.bottom, slabD, bx, (cfb.top + cfb.bottom) / 2, bz, '#4a4550'));
-                }
+                addPlinth(propGeos, slabW, slabD, bx, bz, cfb, rowWall);
                 colliders.push({ x: bx, z: bz, hw: slabW / 2, hd: slabD / 2, h: cfb.top + rowH });
                 // 板楼之间的小路绿化
                 pushChunked(propGeos, boxGeo(slabW * 0.5, 0.9, 1.6, bx, cfb.top + 0.45, bz + slabD / 2 + 3, '#3f7a3c'));
@@ -3499,11 +3554,10 @@ export function buildCity(scene, map, opts = {}) {
                 const ifb = footBase(bx, bz, shedW, shedD);
                 const body = cityBoxGeometry(shedW, shedH, shedD, bx, ifb.top + shedH / 2, bz);
                 applyFacadeUV(body, shedW, shedH, shedD, 3.2);
-                setColor(body, pick(rng, INDUSTRIAL_WALL));
+                const shedWall = pick(rng, INDUSTRIAL_WALL);
+                setColor(body, shedWall);
                 pushChunked(wallGeos, body);
-                if (ifb.bottom < ifb.top - 0.4) {
-                    pushChunked(propGeos, boxGeo(shedW, ifb.top - ifb.bottom, shedD, bx, (ifb.top + ifb.bottom) / 2, bz, '#4a4550'));
-                }
+                addPlinth(propGeos, shedW, shedD, bx, bz, ifb, shedWall);
                 // 锯齿形厂房屋顶
                 const teeth = 5;
                 for (let t = 0; t < teeth; t++) {
@@ -3541,12 +3595,11 @@ export function buildCity(scene, map, opts = {}) {
                 const h = rr(rng, 3.2, 6.2);
                 const fb = footBase(bx, bz, bw, bd);
                 const gy = fb.top;
-                if (fb.bottom < fb.top - 0.4) {
-                    pushChunked(propGeos, boxGeo(bw, fb.top - fb.bottom, bd, bx, (fb.top + fb.bottom) / 2, bz, '#4a4550'));
-                }
+                const oldWall = pick(rng, OLDTOWN_WALLS);
+                addPlinth(propGeos, bw, bd, bx, bz, fb, oldWall);
                 const body = cityBoxGeometry(bw, h, bd, bx, gy + h / 2, bz);
                 applyFacadeUV(body, bw, h, bd, 2.6);
-                setColor(body, pick(rng, OLDTOWN_WALLS));
+                setColor(body, oldWall);
                 pushChunked(wallGeos, body);
                 const [front] = streetFaces(ins);
                 if (front) {
@@ -3690,10 +3743,9 @@ export function buildCity(scene, map, opts = {}) {
                 const lan = boxGeo(0.55, 0.7, 0.55, bx, baseY + 0.3, bz + bd / 2 + 0.55, null);
                 setGlow(lan, '#ffbd66', 1.1);
                 pushChunked(lampGeos, lan);
-            } else if (fb.bottom < fb.top - 0.4) {
-                // 坡地：补一个混凝土基座填掉高差，避免建筑一端悬空
-                const plinthH = fb.top - fb.bottom;
-                pushChunked(propGeos, boxGeo(bw, plinthH, bd, bx, (fb.top + fb.bottom) / 2, bz, '#4a4550'));
+            } else {
+                // 坡地：基座填掉高差并压到地面线以下，避免建筑一端悬空 / 黑色接缝
+                addPlinth(propGeos, bw, bd, bx, bz, fb, wallCol);
             }
 
             const body = glassy
@@ -4578,17 +4630,24 @@ export function buildCity(scene, map, opts = {}) {
     const skyPos = skyGeo.getAttribute('position');
     const skyCol = skyGeo.getAttribute('color');
     const skyT = new Float32Array(skyPos.count);
+    const skyAz = new Float32Array(skyPos.count);
     for (let i = 0; i < skyPos.count; i++) {
         skyT[i] = clamp(skyPos.getY(i) / 2600 * 0.5 + 0.5, 0, 1);
+        skyAz[i] = Math.atan2(skyPos.getZ(i), skyPos.getX(i));
     }
     const _skyTop = new THREE.Color();
     const _skyMid = new THREE.Color();
     const _skyHor = new THREE.Color();
     const _skyTmp = new THREE.Color();
-    function paintSky(top, mid, hor) {
+    const _skyFog = new THREE.Color();
+    const _skyWarm = new THREE.Color(0xffd9a8);
+    /** 天空三段渐变 + 地平线雾带 + 太阳方位暖带（只改顶点色，不新增材质）。 */
+    function paintSky(top, mid, hor, fogHex, dayWarm) {
         _skyTop.setHex(top);
         _skyMid.setHex(mid);
         _skyHor.setHex(hor);
+        _skyFog.setHex(fogHex || hor);
+        const sunAz = Math.atan2(_dir.z, _dir.x);
         for (let i = 0; i < skyT.length; i++) {
             const t = skyT[i];
             if (t >= 0.5) {
@@ -4596,6 +4655,16 @@ export function buildCity(scene, map, opts = {}) {
                 const k = (t - 0.5) / 0.5;
                 if (k < 0.34) _skyTmp.copy(_skyHor).lerp(_skyMid, k / 0.34);
                 else _skyTmp.copy(_skyMid).lerp(_skyTop, (k - 0.34) / 0.66);
+                // 最低 12%：向雾色靠拢，消掉地平线上那条硬白带
+                const band = clamp(1 - (t - 0.5) / 0.12, 0, 1);
+                if (band > 0) _skyTmp.lerp(_skyFog, band * 0.38);
+                // 白天太阳方位附近的极淡暖色（夜里 dayWarm = 0）
+                if (dayWarm > 0) {
+                    const align = Math.cos(skyAz[i] - sunAz);
+                    const warm = clamp((align - 0.55) / 0.45, 0, 1);
+                    const hf = clamp(1 - (t - 0.5) / 0.16, 0, 1);
+                    if (warm > 0) _skyTmp.lerp(_skyWarm, 0.09 * dayWarm * warm * warm * hf);
+                }
             } else {
                 // 天底 → 地平线：暗 → hor
                 const k = t / 0.5;
@@ -4976,7 +5045,7 @@ export function buildCity(scene, map, opts = {}) {
         hemi.intensity = k.amb * hemiDay * (1 - blackoutMix * 0.65);
 
         skyMat.color.setHex(0xffffff);
-        paintSky(k.skyTop, k.skyMid, k.skyHor);
+        paintSky(k.skyTop, k.skyMid, k.skyHor, k.fog, clamp((k.sun - 1.2) / 1.15, 0, 1));
         _fogColor.setHex(k.fog);
         fog.color.copy(_fogColor);
         fog.density = k.fogD;

@@ -113,19 +113,24 @@ initOccupants(scene);
 updateOccupants();
 
 const layers = {};
-for (const name of ['occupants.clothes', 'occupants.skin', 'occupants.legs']) {
+for (const name of ['occupants.clothes', 'occupants.skin', 'occupants.legs', 'occupants.hair']) {
   layers[name] = scene.getObjectByName(name);
   check(`${name} 已挂到场景`, !!layers[name], `count=${layers[name] ? layers[name].count : 'n/a'}`);
 }
 const clothes = layers['occupants.clothes'];
 const skin = layers['occupants.skin'];
 const legs = layers['occupants.legs'];
+const hair = layers['occupants.hair'];
 
-check('instanced 绘制层数 ≤ 3', scene.children.filter((o) => o.isInstancedMesh).length === 3);
+check('instanced 绘制层数 ≤ 4', scene.children.filter((o) => o.isInstancedMesh).length === 4,
+  `实得 ${scene.children.filter((o) => o.isInstancedMesh).length}`);
 
 /* 三角面统计（头顶判断也用这个包围盒） */
 skin.geometry.computeBoundingBox();
 const skinTop = skin.geometry.boundingBox.max.y;
+hair.geometry.computeBoundingBox();
+const hairTop = hair.geometry.boundingBox.max.y;
+const headTop = Math.max(skinTop, hairTop);   // 头发 / 警帽也在车顶之下
 for (const [name, mesh] of Object.entries(layers)) {
   const tris = mesh.geometry.attributes.position.count / 3;
   console.log(`  info ${name}: 容量 ${mesh.instanceMatrix.count} / 几何 ${tris} 三角形 / 当前 ${mesh.count} 实例`);
@@ -144,6 +149,7 @@ check('骑手数', c0.riders === expected.riders, `${c0.riders} vs ${expected.ri
 check('乘客数（正常警车 + 出租车最多 1 名）', c0.passengers === 1 || c0.passengers === 2, `${c0.passengers}`);
 const total = c0.drivers + c0.riders + c0.passengers;
 check('衣服 / 皮肤实例数 == 乘员总数', clothes.count === total && skin.count === total, `${clothes.count} / ${skin.count} vs ${total}`);
+check('头发 / 警帽实例数 == 乘员总数', hair.count === total, `${hair.count} vs ${total}`);
 check('骑手腿实例数 == 骑手数', legs.count === c0.riders, `${legs.count} vs ${c0.riders}`);
 
 /* ---------- 逐实例：NaN + 车厢盒 + 车顶 ---------- */
@@ -185,7 +191,7 @@ for (const [v, found] of hit) {
   const roof = ROOF[v.type] ?? 1.35;
   for (const f of found) {
     if (Math.abs(f.x) > v.len * 0.5 || Math.abs(f.z) > v.wid * 0.5 || f.y < 0.4 || f.y > roof) boxFail++;
-    if (f.y + skinTop * f.s > roof + 1e-3) roofFail++;
+    if (f.y + headTop * f.s > roof + 1e-3) roofFail++;
   }
   if (v.type !== 'moto' && found.length) {
     const left = found.filter((f) => f.z > 0).length;

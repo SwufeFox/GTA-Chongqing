@@ -65,7 +65,9 @@ for (const kind in SEATS) {
 const SHIRTS = [0x5c5346, 0x243049, 0x22293a, 0x8f2d46, 0x2a3142, 0x3f5e56];
 const SKINS = [0xe6bfa0, 0xd8a882, 0xe4ba96, 0xcf9b76];
 const PANTS = [0x1e222e, 0x222834, 0x1b1e26, 0x2b2d38];
+const HAIRS = [0x1a1614, 0x241914, 0x17151c, 0x2b231e];   // 发色：与 npc.js OUTFITS.hair 同一族
 const COP_SHIRT = 0x162642;         // 警服深蓝（与 npc.js 的警员同色）
+const COP_CAP = 0x14223c;           // 警帽深蓝（与 npc.js 警员大檐帽同色）
 
 const TAXI_PAX_PCT = 60;            // 出租车 60% 有副驾乘客（由车辆哈希决定，稳定）
 
@@ -77,11 +79,24 @@ const seatPos = new THREE.Vector3();
 const seatScale = new THREE.Vector3();
 const tint = new THREE.Color();
 const IDENTITY_Q = new THREE.Quaternion();
+/* 头发层：同一份几何按实例变换区分平民 / 警员（警员放大一点、帽檐放平 = 大檐帽） */
+const hairM = new THREE.Matrix4();
+const HAIR_CIV = new THREE.Matrix4().compose(
+  new THREE.Vector3(0.004, 0.002, 0),
+  new THREE.Quaternion().setFromEuler(new THREE.Euler(0, 0, -0.20)),
+  new THREE.Vector3(1, 1, 1)
+);
+const HAIR_COP = new THREE.Matrix4().compose(
+  new THREE.Vector3(0.002, 0.004, 0),
+  new THREE.Quaternion().setFromEuler(new THREE.Euler(0, 0, 0.03)),
+  new THREE.Vector3(1.05, 1, 1.05)
+);
 const counts = { drivers: 0, riders: 0, passengers: 0 };
 
 let clothes = null;                 // 上衣 / 肩膀 / 手臂（车顶下的半身像 + 机车骑手上身）
 let skin = null;                    // 头 / 脖子 / 双手
 let legs = null;                    // 机车骑手的大腿 / 小腿 / 靴子
+let hairLayer = null;               // 头发 / 警帽：第 4 个 InstancedMesh（+1 draw call）
 let ready = false;
 
 /* ---------- 几何 ---------- */
@@ -127,6 +142,30 @@ function buildSkinGeo() {
   return mergeGeos(parts);
 }
 
+/**
+ * 头发 / 警帽：贴着头骨的壳 + 前额帽檐 + 两侧护耳。
+ * 最高点 0.795，只比头顶（NAT_TOP 0.787）高 8 mm，
+ * 低车顶车型按 NAT_TOP 缩放时仍不会穿出车顶。
+ */
+function buildHairGeo() {
+  const parts = [];
+  parts.push(loftY([
+    { y: 0.690, hw: 0.118, hd: 0.106 },
+    { y: 0.744, hw: 0.120, hd: 0.108 },
+    { y: 0.795, hw: 0.086, hd: 0.078 },
+  ], 10));
+  /* 帽檐 / 刘海：平民压低成刘海，警员放平就是大檐帽的帽檐（同一块薄片） */
+  const peak = new THREE.BoxGeometry(0.115, 0.018, 0.185);
+  peak.translate(0.150, 0.716, 0);
+  parts.push(peak);
+  for (const sz of [-1, 1]) {
+    const flap = new THREE.BoxGeometry(0.110, 0.075, 0.030);
+    flap.translate(-0.020, 0.700, sz * 0.104);
+    parts.push(flap);
+  }
+  return mergeGeos(parts);
+}
+
 /** 骑手腿：大腿前下、小腿后下，靴子踩在脚踏上（坐标原点 = 髋部）。 */
 function buildRiderLegsGeo() {
   const parts = [];
@@ -165,7 +204,7 @@ function makeLayer(geo, mat, capacity, name) {
 
 /* ---------- 对外接口 ---------- */
 
-/** 建 3 个 InstancedMesh 并挂进 scene；重复调用无副作用。 */
+/** 建 4 个 InstancedMesh 并挂进 scene；重复调用无副作用。 */
 export function initOccupants(scene) {
   if (ready) return;
   const mat = new THREE.MeshStandardMaterial({
@@ -174,7 +213,10 @@ export function initOccupants(scene) {
   clothes = makeLayer(buildClothesGeo(), mat, CAPACITY, 'occupants.clothes');
   skin = makeLayer(buildSkinGeo(), mat, CAPACITY, 'occupants.skin');
   legs = makeLayer(buildRiderLegsGeo(), mat, LEG_CAPACITY, 'occupants.legs');
-  scene.add(clothes, skin, legs);
+  /* 头发 / 警帽单独一层：头皮的 instanceColor 要给肤色，
+     深色头发没法烘进皮肤层里，只能多一层（+1 draw call）。 */
+  hairLayer = makeLayer(buildHairGeo(), mat, CAPACITY, 'occupants.hair');
+  scene.add(clothes, skin, legs, hairLayer);
   ready = true;
 }
 
@@ -230,10 +272,16 @@ export function updateOccupants() {
       skin.setMatrixAt(ci, outM);
 
       const oh = (hash ^ (slot * 0x9e3779b9)) >>> 0;
-      tint.setHex(!isMoto && v.isPolice ? COP_SHIRT : SHIRTS[oh % SHIRTS.length]);
+      const copCap = !isMoto && !!v.isPolice;
+      tint.setHex(copCap ? COP_SHIRT : SHIRTS[oh % SHIRTS.length]);
       clothes.setColorAt(ci, tint);
       tint.setHex(SKINS[(oh >>> 9) % SKINS.length]);
       skin.setColorAt(ci, tint);
+      /* 头发 / 警帽：幂等复用 hairM，平民压低帽檐成刘海，警员放平成大檐帽 */
+      hairM.multiplyMatrices(outM, copCap ? HAIR_COP : HAIR_CIV);
+      hairLayer.setMatrixAt(ci, hairM);
+      tint.setHex(copCap ? COP_CAP : HAIRS[(oh >>> 21) % HAIRS.length]);
+      hairLayer.setColorAt(ci, tint);
 
       if (isMoto) {
         if (li < LEG_CAPACITY) {
@@ -255,11 +303,14 @@ export function updateOccupants() {
   clothes.count = ci;
   skin.count = ci;
   legs.count = li;
+  hairLayer.count = ci;
 
   clothes.instanceMatrix.needsUpdate = true;
   skin.instanceMatrix.needsUpdate = true;
+  hairLayer.instanceMatrix.needsUpdate = true;
   if (clothes.instanceColor) clothes.instanceColor.needsUpdate = true;
   if (skin.instanceColor) skin.instanceColor.needsUpdate = true;
+  if (hairLayer.instanceColor) hairLayer.instanceColor.needsUpdate = true;
   if (li > 0) {
     legs.instanceMatrix.needsUpdate = true;
     if (legs.instanceColor) legs.instanceColor.needsUpdate = true;

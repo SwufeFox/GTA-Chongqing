@@ -4,7 +4,7 @@
 
 import * as THREE from '../vendor/three.module.js';
 import { loftY, roundedBox } from './shapes.js';
-import { G, resolveCollisions, worldToCell, isDrivable, lineOfSight, terrainHeightAt } from './state.js';
+import { G, resolveCollisions, worldToCell, isDrivable, lineOfSight, terrainHeightAt, isInViewFrustum } from './state.js';
 import { clamp, damp, dampAngle, angleDiff, randRange, randInt, pick, makeRng } from './core.js';
 import { circleVsOBB } from './physics.js';
 import { nearestSidewalkPoint, walkTarget, isSidewalkPoint } from './world/sidewalks.js';
@@ -41,6 +41,26 @@ const CROSS_WAIT_CHECK = 0.25;
 const PHONE_CHANCE = 0.25;
 /* 髋部高度：腿 mesh 的支点，也是走路时腿摆动的转轴 */
 const PED_HIP_Y = 0.90;
+
+/* 刷新双环：近环补眼前街面，远环补远景人流。
+   旧版只有 20~80 m 一圈 —— 城市总量够了，玩家身边却始终空街。 */
+const NEAR_RING_SHARE = 0.6;
+const NEAR_RING_MIN = 12;
+const NEAR_RING_MAX = 34;
+const FAR_RING_MIN = 35;
+const FAR_RING_MAX = 85;
+/* 近场补位：35 m 内少于 12 人时，同一 tick 最多补 3 个（玩家必须步行） */
+const NEAR_FIELD_RADIUS = 35;
+const NEAR_FIELD_TARGET = 12;
+const NEAR_FIELD_TOPUP = 3;
+/* 近环找点最多试 12 次，失败就退回远环 */
+const NEAR_RING_TRIES = 12;
+/* 行人总数硬上限（spawnPed 内也按这个数回收最老的） */
+const PED_HARD_CAP = 140;
+/* 星级压低目标时：40 m 外多出来的人每 tick 最多收掉 4 个，街区真的变空；
+   近场（≤35 m）不参与回收，免得和近场补位互相刷。 */
+const TRIM_MIN_RADIUS = 40;
+const TRIM_PER_TICK = 4;
 
 /* 人体标定（未乘体型缩放）：下巴 / 眼线 / 颅顶 / 肩线。
    自检（_npccheck）用它核对「头高 ≈ 身高 1/7.5」，镜头取景也用同一组数。 */
@@ -792,11 +812,15 @@ export function spawnPed(x, z, opts = {}) {
 
   const role = opts.role || (opts.isCop ? 'cop' : opts.isGuard ? 'guard' : 'civilian');
 
-  /* 平民刷在人行道节点上；守卫 / 警员由任务或警方按指定位置放置 */
+  /* 平民刷在人行道节点上；守卫 / 警员由任务或警方按指定位置放置。
+     近场刷新传 snap:false —— 人行道节点 30 米一格，全吸附会把近环压成几个点。 */
   let node = null;
   if (role === 'civilian') {
     const sp = nearestSidewalkPoint(x, z, 3);
-    if (sp) { x = sp.x; z = sp.z; node = sp.node; }
+    if (sp) {
+      if (opts.snap !== false) { x = sp.x; z = sp.z; }
+      node = sp.node;
+    }
   }
 
   const mesh = makePedMesh(opts.tint, role);
@@ -1753,7 +1777,16 @@ export function updatePeds(dt, ctx) {
       stepSpeed = CROSS_SPEED * (ped.hurry ? 1.6 : ped.crossBoost);
     }
 
-    const cross = stepOnPath(ped, stepSpeed, dt);
+    /* 人还没走到这条过街边的起点（被撞 / 被车挤开）：
+       先走回节点，避免在过街走廊外点亮 crossing。与逃跑分支同一套保护。 */
+    let cross = false;
+    if (ped.pathCross[0] === true && !ped.crossing && !ped.waitingCross && ped.node) {
+      const bdx = ped.node.x - ped.x, bdz = ped.node.z - ped.z;
+      if (bdx * bdx + bdz * bdz > 1.44) moveDirect(ped, ped.node.x, ped.node.z, stepSpeed, dt, 7);
+      else cross = stepOnPath(ped, stepSpeed, dt);
+    } else {
+      cross = stepOnPath(ped, stepSpeed, dt);
+    }
     if (cross) ped.idleTimer = 0;               // 过街途中不闲站
     resolveCollisions(ped, ped.radius);
     avoidVehicles(ped, dt);
@@ -1940,7 +1973,57 @@ export function despawnFarPeds() {
   }
 }
 
-/** 在玩家周围补充行人到目标密度（刷新点吸附到最近的人行道节点） */
+/** 近环候选：必须是人行道带上的点，且不在镜头视锥里（会突兀地刷在眼前） */
+function pickNearSpawnPoint(p) {
+  for (let t = 0; t < NEAR_RING_TRIES; t++) {
+    const a = rng() * Math.PI * 2;
+    /* 半径平方偏置：均匀撒在圆环面积上会让近环空出一个大洞，
+       越靠近 12 米越密，才真能填满玩家眼前的街面。 */
+    const u = rng();
+    const r = NEAR_RING_MIN + (NEAR_RING_MAX - NEAR_RING_MIN) * u * u;
+    const x = p.x + Math.cos(a) * r;
+    const z = p.z + Math.sin(a) * r;
+    if (!isSidewalkPoint(x, z)) continue;
+    if (waitSpotBlocked(x, z)) continue;
+    if (isInViewFrustum(x, z)) continue;
+    return { x, z };
+  }
+  return null;
+}
+
+/** 远环候选：吸附到最近的人行道节点（沿用旧版刷新方式） */
+function pickFarSpawnPoint(p) {
+  for (let t = 0; t < 6; t++) {
+    const a = rng() * Math.PI * 2;
+    const r = randRange(rng, FAR_RING_MIN, FAR_RING_MAX);
+    const sp = nearestSidewalkPoint(p.x + Math.cos(a) * r, p.z + Math.sin(a) * r, 3);
+    if (sp && sp.dist <= 18) return sp;
+  }
+  return null;
+}
+
+/** 在双环里挑一个刷新点并生成；近环找不到就退回远环 */
+function spawnDensityPed(p, preferNear) {
+  let pt = null;
+  let exact = false;
+  if (preferNear || rng() < NEAR_RING_SHARE) {
+    pt = pickNearSpawnPoint(p);
+    exact = !!pt;
+  }
+  if (!pt) pt = pickFarSpawnPoint(p);
+  if (!pt) return false;
+  const ped = spawnPed(pt.x, pt.z, exact ? { snap: false } : undefined);
+  /* 精确落点起步第一步就是过街边：站回路口节点，别在走廊外点亮 crossing */
+  if (exact && ped && ped.pathCross.length && ped.pathCross[0]) {
+    ped.x = ped.node.x;
+    ped.z = ped.node.z;
+    ped.y = terrainHeightAt(ped.x, ped.z);
+    if (ped.mesh) ped.mesh.position.set(ped.x, ped.y, ped.z);
+  }
+  return true;
+}
+
+/** 在玩家周围补充行人到目标密度（近环 60% / 远环 40%，再补近场） */
 export function maintainPedDensity(target = 30) {
   const p = G.player;
   if (!p) return;
@@ -1951,16 +2034,43 @@ export function maintainPedDensity(target = 30) {
   }
   let toSpawn = target - near;
   let attempts = 0;
-  while (toSpawn > 0 && attempts++ < 12) {
-    let pt = null;
-    for (let t = 0; t < 6; t++) {
-      const a = rng() * Math.PI * 2;
-      const r = randRange(rng, 20, 80);
-      const sp = nearestSidewalkPoint(p.x + Math.cos(a) * r, p.z + Math.sin(a) * r, 3);
-      if (sp && sp.dist <= 18) { pt = sp; break; }
-    }
-    if (!pt) continue;
-    spawnPed(pt.x, pt.z);
+  while (toSpawn > 0 && attempts++ < 12 && G.npcs.length < PED_HARD_CAP) {
+    if (!spawnDensityPed(p, false)) continue;
     toSpawn--;
   }
+
+  /* 目标被星级压低时（42 → 24），多出来的人从 40 m 外最远处收掉，街区真的变空。
+     近场不参与回收，避免和下一条的近场补位来回刷。 */
+  if (near > target) {
+    let trim = Math.min(near - target, TRIM_PER_TICK);
+    while (trim-- > 0) {
+      let far = null;
+      let farD2 = TRIM_MIN_RADIUS * TRIM_MIN_RADIUS;
+      for (const ped of G.npcs) {
+        if (ped.dead || ped.isGuard) continue;
+        const dx = ped.x - p.x, dz = ped.z - p.z;
+        const d2 = dx * dx + dz * dz;
+        if (d2 > farD2) { farD2 = d2; far = ped; }
+      }
+      if (!far) break;
+      const i = G.npcs.indexOf(far);
+      if (i >= 0) G.npcs.splice(i, 1);
+      disposePed(far);
+      near--;
+    }
+  }
+
+  /* 近场补位：站在街上时 35 m 内至少 12 人。只补近环，不动远景总量。 */
+  if (p.inVehicle || G.inVehicle) return;
+  let nearField = 0;
+  for (const ped of G.npcs) {
+    if (ped.dead || ped.isGuard) continue;
+    if (Math.hypot(ped.x - p.x, ped.z - p.z) < NEAR_FIELD_RADIUS) nearField++;
+  }
+  let topUp = NEAR_FIELD_TOPUP;
+  while (nearField < NEAR_FIELD_TARGET && topUp-- > 0 && G.npcs.length < PED_HARD_CAP) {
+    if (!spawnDensityPed(p, true)) break;
+    nearField++;
+  }
 }
+

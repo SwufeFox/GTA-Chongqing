@@ -312,10 +312,21 @@ for (const p of peds) {
 const startPos = new Map();
 let crash = null;
 
+/* 与 main.js 同频的人口维护：0.5 s 一次 despawnFarPeds + maintainPedDensity(0★ 目标 42) */
+const PED_PERIOD = 0.5;
+let pedAcc = PED_PERIOD;
+let near12 = 0, near15 = 0, nearTotal = 0;
+
 for (let step = 1; step <= STEPS; step++) {
   G.time += DT;
   try {
     npc.updatePeds(DT);
+    npc.despawnFarPeds();
+    pedAcc += DT;
+    if (pedAcc >= PED_PERIOD) {
+      npc.maintainPedDensity(42);
+      pedAcc = 0;
+    }
 
     /* AI 车流：隔一步按 2×dt 推进（保持车速，减半无头测试成本） */
     if ((step & 1) === 0) {
@@ -371,9 +382,23 @@ for (let step = 1; step <= STEPS; step++) {
     if (u > umbrellaMax) umbrellaMax = u;
   }
 
+  /* 0★ 30 秒（玩家静立）时，脚下 12 / 15 米内到底有几个人 */
+  if (step === 1800) {
+    near12 = 0;
+    near15 = 0;
+    nearTotal = 0;
+    for (const n of G.npcs) {
+      if (!n || n.dead || n.isGuard) continue;
+      nearTotal++;
+      const d = Math.hypot(n.x - player.x, n.z - player.z);
+      if (d < 12) near12++;
+      if (d < 15) near15++;
+    }
+  }
+
   for (let k = 0; k < peds.length; k++) {
     const p = peds[k];
-    if (!p || p.dead) continue;
+    if (!p || p.dead || !p.mesh) continue;
     allSamples++;
     if (onAsphalt(p.x, p.z) && !p.crossing) asphaltSamples++;
     if (insideFootprint(p.x, p.z)) insideBuilding++;
@@ -428,6 +453,8 @@ if (crash) {
 let stuckPeds = 0;
 for (const p of peds) {
   if (!p || p.dead) continue;
+  /* 被 140 上限 / 110 米远裁掉的行人不算「卡住」：对象还在，人已经不在街上 */
+  if (!p.mesh) continue;
   const s = startPos.get(p);
   if (!s) continue;
   /* 在路缘等车是正常行为，不算卡住 */
@@ -462,8 +489,9 @@ const checks = [
   ['kerbWaits', kerbWaits, (v) => v >= 1, ''],
   ['stepIns', stepIns, (v) => v === 0, ''],
   ['bumps', bumps, (v) => v >= 1, ''],
-  ['umbrellas', umbrellaMax, (v) => v > 0 && v <= peds.length, ''],
+  ['umbrellas', umbrellaMax, (v) => v > 0 && v <= G.npcs.length, ''],
   ['umbrellaClear', umbrellaClear, (v) => v === 0, ''],
+  ['nearPeds', near15, (v) => v >= 4, '/15m'],
 ];
 let fail = 0;
 console.log(`\n== npccheck：${spawned} peds / ${guardSpawned} guards / ${carCount} cars / ${SECONDS}s @60Hz ==`);
@@ -474,6 +502,7 @@ for (const [name, value, ok, unit] of checks) {
   console.log(`  ${good ? 'ok  ' : 'FAIL'} ${name.padEnd(18)} ${shown}${unit}`);
 }
 console.log(`  log  hurried            ${hurried}（中签加速过街，只记录不判定）`);
+console.log(`  log  nearField          ${near15} /15m，${near12} /12m，城市 ${nearTotal} 人（0★ 30s，玩家静立）`);
 console.log(`  （samples ${allSamples}，walk ${sidewalkN}，graph nodes ${g ? g.stats.nodes : 0}）`);
 /* 模型自检结果（上面已经量完，这里只并入判定） */
 for (const [name, ok, extra] of meshChecks) {

@@ -4,7 +4,7 @@
    ============================================================ */
 
 import {
-  MAP_W, MAP_H, CELL, CELL_LAND, CELL_BRIDGE,
+  MAP_W, MAP_H, CELL, CELL_WATER, CELL_LAND, CELL_BRIDGE,
   buildMap, cellToWorld, worldToCell,
 } from './mapdata.js';
 import { ASPHALT_HALF, ASPHALT_LIFT, WALK_LIFT } from './world/streets.js';
@@ -67,20 +67,20 @@ export { cellToWorld, worldToCell };
 
 /** 该格是否可行驶（陆地或桥面） */
 export function isDrivable(cx, cy) {
-  if (cx < 0 || cy < 0 || cx >= MAP_W || cy >= MAP_H) return false;
+  if (!G.map || cx < 0 || cy < 0 || cx >= MAP_W || cy >= MAP_H) return false;
   const v = G.map.cells[cy * MAP_W + cx];
   return v === CELL_LAND || v === CELL_BRIDGE;
 }
 
 /** 该格是否为道路 */
 export function isRoad(cx, cy) {
-  if (cx < 0 || cy < 0 || cx >= MAP_W || cy >= MAP_H) return false;
+  if (!G.map || cx < 0 || cy < 0 || cx >= MAP_W || cy >= MAP_H) return false;
   return G.map.road[cy * MAP_W + cx] === 1;
 }
 
 /** 该格是否临水（用于海岸判定 / 禁止驶入深水） */
 export function isWater(cx, cy) {
-  if (cx < 0 || cy < 0 || cx >= MAP_W || cy >= MAP_H) return true;
+  if (!G.map || cx < 0 || cy < 0 || cx >= MAP_W || cy >= MAP_H) return true;
   return G.map.cells[cy * MAP_W + cx] === 0;
 }
 
@@ -96,12 +96,111 @@ export function groundHeight(cx, cy) {
 /** 地形细分：city.js 的 groundPatch 每格 2×2 子格（TERRAIN_SUBDIV，两边必须一致） */
 const TERRAIN_SUBDIV = 2;
 
-/** 双线性采样（格中心高度场），u/v 为格内归一化坐标 */
+function cellKind(cx, cy) {
+  if (!G.map || cx < 0 || cy < 0 || cx >= MAP_W || cy >= MAP_H) return -1;
+  return G.map.cells[cy * MAP_W + cx];
+}
+
+/**
+ * 查询点所属的格。高度场按西南角存，floor 就是这个格。
+ * 水或越界与桥的共享边归桥；桥与陆地的共享边归陆，避免陆格边上用桥的挤出高度。
+ */
+function owningCell(fx, fz) {
+  let cx = Math.floor(fx), cz = Math.floor(fz);
+  const k = cellKind(cx, cz);
+  // 水或越界：共享边归桥。对角也归桥，但两侧有陆地时不抢（否则陆格三角面会翘 4 m）。
+  if (k === CELL_WATER || k < 0) {
+    const bx = Math.floor(fx - 1e-6), bz = Math.floor(fz - 1e-6);
+    if (cellKind(bx, bz) === CELL_BRIDGE) {
+      if (bx === cx || bz === cz) return [bx, bz];
+      if (cellKind(bx, cz) !== CELL_LAND && cellKind(cx, bz) !== CELL_LAND) return [bx, bz];
+    }
+  }
+  // 已经落在桥上，但沿一条边回退是陆地：共享边归陆，别用桥的挤出高度。
+  if (k === CELL_BRIDGE) {
+    const bx = Math.floor(fx - 1e-6), bz = Math.floor(fz - 1e-6);
+    if ((bx === cx || bz === cz) && (bx !== cx || bz !== cz) && cellKind(bx, bz) === CELL_LAND) return [bx, bz];
+  }
+  return [cx, cz];
+}
+
+/**
+ * 双线性的一个角。查询格不是桥时与 groundHeight 相同（越界 0）。
+ * 查询格是桥时，朝水的那一轴是横断面：这一侧的角点抄桥上同一条纵向边
+ * （跨向沿 z 抄查询列、沿 x 抄查询行）在同一站的高度，不用 0，也不把整侧
+ * 收成查询格自己的高度（那样纵坡会被抹平）。纵坡留在跨向那一轴上。
+ */
+function cornerH(sx, sz, qx, qz) {
+  if (cellKind(qx, qz) !== CELL_BRIDGE) {
+    if (!G.map || sx < 0 || sz < 0 || sx >= MAP_W || sz >= MAP_H) return 0;
+    return G.map.height[sz * MAP_W + sx] ?? 0;
+  }
+  const alongX = spanAlongX(qx, qz);
+  const waterOnX = cellKind(qx - 1, qz) === CELL_WATER || cellKind(qx - 1, qz) === -1
+    || cellKind(qx + 1, qz) === CELL_WATER || cellKind(qx + 1, qz) === -1;
+  const waterOnZ = cellKind(qx, qz - 1) === CELL_WATER || cellKind(qx, qz - 1) === -1
+    || cellKind(qx, qz + 1) === CELL_WATER || cellKind(qx, qz + 1) === -1;
+  const sk = cellKind(sx, sz);
+  if (!alongX && waterOnX && sx !== qx) {
+    const col = cellKind(qx, sz);
+    if (col === CELL_BRIDGE || col === CELL_LAND) return G.map.height[sz * MAP_W + qx] ?? 0;
+    if (sk === CELL_WATER || sk === -1) return G.map.height[qz * MAP_W + qx] ?? 0;
+  }
+  if (alongX && waterOnZ && sz !== qz) {
+    const row = cellKind(sx, qz);
+    if (row === CELL_BRIDGE || row === CELL_LAND) return G.map.height[qz * MAP_W + sx] ?? 0;
+    if (sk === CELL_WATER || sk === -1) return G.map.height[qz * MAP_W + qx] ?? 0;
+  }
+  if (sk !== CELL_WATER && sk !== -1) {
+    // 北侧是水、东北角却落在另一格桥上：抄东侧同一条纵向边的桥/陆高度，不把坡拉进水里。
+    if (sx === qx + 1 && sz === qz + 1
+      && (cellKind(qx, qz + 1) === CELL_WATER || cellKind(qx, qz + 1) === -1)) {
+      const row = cellKind(sx, qz);
+      if (row === CELL_BRIDGE || row === CELL_LAND) return G.map.height[qz * MAP_W + sx] ?? 0;
+    }
+    return G.map.height[sz * MAP_W + sx] ?? 0;
+  }
+  if (sx !== qx) {
+    const ak = cellKind(qx, sz);
+    if (ak === CELL_BRIDGE || ak === CELL_LAND) return G.map.height[sz * MAP_W + qx] ?? 0;
+  }
+  if (sz !== qz) {
+    const bk = cellKind(sx, qz);
+    if (bk === CELL_BRIDGE || bk === CELL_LAND) return G.map.height[qz * MAP_W + sx] ?? 0;
+  }
+  return G.map.height[qz * MAP_W + qx] ?? 0;
+}
+
+/** 跨向沿 x 为真。有水的轴是横断面；两轴都有水或都没有时，桥邻居多的一侧是跨向，再平手取高度差更大的一侧。 */
+function spanAlongX(qx, qz) {
+  const w = (x, z) => {
+    const k = cellKind(x, z);
+    return k === CELL_WATER || k === -1;
+  };
+  const wX = w(qx - 1, qz) || w(qx + 1, qz);
+  const wZ = w(qx, qz - 1) || w(qx, qz + 1);
+  if (wZ && !wX) return true;
+  if (wX && !wZ) return false;
+  const link = (x, z) => cellKind(x, z) === CELL_BRIDGE ? 1 : 0;
+  const xL = link(qx - 1, qz) + link(qx + 1, qz);
+  const zL = link(qx, qz - 1) + link(qx, qz + 1);
+  if (xL !== zL) return xL > zL;
+  const step = (x, z) => {
+    const k = cellKind(x, z);
+    if (k !== CELL_BRIDGE && k !== CELL_LAND) return 0;
+    return Math.abs((G.map.height[z * MAP_W + x] ?? 0) - (G.map.height[qz * MAP_W + qx] ?? 0));
+  };
+  const dx = Math.max(step(qx + 1, qz), step(qx - 1, qz));
+  const dz = Math.max(step(qx, qz + 1), step(qx, qz - 1));
+  return dx >= dz;
+}
+
+/** 双线性采样。高度场存的是格的西南角，u/v 为该格内的归一化坐标。 */
 function bilinearCell(cx, cz, u, v) {
-  const h00 = groundHeight(cx, cz);
-  const h10 = groundHeight(cx + 1, cz);
-  const h01 = groundHeight(cx, cz + 1);
-  const h11 = groundHeight(cx + 1, cz + 1);
+  const h00 = cornerH(cx, cz, cx, cz);
+  const h10 = cornerH(cx + 1, cz, cx, cz);
+  const h01 = cornerH(cx, cz + 1, cx, cz);
+  const h11 = cornerH(cx + 1, cz + 1, cx, cz);
   const a = h00 + (h10 - h00) * u;
   const b = h01 + (h11 - h01) * u;
   return a + (b - a) * v;
@@ -121,8 +220,10 @@ export function terrainHeightAt(x, z) {
   if (!G.map) return 0;
   const fx = x / CELL + MAP_W / 2;
   const fz = z / CELL + MAP_H / 2;
-  const cx = Math.floor(fx), cz = Math.floor(fz);
-  const u = fx - cx, v = fz - cz;
+  const [cx, cz] = owningCell(fx, fz);
+  // 共享边被归到西/南侧的桥格时，fx-cx 略大于 1，夹回 1，避免 u=0 算进水格。
+  const u = Math.min(1, Math.max(0, fx - cx));
+  const v = Math.min(1, Math.max(0, fz - cz));
   const N = TERRAIN_SUBDIV;
   const gx = u * N, gz = v * N;
   const si = Math.min(N - 1, Math.max(0, Math.floor(gx)));

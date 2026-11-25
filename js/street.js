@@ -10,9 +10,11 @@
 import * as THREE from '../vendor/three.module.js';
 import { G, resolveCollisions, worldToCell, isDrivable, terrainHeightAt } from './state.js';
 import { clamp, randRange, randInt, pick, makeRng } from './core.js';
+import { circleVsOBB } from './physics.js';
 import { reportCrime } from './wanted.js';
 import { spawnPed, spawnPedCar, flinchPedsAround } from './npc.js';
 import { damageNpc } from './combat.js';
+import { actorWorldPos, canTakePickup } from './pickups.js';
 
 const rng = makeRng(4711);
 
@@ -97,7 +99,7 @@ export function dropCash(x, z, value) {
   mesh.position.set(x, y, z);
   G.scene.add(mesh);
 
-  const item = { mesh, x, z, value, taken: false, life: 45 };
+  const item = { mesh, x, z, y, value, taken: false, life: 45 };
   G.pickups.push(item);
   return item;
 }
@@ -139,10 +141,9 @@ export function updateStreetCash(dt) {
       G.pickups.splice(i, 1);
       continue;
     }
-    // 玩家（步行或开车）靠近即拾取
-    const d = Math.hypot(p.x - it.x, p.z - it.z);
+    const a = actorWorldPos(p);
     const reach = p.inVehicle ? 4.5 : 2.2;
-    if (d < reach) {
+    if (canTakePickup(a.y, it, a.x, a.z, reach)) {
       G.money += it.value;
       G.audio?.sfx('pickup');
       G.scene.remove(it.mesh);
@@ -173,11 +174,14 @@ export function checkPedImpacts() {
   if (!car) return;
   const sp = Math.abs(car.speed);
   if (sp < 2.2) return;
+  const hw = car.spec.len * 0.5, hd = car.spec.wid * 0.5;
   for (const npc of G.npcs) {
     if (npc.dead) continue;
-    const d = Math.hypot(npc.x - car.x, npc.z - car.z);
-    if (d > car.radius + 1.4) continue;
     if (npc.hitBy === car) continue;      // 同一辆车只撞一次
+    /* 用车体 OBB 判定：旧写法的 car.radius + 1.4 是半径 3 米的圆，
+       会把车侧 2 米外、其实没碰到车的行人整片撞飞。 */
+    if (!circleVsOBB(npc.x, npc.z, npc.radius, car.x, car.z, hw, hd, car.angle)) continue;
+    if (Math.abs((npc.y ?? 0) - (car.y ?? 0)) > 2.2) continue;   // 桥上下不算
     npc.hitBy = car;
     const dir = Math.atan2(npc.z - car.z, npc.x - car.x);
     const fly = clamp(sp * 0.9, 4.5, 14);
@@ -264,8 +268,14 @@ export function findStealableVehicle(player, vehicles) {
   return best;
 }
 
-/** 玩家实际进入指定车辆（在平跑动画结束或立即抢车时调用） */
-export function boardVehicle(player, best) {
+/**
+ * 玩家实际进入指定车辆（在平跑动画结束或立即抢车时调用）。
+ * @param {object} player
+ * @param {object} best  目标载具
+ * @param {{silent?:boolean}} [opts] silent：剧情/检查点恢复用 —— 不报案、不弹地名横幅
+ *（引擎声与电台照常），避免恢复载具时被路人目击而误上星。
+ */
+export function boardVehicle(player, best, opts = {}) {
   if (!best || best.destroyed || best.driver === 'player') return false;
 
   // 车上有人：先把人赶下去（只有原本真有司机才赶）
@@ -277,6 +287,10 @@ export function boardVehicle(player, best) {
 
   best.driver = 'player';
   best.parked = false;          // 抢来的路边车不再算「停放」，交给常规载具物理
+  best.ctrlMode = 'auto';       // 路障/追捕车被抢后恢复玩家操控
+  best.roadblock = false;
+  best.crewOut = false;
+  best.escortDest = null;
   best.occupants = 0;           // 现在车里只剩玩家
   best.speed *= 0.35;           // 抢车门一脚刹住，别直接继承 AI 全速飞出去
   best.vx *= 0.35;
@@ -286,9 +300,11 @@ export function boardVehicle(player, best) {
   player.obj.visible = false;
   G.audio?.sfx('engine_start');
   G.audio?.startRadio(G.radioIndex);
-  G.showPlace?.(best.spec?.label || '车辆', 'car');
-  // 抢车会被车主和路人看见（GTA：有人报警就上星）
-  reportCrime('carSteal', best.x, best.z);
+  if (!opts.silent) {
+    G.showPlace?.(best.spec?.label || '车辆', 'car');
+    // 抢车会被车主和路人看见（GTA：有人报警就上星）
+    reportCrime('carSteal', best.x, best.z);
+  }
   if (best.type === 'ambulance' && !best.medClaimed) {
     best.medClaimed = true;
     player.health = Math.min(100, player.health + 25);

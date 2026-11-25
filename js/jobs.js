@@ -7,12 +7,14 @@
    ============================================================ */
 
 import * as THREE from '../vendor/three.module.js';
-import { G, cellToWorld, worldToCell, terrainHeightAt, isDrivable } from './state.js';
-import { Input, clamp, damp, randRange, randInt, pick, makeRng } from './core.js';
+import { G, cellToWorld, worldToCell, terrainHeightAt } from './state.js';
+import { MAP_W, MAP_H, CELL_LAND, CELL_BRIDGE } from './mapdata.js';
+import { Input, clamp, randRange, pick, makeRng } from './core.js';
 import { createVehicle, removeVehicle } from './vehicles.js';
-import { spawnPed } from './npc.js';
+import { spawnPed, disposePed } from './npc.js';
+import { setWeapon } from './player.js';
 import * as Wanted from './wanted.js';
-import { SHOP_POINTS } from './economy.js';
+import { SHOP_POINTS, AMMO_CEIL } from './economy.js';
 
 
 const rng = makeRng(90210);
@@ -86,6 +88,8 @@ let diamondMatRed = null;
 let diamondMatCyan = null;
 /** 副业标记 */
 const activityMarkers = [];
+/** 横冲直撞光圈：结束/离开后要重新走进才再次触发（防止原地无限重开） */
+let rampageArmed = true;
 /** 枪店标记（青色，按 E 开面板） */
 const shopMarkers = [];
 
@@ -189,9 +193,40 @@ function syncTargetIndicators(t) {
    初始化
    ============================================================ */
 
+/** 构建街头浮枪的立体武器剪影（替代占位绿方块） */
+function makePickupGunModel(kind) {
+  const grp = new THREE.Group();
+  const bodyMat = new THREE.MeshBasicMaterial({ color: 0x9dff6b, transparent: true, opacity: 0.92, toneMapped: false });
+  const accentMat = new THREE.MeshBasicMaterial({ color: 0x3df0ff, transparent: true, opacity: 0.95, toneMapped: false });
+  const add = (w, h, d, x, y, z, mat = bodyMat, rx = 0) => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+    m.position.set(x, y, z);
+    if (rx) m.rotation.x = rx;
+    grp.add(m);
+  };
+  if (kind === 'pistol') {
+    add(0.08, 0.08, 0.42, 0, 0.04, 0.04);
+    add(0.06, 0.18, 0.09, 0, -0.07, -0.09, bodyMat, 0.24);
+    add(0.03, 0.03, 0.08, 0, 0.10, 0.18, accentMat);
+  } else if (kind === 'shotgun') {
+    add(0.09, 0.10, 0.92, 0, 0.03, 0.06);
+    add(0.08, 0.06, 0.34, 0, -0.04, 0.16, accentMat);
+    add(0.07, 0.14, 0.32, 0, -0.04, -0.36, bodyMat, 0.18);
+  } else {
+    // smg / rifle / sniper
+    const len = kind === 'sniper' ? 1.05 : kind === 'rifle' ? 0.88 : 0.66;
+    add(0.09, 0.11, len, 0, 0.03, 0.04);
+    add(0.05, 0.24, 0.08, 0, -0.11, 0.06, accentMat, -0.20);
+    add(0.06, 0.16, 0.08, 0, -0.09, -0.14, bodyMat, 0.22);
+    add(0.05, 0.05, 0.14, 0, 0.11, 0.02, accentMat);
+  }
+  return grp;
+}
+
 export function initJobs(scene) {
   markerGroup = new THREE.Group();
   scene.add(markerGroup);
+  rampageArmed = true;
 
   missionMarker = makeMarker(0xffd23d, 2.4, 6);
   missionMarker.visible = false;
@@ -223,15 +258,11 @@ export function initJobs(scene) {
     shopMarkers.push(m);
   }
 
-  // 街上的武器点（GTA 的浮枪）
+  // 街上的武器点（GTA 的 3D 浮枪）
   for (const wsp of WEAPON_SPAWNS) {
     const w = cellToWorld(wsp.cx, wsp.cy);
     const g = new THREE.Group();
-    const boxGeo = new THREE.BoxGeometry(0.5, 0.5, 0.5);
-    const boxMat = new THREE.MeshBasicMaterial({
-      color: 0x9dff6b, transparent: true, opacity: 0.85, toneMapped: false,
-    });
-    const box = new THREE.Mesh(boxGeo, boxMat);
+    const box = makePickupGunModel(wsp.weapon);
     box.position.y = 0.9;
     g.add(box);
 
@@ -244,6 +275,16 @@ export function initJobs(scene) {
     ring.rotation.x = -Math.PI / 2;
     ring.position.y = 0.08;
     g.add(ring);
+
+    const innerGeo = new THREE.RingGeometry(0.65, 0.85, 20);
+    const innerMat = new THREE.MeshBasicMaterial({
+      color: 0x3df0ff, transparent: true, opacity: 0.52,
+      side: THREE.DoubleSide, depthWrite: false, toneMapped: false,
+    });
+    const inner = new THREE.Mesh(innerGeo, innerMat);
+    inner.rotation.x = -Math.PI / 2;
+    inner.position.y = 0.09;
+    g.add(inner);
 
     placeMarker(g, w.x, w.z);
     g.userData = { box, ring };
@@ -266,23 +307,22 @@ const WEAPON_SPAWNS = [
 ];
 
 /**
- * 把世界坐标吸附到最近的道路格中心。
+ * 把世界坐标吸附到最近可行驶格（陆地或桥面）的中心。
  * 任务车生成在楼里会被撞毁 / 卡住。
  */
 export function snapToRoad(x, z) {
   const map = G.map;
   if (!map) return { x, z };
-  const W = 120;
-  const cx = Math.floor(x / 30 + 60);
-  const cy = Math.floor(z / 30 + 45);
+  const c = worldToCell(x, z);
   let best = null, bd = 1e9;
   for (let r = 0; r <= 6; r++) {
     for (let dy = -r; dy <= r; dy++) {
       for (let dx = -r; dx <= r; dx++) {
-        const nx = cx + dx, ny = cy + dy;
-        if (nx < 0 || ny < 0 || nx >= W || ny >= 90) continue;
-        const i = ny * W + nx;
-        if (map.cells[i] === 1 && map.road[i]) {
+        const nx = c.cx + dx, ny = c.cy + dy;
+        if (nx < 0 || ny < 0 || nx >= MAP_W || ny >= MAP_H) continue;
+        const i = ny * MAP_W + nx;
+        const cell = map.cells[i];
+        if ((cell === CELL_LAND || cell === CELL_BRIDGE) && map.road[i]) {
           const d = dx * dx + dy * dy;
           if (d < bd) { bd = d; best = { x: nx, z: ny }; }
         }
@@ -291,10 +331,35 @@ export function snapToRoad(x, z) {
     if (best) break;
   }
   if (!best) return { x, z };
-  return {
-    x: (best.x + 0.5) * 30 - 1800,
-    z: (best.z + 0.5) * 30 - 1350,
-  };
+  return cellToWorld(best.x, best.z);
+}
+
+/**
+ * 该点是否不在任何建筑 / 道具盒里（留 0.5 米余量）。
+ * 任务守卫按坐标直接生成，落进楼里就既看不到也打不死 → 目标永远完不成。
+ */
+function clearOfWalls(x, z, pad = 0.5) {
+  if (!G.colliders) return true;
+  for (const b of G.colliders.query(x, z, pad)) {
+    if ((b.h ?? 0) <= 1.5) continue;          // 低矮道具不算「楼」
+    if (x > b.x - b.hw - pad && x < b.x + b.hw + pad &&
+        z > b.z - b.hd - pad && z < b.z + b.hd + pad) return false;
+  }
+  return true;
+}
+
+/** 守卫落点：原位 → 同心环找空地 → 退回最近路面 */
+function guardSpawnSpot(x, z) {
+  if (clearOfWalls(x, z)) return { x, z };
+  for (let ring = 3; ring <= 15; ring += 3) {
+    for (let i = 0; i < 8; i++) {
+      const ang = (i / 8) * Math.PI * 2 + ring * 0.13;
+      const nx = x + Math.cos(ang) * ring;
+      const nz = z + Math.sin(ang) * ring;
+      if (clearOfWalls(nx, nz)) return { x: nx, z: nz };
+    }
+  }
+  return snapToRoad(x, z);
 }
 
 /* ============================================================
@@ -327,6 +392,8 @@ export function clearMissionMarker() {
  */
 export function startActivity(kind) {
   if (G.activity && !G.activity.done) return false;
+  // 主线目标进行中不接副业：两套标记 / 计时 / 黑屏状态会互相打架
+  if (G.currentObjective) { showToast('主线优先', '先做完这一单'); return false; }
 
   if (kind === 'taxi') return startTaxi();
   if (kind === 'vigilante') return startVigilante();
@@ -334,20 +401,38 @@ export function startActivity(kind) {
   return false;
 }
 
+/** 释放副业光柱的几何体 / 材质（每次开张都会新建一组） */
+function disposeMarker(m) {
+  if (!m) return;
+  m.parent?.remove(m);
+  m.traverse?.((o) => {
+    if (!o.isMesh) return;
+    o.geometry?.dispose();
+    const mats = Array.isArray(o.material) ? o.material : [o.material];
+    for (const mat of mats) mat?.dispose();
+  });
+  m.visible = false;
+}
+
 export function stopActivity(reason = '') {
   const a = G.activity;
   if (!a) return;
   if (a.marker) {
     a.marker.visible = false;
-    a.marker.parent?.remove(a.marker);
+    disposeMarker(a.marker);
   }
-  if (a.targetVeh) {
+  // 玩家可能抢了副业目标车：不能连人带车一起删除
+  if (a.targetVeh && a.targetVeh !== G.player?.inVehicle) {
     removeVehicle(a.targetVeh);
   }
   G.activity = null;
   G.activityText = '';
-  G.blackout = false;
-  G.markers = [];
+  G.rampageKills = 0;
+  // 主线目标自己的标记 / 停电由 clearObjective / beginObjective 管理
+  if (!G.currentObjective) {
+    G.markers = [];
+    G.blackout = false;
+  }
   if (reason) showToast(reason.title, reason.sub);
 }
 
@@ -467,6 +552,7 @@ function nextVigilanteWave() {
 
 function startRampage() {
   const p = G.player;
+  if (!p) return false;
   const need = 12;
   const limit = 45;
   G.activity = {
@@ -480,17 +566,15 @@ function startRampage() {
   };
   G.rampageKills = 0;
   // 给一把枪和子弹，不然没法打
-  if (G.ammo.smg < 80) G.ammo.smg = 180;
-  if (G.player.weapon === 'fists' || G.player.weapon === 'pistol') {
-    import('./player.js').then((m) => {
-      m.setWeapon(G.player, 'smg');
-      showToast('拿到冲锋枪', '横冲直撞开始');
-    });
+  if ((G.ammo.smg || 0) < 80) G.ammo.smg = Math.min(AMMO_CEIL.smg, 180);
+  if (p.weapon === 'fists' || p.weapon === 'pistol') {
+    setWeapon(p, 'smg');
+    showToast('拿到冲锋枪', '横冲直撞开始');
+  } else {
+    showToast('横冲直撞', `${limit} 秒内放倒 ${need} 个`);
   }
   // 街头屠杀：直接抬到 1★（满街开枪本身就是报案，不依赖某个目击者）
-  const rp = G.player;
-  if (rp) Wanted.raiseStars(1, rp.x, rp.z);
-  showToast('横冲直撞', `${limit} 秒内放倒 ${need} 个`);
+  Wanted.raiseStars(1, p.x, p.z);
   return true;
 }
 
@@ -543,10 +627,13 @@ export function updateJobs(dt) {
       const d = Math.hypot(px - m.position.x, pz - m.position.z);
       const kind = m.userData.kind;
 
-      // 横冲直撞：走进去就开始
+      // 横冲直撞：走进去就开始（结束时要先离开光圈，避免原地无限重开）
       if (kind === 'rampage' && d < 4.0) {
-        startActivity('rampage');
-        return;
+        if (rampageArmed && !G.currentObjective) {
+          rampageArmed = false;
+          startActivity('rampage');
+          return;
+        }
       }
 
       if (d < 11 && (G.time - (G.activityHintAt || 0)) > 6) {
@@ -557,6 +644,10 @@ export function updateJobs(dt) {
         showToast(label, how);
       }
     }
+  } else {
+    // 副业进行中：离横冲直撞光圈足够远才重新武装
+    const m = activityMarkers.find((x) => x.userData.kind === 'rampage');
+    if (m && Math.hypot(p.x - m.position.x, p.z - m.position.z) > 9) rampageArmed = true;
   }
 
   // 枪店：走近给一次提示（进门交互在 economy.js）
@@ -572,16 +663,8 @@ export function updateJobs(dt) {
     }
   }
 
-  // 横冲直撞的击杀计数：统计新增的死亡行人
-  if (G.activity?.kind === 'rampage') {
-    const dead = G.npcs.filter((n) => n.dead).length;
-    const prev = G.lastDeadCount ?? dead;
-    if (dead > prev) G.rampageKills = (G.rampageKills || 0) + (dead - prev);
-    G.lastDeadCount = dead;
-  } else {
-    G.lastDeadCount = G.npcs.filter((n) => n.dead).length;
-    G.rampageKills = 0;
-  }
+  // 横冲直撞的击杀计数：由 G.onNpcKilled（main.js）通知，避免统计「尸体淡化」造成漏计
+  if (G.activity?.kind !== 'rampage') G.rampageKills = 0;
 
   // 武器点
   for (const wsp of WEAPON_SPAWNS) {
@@ -597,8 +680,8 @@ export function updateJobs(dt) {
     if (d < 2.2) {
       wsp.mesh.visible = false;
       wsp.cooldown = 35;
-      G.ammo[wsp.weapon] = Math.min(300, (G.ammo[wsp.weapon] || 0) + wsp.ammo);
-      import('./player.js').then((m) => m.setWeapon(G.player, wsp.weapon));
+      G.ammo[wsp.weapon] = Math.min(AMMO_CEIL[wsp.weapon] ?? 300, (G.ammo[wsp.weapon] || 0) + wsp.ammo);
+      setWeapon(G.player, wsp.weapon);
       G.audio?.sfx('pickup');
       showToast('捡到枪', `${wsp.weapon.toUpperCase()} +${wsp.ammo}`);
     }
@@ -685,16 +768,41 @@ let missionEscort = null;   // 护送目标
 let missionTargets = [];    // destroyVeh 的多辆目标车
 let waveState = null;
 
+/** 释放上一目标的任务车（玩家正开着的那辆不删） */
+function releaseMissionActors() {
+  const mine = G.player?.inVehicle;
+  if (missionVeh && missionVeh !== mine) removeVehicle(missionVeh);
+  if (missionEscort && missionEscort !== mine) removeVehicle(missionEscort);
+  for (const v of missionTargets) {
+    if (v && v !== mine && v.driver !== 'player') removeVehicle(v);
+  }
+  missionVeh = null;
+  missionEscort = null;
+  missionTargets = [];
+}
+
+/** 清掉任务守卫（尸体 / 没打死的都算） */
+function clearMissionGuards() {
+  if (!G.npcs) return;
+  for (let i = G.npcs.length - 1; i >= 0; i--) {
+    const n = G.npcs[i];
+    if (n.isGuard && !n.isCop) {
+      disposePed(n);
+      G.npcs.splice(i, 1);
+    }
+  }
+}
+
 /**
  * 开始一个目标
  * @returns 目标状态
  */
 export function beginObjective(obj) {
+  // 上一目标留下的车 / 守卫 / 指示器不能带进新目标
+  releaseMissionActors();
+  clearMissionGuards();
   clearObjectiveVisuals();
   ensureObjectiveVisuals();
-  missionVeh = null;
-  missionEscort = null;
-  missionTargets = [];
   waveState = null;
   const w = cellToWorld(obj.cx, obj.cy);
   G.blackout = !!obj.blackout;
@@ -857,7 +965,9 @@ export function beginObjective(obj) {
       for (let i = 0; i < (obj.count ?? 3); i++) {
         const a = rng2() * Math.PI * 2;
         const r = 3 + rng2() * 7;
-        const npc = spawnPed(w.x + Math.cos(a) * r, w.z + Math.sin(a) * r, { role: 'guard' });
+        // 坐标可能落在楼体里（实测 ch1 / ch5 都有）：挪到最近的空地再生成
+        const spot = guardSpawnSpot(w.x + Math.cos(a) * r, w.z + Math.sin(a) * r);
+        const npc = spawnPed(spot.x, spot.z, { role: 'guard' });
         if (!npc) continue;
         npc.isGuard = true;
         npc.hp = 55;
@@ -885,7 +995,8 @@ function spawnWave() {
   for (let i = 0; i < n; i++) {
     const a = rng() * Math.PI * 2;
     const r = randRange(rng, 16, 30);
-    const npc = spawnPed(waveState.center.x + Math.cos(a) * r, waveState.center.z + Math.sin(a) * r, { role: 'guard' });
+    const spot = guardSpawnSpot(waveState.center.x + Math.cos(a) * r, waveState.center.z + Math.sin(a) * r);
+    const npc = spawnPed(spot.x, spot.z, { role: 'guard' });
     if (!npc) continue;
     npc.isGuard = true;
     npc.hp = 50;
@@ -1085,7 +1196,7 @@ export function updateObjective(st, dt) {
 
     case 'survive': {
       // 撑时间的中途死了 / 目标丢了，同样算失败
-      if (obj.failWhenDead && (p.dead || p.health <= 0)) {
+      if (obj.failWhenDead && (!p.alive || p.health <= 0)) {
         G.lastFailReason = obj.failReason || '没能撑住';
         return 'fail';
       }
@@ -1211,24 +1322,9 @@ export function nearbyActivity() {
 
 /** 清理任务目标（切章/失败时） */
 export function clearObjective() {
-  if (missionVeh) removeVehicle(missionVeh);
-  if (missionEscort) removeVehicle(missionEscort);
-  for (const v of missionTargets) {
-    if (v && v.driver !== 'player') removeVehicle(v);
-  }
-  if (G.npcs) {
-    for (let i = G.npcs.length - 1; i >= 0; i--) {
-      const n = G.npcs[i];
-      if (n.isGuard && !n.isCop) {
-        if (n.mesh && n.mesh.parent) n.mesh.parent.remove(n.mesh);
-        G.npcs.splice(i, 1);
-      }
-    }
-  }
+  releaseMissionActors();
+  clearMissionGuards();
   clearObjectiveVisuals();
-  missionVeh = null;
-  missionEscort = null;
-  missionTargets = [];
   waveState = null;
   G.blackout = false;
   G.markers = [];

@@ -6,13 +6,12 @@
 
 import * as THREE from '../vendor/three.module.js';
 import { G } from './state.js';
-import { damp } from './core.js';
+import { makeRng } from './core.js';
 import { rainAmount, fogMul } from './world/weather.js';
 
 let fogGroup = null;
 let fogLayers = [];
 let fogTex = null;
-let fogBaseY = 0;
 
 /** 生成一张柔和的雾团贴图（程序化 canvas） */
 function makeFogTexture() {
@@ -22,13 +21,14 @@ function makeFogTexture() {
   const ctx = c.getContext('2d');
   const img = ctx.createImageData(S, S);
 
-  // 若干个随机软斑叠加
+  // 若干个随机软斑叠加（固定种子：雾团形状每次加载都一样，便于截图复现）
+  const blobRng = makeRng(0x5f0c);
   const blobs = [];
   for (let i = 0; i < 26; i++) {
     blobs.push({
-      x: Math.random() * S,
-      y: Math.random() * S,
-      r: 30 + Math.random() * 70,
+      x: blobRng() * S,
+      y: blobRng() * S,
+      r: 30 + blobRng() * 70,
     });
   }
 
@@ -115,12 +115,13 @@ const RAIN_FRAG = /* glsl */`
  * 每根雨丝 = 两个顶点（起点 + 沿斜向的尖端偏移，存在 aTip 里）。
  */
 function initRain(scene) {
+  const rainRng = makeRng(0x7a17);
   const seeds = new Float32Array(RAIN_COUNT * 2 * 3);
   const tips = new Float32Array(RAIN_COUNT * 2 * 3);
   for (let i = 0; i < RAIN_COUNT; i++) {
-    const x = (Math.random() - 0.5) * RAIN_W;
-    const y = Math.random() * RAIN_H;
-    const z = (Math.random() - 0.5) * RAIN_D;
+    const x = (rainRng() - 0.5) * RAIN_W;
+    const y = rainRng() * RAIN_H;
+    const z = (rainRng() - 0.5) * RAIN_D;
     for (let k = 0; k < 2; k++) {
       const o = (i * 2 + k) * 3;
       seeds[o] = x; seeds[o + 1] = y; seeds[o + 2] = z;
@@ -156,7 +157,202 @@ function initRain(scene) {
   scene.add(rainLines);
 }
 
+/* ============================================================
+   云层 — 一张程序化贴图 + 8 个 Sprite
+   y 用绝对海拔（450–770 m），只有 x/z 跟随玩家：
+   上下坡时云不会贴脸。
+   ============================================================ */
+
+const CLOUD_TEX_SIZE = 256;
+const CLOUD_COUNT = 8;
+const CLOUD_LOW_COUNT = 4;
+
+/* 月亮方向（与天空穹顶一致）。云在生成时避开这个方向 25°，
+   避免高不透明度的云糊住月核。 */
+const MOON_DIR = new THREE.Vector3(0.42, 0.72, 0.55).normalize();
+const CLOUD_MOON_MIN_DOT = Math.cos((25 * Math.PI) / 180);
+
+let cloudGroup = null;
+let cloudTex = null;
+let clouds = [];
+let cloudVisCount = CLOUD_COUNT;
+
+/** 云团贴图：10–14 个椭圆软斑叠加，四周强制透明（不会出现硬边方块） */
+function makeCloudTexture() {
+  const S = CLOUD_TEX_SIZE;
+  const c = document.createElement('canvas');
+  c.width = c.height = S;
+  const ctx = c.getContext('2d');
+  const rng = makeRng(0x5c10d);
+
+  const blobs = 10 + Math.floor(rng() * 5); // 10–14
+  for (let i = 0; i < blobs; i++) {
+    const x = S * (0.24 + rng() * 0.52);
+    const y = S * (0.32 + rng() * 0.36);
+    const rx = S * (0.10 + rng() * 0.14);
+    const ry = rx * (0.55 + rng() * 0.45);
+    const a = 0.82 + rng() * 0.14; // peak alpha 0.82–0.96
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(1, ry / rx);
+    const g = ctx.createRadialGradient(0, 0, 0, 0, 0, rx);
+    g.addColorStop(0, `rgba(255,255,255,${a.toFixed(3)})`);
+    g.addColorStop(0.55, 'rgba(255,255,255,0.72)');
+    g.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(0, 0, rx, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  /* 边缘遮罩：贴图边界处 alpha 归零，sprite 不会露出方形硬边。 */
+  const mask = ctx.createRadialGradient(S / 2, S / 2, S * 0.08, S / 2, S / 2, S * 0.5);
+  mask.addColorStop(0, 'rgba(255,255,255,1)');
+  mask.addColorStop(0.7, 'rgba(255,255,255,0.7)');
+  mask.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.globalCompositeOperation = 'destination-in';
+  ctx.fillStyle = mask;
+  ctx.fillRect(0, 0, S, S);
+  ctx.globalCompositeOperation = 'source-over';
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
+  return tex;
+}
+
+/* 昼夜云色关键帧 [小时, 颜色, 基础透明度]，中间线性插值。
+   21 点 → 次日 5 点用 29 点表示，夜间段自动跨零点。 */
+const CLOUD_TINT_KEYS = [
+  [5, new THREE.Color(0x46566f), 0.32],  // 夜里要比夜空（#0c1220）亮一档
+  [9, new THREE.Color(0xf2f6fb), 0.82],
+  [16, new THREE.Color(0xf2f6fb), 0.82],
+  [18, new THREE.Color(0xe0a080), 0.5],
+  [20, new THREE.Color(0xe0a080), 0.5],
+  [21, new THREE.Color(0x46566f), 0.32],
+  [29, new THREE.Color(0x46566f), 0.32],
+];
+
+// 每帧复用的临时颜色/透明度，避免新建对象
+const cloudTint = new THREE.Color();
+let cloudOpacity = 0;
+
+function sampleCloudTint(hours) {
+  const h = hours < 5 ? hours + 24 : hours;
+  for (let i = 0; i < CLOUD_TINT_KEYS.length - 1; i++) {
+    const a = CLOUD_TINT_KEYS[i];
+    const b = CLOUD_TINT_KEYS[i + 1];
+    if (h < a[0] || h > b[0]) continue;
+    const k = (h - a[0]) / (b[0] - a[0]);
+    cloudTint.copy(a[1]).lerp(b[1], k);
+    cloudOpacity = a[2] + (b[2] - a[2]) * k;
+    return;
+  }
+  cloudTint.copy(CLOUD_TINT_KEYS[0][1]);
+  cloudOpacity = CLOUD_TINT_KEYS[0][2];
+}
+
+function initClouds(scene) {
+  cloudTex = makeCloudTexture();
+  cloudGroup = new THREE.Group();
+  cloudGroup.renderOrder = 3;
+  scene.add(cloudGroup);
+  clouds = [];
+
+  const rng = makeRng(0x51ce7);
+  for (let i = 0; i < CLOUD_COUNT; i++) {
+    // 固定种子 + 拒绝采样：位置落在月亮 25° 锥内就重抽，最多 24 次
+    let radius = 0, ang = 0, y = 0;
+    for (let attempt = 0; attempt < 24; attempt++) {
+      radius = 900 + rng() * 700; // 900–1600 m
+      ang = rng() * Math.PI * 2;
+      y = 450 + rng() * 320; // absolute altitude 450–770 m
+      const cx = Math.cos(ang) * radius;
+      const cz = Math.sin(ang) * radius;
+      const len = Math.hypot(cx, y, cz);
+      const dot = (cx * MOON_DIR.x + y * MOON_DIR.y + cz * MOON_DIR.z) / len;
+      if (dot < CLOUD_MOON_MIN_DOT) break;
+    }
+    const s = 650 + rng() * 400; // 650–1050 m
+    const mat = new THREE.SpriteMaterial({
+      map: cloudTex,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      fog: false,
+      toneMapped: false,
+    });
+    const sprite = new THREE.Sprite(mat);
+    sprite.scale.set(s, s * 0.55, 1); // 略扁，接近层云
+    sprite.position.set(Math.cos(ang) * radius, y, Math.sin(ang) * radius);
+    sprite.renderOrder = 3;
+    sprite.visible = i < cloudVisCount;
+    cloudGroup.add(sprite);
+    clouds.push({
+      sprite,
+      mat,
+      relX: Math.cos(ang) * radius,
+      relZ: Math.sin(ang) * radius,
+      y,
+      wrap: radius,
+      speed: 0.6 + rng() * 0.6, // 0.6–1.2 m/s
+      alphaMul: 0.9 + rng() * 0.2,
+    });
+  }
+}
+
+function disposeClouds(scene) {
+  if (!cloudGroup) return;
+  for (const c of clouds) {
+    cloudGroup.remove(c.sprite);
+    c.mat.dispose();
+  }
+  scene.remove(cloudGroup);
+  if (cloudTex) { cloudTex.dispose(); cloudTex = null; }
+  cloudGroup = null;
+  clouds = [];
+}
+
+/** 每帧：漂移 + 跟随玩家 x/z（y 固定海拔）+ 昼夜变色。 */
+function updateClouds(dt, hours) {
+  const p = G.player;
+  if (!p || !clouds.length) return;
+  sampleCloudTint(hours);
+  for (let i = 0; i < clouds.length; i++) {
+    const c = clouds[i];
+    // 沿 x 缓慢平移，越过跟随半径后回卷到另一侧
+    c.relX += c.speed * dt;
+    if (c.relX > c.wrap) c.relX -= c.wrap * 2;
+    c.sprite.position.set(p.x + c.relX, c.y, p.z + c.relZ);
+    c.mat.color.copy(cloudTint);
+    c.mat.opacity = cloudOpacity * c.alphaMul;
+  }
+}
+
 export function initAtmosphere(scene) {
+  /* 重复初始化（重启世界 / 上下文恢复）时先拆掉上一套：否则旧雾层和旧雨幕
+     留在场景里继续画，雾的透明度还会叠加两层。 */
+  if (fogGroup) {
+    for (const layer of fogLayers) {
+      fogGroup.remove(layer.mesh);
+      layer.mesh.geometry.dispose();
+      if (layer.mat.map) layer.mat.map.dispose();
+      layer.mat.dispose();
+    }
+    scene.remove(fogGroup);
+    fogLayers = [];
+  }
+  if (rainLines) {
+    scene.remove(rainLines);
+    rainLines.geometry.dispose();
+    rainMat.dispose();
+    rainLines = null;
+    rainMat = null;
+  }
+  if (fogTex) { fogTex.dispose(); fogTex = null; }
+  disposeClouds(scene);
+
   fogGroup = new THREE.Group();
   fogGroup.renderOrder = 5;
   scene.add(fogGroup);
@@ -183,13 +379,16 @@ export function initAtmosphere(scene) {
     mesh.position.y = levels[i];
     mesh.renderOrder = 5;
     fogGroup.add(mesh);
-    fogLayers.push({ mesh, mat, level: levels[i], weight: 1 - t });
+    /* 上层（山腰雾）要比江面雾薄，但必须非零：旧写法 1 - t 在 i=1 时
+       正好是 0，高层雾片永远不画，山腰云海就没了。 */
+    fogLayers.push({ mesh, mat, level: levels[i], weight: 1 - t * 0.5 });
   }
 
-  // 雾的基准高度：跟着玩家脚下的地形走，
-  // 这样在山顶上雾会稀薄（真实的雾都：高处看得远），在江边浓
-  fogBaseY = 0;
+  /* 雾层高度是绝对海拔：江面雾贴着 2.5 m，山腰雾在 70 m。
+     不再叠加玩家脚下的高度，否则低层永远停在脚上方 0.5 m，
+     被近距淡出带压成 0，江雾/山雾整体消失。 */
   initRain(scene);
+  initClouds(scene);
 }
 
 /**
@@ -200,6 +399,10 @@ export function setAtmosphereQuality(level) {
   const low = level === 'low';
   for (let i = 0; i < fogLayers.length; i++) fogLayers[i].mesh.visible = !low || i === 0;
   if (fogLayers[0]) fogLayers[0].mesh.scale.setScalar(low ? 900 / 2200 : 1);
+
+  // 低画质只留 4 片云，其余不参与绘制
+  cloudVisCount = low ? CLOUD_LOW_COUNT : CLOUD_COUNT;
+  for (let i = 0; i < clouds.length; i++) clouds[i].sprite.visible = i < cloudVisCount;
 }
 
 /** 雨幕 uniform：渲染帧必须每帧更新（uTime 决定雨丝下落位置）。 */
@@ -219,6 +422,21 @@ function applyRainUniforms() {
 /** 每帧（渲染侧）调用：只推进雨幕，不做雾层 CPU 工作。 */
 export function updateAtmosphereRain() {
   applyRainUniforms();
+}
+
+function smoothstep(edge0, edge1, x) {
+  const t = Math.min(1, Math.max(0, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * 雾层到玩家的可见度：雾面离人越近越该消失，否则站在桥面/街面/楼顶时
+ * 脚下会露出一张发亮的平板。|dy| < 6 m 完全透明，6→16 m 平滑升到 1，
+ * 24→40 m 再收掉（保留原来 40 m 外的自然衰减）。渲染与 localFogDensity 共用。
+ */
+function layerNearFactor(dy) {
+  const d = Math.abs(dy);
+  return smoothstep(6, 16, d) * (1 - smoothstep(24, 40, d));
 }
 
 /**
@@ -255,12 +473,14 @@ export function updateAtmosphere(dt, timeOfDay) {
     ud.writtenDensity = fogObj.density;
   }
 
-  // 雾的基准高度：脚下的地形高度（江面为 0，山顶为 150）
-  fogBaseY = damp(fogBaseY, Math.max(0, p.y - 2), 1.2, dt);
+  /* 雾层高度是绝对海拔，x/z 每帧跟随玩家。
+     雾色跟随当前场景雾色（夜里是深蓝黑，白天是灰白），
+     不再固定用 #b8c4d8 在夜间发亮。缓动避免昼夜切换时突兀。 */
+  const fogCol = G.scene && G.scene.fog ? G.scene.fog.color : null;
 
   for (const layer of fogLayers) {
     if (!layer.mesh.visible) continue;
-    layer.mesh.position.y = fogBaseY + layer.level;
+    layer.mesh.position.y = layer.level;
     layer.mesh.position.x = p.x;
     layer.mesh.position.z = p.z;
 
@@ -268,11 +488,14 @@ export function updateAtmosphere(dt, timeOfDay) {
     layer.mat.map.offset.x = (t * (0.6 + layer.level * 0.01)) % 1;
     layer.mat.map.offset.y = (t * 0.35) % 1;
 
-    const dy = Math.abs(layer.mesh.position.y - p.y);
-    const near = Math.max(0, 1 - dy / 40);
+    if (fogCol) layer.mat.color.lerp(fogCol, Math.min(1, dt * 2));
+
+    const near = layerNearFactor(layer.level - p.y);
     const altThin = Math.max(0.25, 1 - (p.y / 150) * 0.75);
-    layer.mat.opacity = density * layer.weight * near * 0.16 * altThin * wet;
+    layer.mat.opacity = density * layer.weight * near * 0.12 * altThin * wet;
   }
+
+  updateClouds(dt, h);
 }
 
 
@@ -284,8 +507,7 @@ export function localFogDensity() {
   if (!p || !fogLayers.length) return 0;
   let sum = 0, wsum = 0;
   for (const l of fogLayers) {
-    const dy = Math.abs(fogBaseY + l.level - p.y);
-    const near = Math.max(0, 1 - dy / 40);
+    const near = layerNearFactor(l.level - p.y);
     sum += l.weight * near;
     wsum += l.weight;
   }

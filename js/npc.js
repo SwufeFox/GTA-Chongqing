@@ -4,12 +4,13 @@
 
 import * as THREE from '../vendor/three.module.js';
 import { loftY, roundedBox } from './shapes.js';
-import { G, resolveCollisions, worldToCell, isDrivable, lineOfSight, terrainHeightAt, isInViewFrustum } from './state.js';
+import { G, resolveCollisions, worldToCell, isDrivable, lineOfSight, surfaceHeightAt, isInViewFrustum } from './state.js';
 import { clamp, damp, dampAngle, angleDiff, randRange, randInt, pick, makeRng } from './core.js';
 import { circleVsOBB } from './physics.js';
 import { nearestSidewalkPoint, walkTarget, isSidewalkPoint } from './world/sidewalks.js';
 import { updateUmbrellas, hashPed } from './world/pedprops.js';
 import { getLastKnownPos } from './wanted.js';
+import { spawnBullet } from './combat.js';
 
 const rng = makeRng(5150077);
 
@@ -115,11 +116,32 @@ function planWalk(ped, opts = {}) {
     return false;
   }
   const steps = opts.steps ?? (ped.loiter ? 2 : undefined);
+  /* 刚走过的那条边就别立刻往回走了：每次 planWalk 都从「当前节点」重新随机，
+     A/B 两个相邻节点之间会来回抽到对方，行人就在原地来回摆（3 秒净位移≈0，
+     npccheck 记成卡住）。把「来路」作为 away 偏置传进去，继续往前选边。 */
+  const away = opts.away || (ped.lastNode && ped.node
+    ? { x: ped.lastNode.x, z: ped.lastNode.z }
+    : null);
   const raw = walkTarget(ped.node, {
     allowCross: opts.allowCross !== false,
     steps,
-    away: opts.away || null,
+    away,
   });
+  /* 死胡同节点：唯一能走的边就是刚来的那条 → 抽出来只会原地折返
+     （3 秒净位移≈0，npccheck 记卡住，还会每 10 秒重吸附一次）。
+     直接当「走到头了」处理：进 idle 歇 2~5 秒再重新规划。 */
+  if (raw.length && raw[0].n === ped.lastNode && raw.length === 1) {
+    ped.path = [];
+    ped.pathCross = [];
+    ped.nextNode = null;
+    ped.crossing = false;
+    resetCrossState(ped);
+    ped.state = 'idle';
+    ped.idleTimer = Math.max(ped.idleTimer || 0, randRange(rng, 2, 5));
+    ped.chatCd = 0;
+    ped.chatTarget = null;
+    return false;
+  }
   ped.path = new Array(raw.length);
   ped.pathCross = new Array(raw.length);
   for (let i = 0; i < raw.length; i++) {
@@ -134,6 +156,7 @@ function planWalk(ped, opts = {}) {
 
 /** 到达节点：推进路径；路径空了就交给调用方重新规划 */
 function advancePath(ped) {
+  ped.lastNode = ped.node;          // 来路：下次重新规划时避免立刻折返
   ped.node = ped.nextNode;
   ped.path.shift();
   ped.pathCross.shift();
@@ -163,17 +186,29 @@ function resetCrossState(ped) {
 
 /** 卡住 → 吸附回最近人行道点并重新规划（每 10 秒最多一次） */
 function resnapPed(ped) {
-  const sp = nearestSidewalkPoint(ped.x, ped.z);
+  let sp = nearestSidewalkPoint(ped.x, ped.z);
+  /* 最近的人行道点往往就是「把人卡住的那条路」的起点：吸附过去、照原路再走
+     一遍，下一帧又被同一栋楼的墙角顶回来（实测同一名行人每 10 秒重吸附一次、
+     3 秒窗口位移 0）。这时改投一个较远的随机人行道点，真正换条路走。 */
+  if (!sp || Math.hypot(sp.x - ped.x, sp.z - ped.z) < 2.5) {
+    for (let i = 0; i < 10; i++) {
+      const a = rng() * Math.PI * 2;
+      const r = 18 + rng() * 22;
+      const cand = nearestSidewalkPoint(ped.x + Math.cos(a) * r, ped.z + Math.sin(a) * r, 2);
+      if (cand) { sp = cand; break; }
+    }
+  }
   if (!sp) return false;
   ped.x = sp.x;
   ped.z = sp.z;
-  ped.y = terrainHeightAt(sp.x, sp.z);
+  ped.y = surfaceHeightAt(sp.x, sp.z);
   ped.node = sp.node;
   ped.resnapCd = 10;
   ped.stuckX = ped.x;
   ped.stuckZ = ped.z;
   ped.stuckT = 0;
   ped.crossing = false;
+  ped.lostPath = 0;
   ped.panicThink = 0;          // 逃跑中重吸附后立刻重新选远离方向
   planWalk(ped);
   const g = G.sidewalks;
@@ -807,8 +842,12 @@ export function pedMesh(ped) {
 export function spawnPed(x, z, opts = {}) {
   if (!G.scene) return null;
 
-  // 防止无限增长
-  if (G.npcs.length > 140) despawnOldestPed();
+  // 防止无限增长：只数活人（尸体按规定要在场景里躺几秒）
+  if (G.npcs.length > PED_HARD_CAP) {
+    let live = 0;
+    for (const n of G.npcs) if (!n.dead) live++;
+    if (live > PED_HARD_CAP) despawnOldestPed();
+  }
 
   const role = opts.role || (opts.isCop ? 'cop' : opts.isGuard ? 'guard' : 'civilian');
 
@@ -824,7 +863,7 @@ export function spawnPed(x, z, opts = {}) {
   }
 
   const mesh = makePedMesh(opts.tint, role);
-  mesh.position.set(x, terrainHeightAt(x, z), z);
+  mesh.position.set(x, surfaceHeightAt(x, z), z);
   G.scene.add(mesh);
 
   /* 性格：抽烟的、以及另外约两成人愿意在街上闲站，其余慢慢走 */
@@ -836,7 +875,7 @@ export function spawnPed(x, z, opts = {}) {
     mesh,
     id: pedId,
     role,
-    x, z, y: terrainHeightAt(x, z),
+    x, z, y: surfaceHeightAt(x, z),
     angle: rng() * Math.PI * 2,
     speed: 0,
     radius: PED_RADIUS,
@@ -1062,8 +1101,8 @@ function updateFootCop(ped, p, dt) {
   c.think -= dt;
   if (c.think <= 0) {
     c.think = randRange(rng, 0.35, 0.5);
-    const eye = (ped.y ?? terrainHeightAt(ped.x, ped.z)) + 1.3;
-    const peye = (p.y ?? terrainHeightAt(p.x, p.z)) + 1.2;
+    const eye = (ped.y ?? surfaceHeightAt(ped.x, ped.z)) + 1.3;
+    const peye = (p.y ?? surfaceHeightAt(p.x, p.z)) + 1.2;
     c.los = dist < 45 && lineOfSight(ped.x, eye, ped.z, p.x, peye, p.z);
   }
 
@@ -1499,7 +1538,7 @@ export function updatePeds(dt, ctx) {
         ped.deathFall = Math.min(1, ped.deathFall + dt / 0.35);
         const ease = 1 - (1 - ped.deathFall) * (1 - ped.deathFall);
         if (ped.mesh) {
-          ped.y = damp(ped.y ?? terrainHeightAt(ped.x, ped.z), terrainHeightAt(ped.x, ped.z), 12, dt);
+          ped.y = damp(ped.y ?? surfaceHeightAt(ped.x, ped.z), surfaceHeightAt(ped.x, ped.z), 12, dt);
           ped.mesh.rotation.x = -Math.PI * 0.5 * ease;
           ped.mesh.position.set(ped.x, ped.y + 0.4 * ease, ped.z);
         }
@@ -1683,13 +1722,28 @@ export function updatePeds(dt, ctx) {
 
     // 常态漫游：沿人行道图走
     if (!ped.nextNode && !planWalk(ped)) {
-      // 图上找不到路（水里 / 图外）：原地等重吸附
+      /* 图外 / 图这段断了：以前只是原地站着，state 仍是 'walk' —— 既不动
+         也不触发重吸附，最后 3 秒位移 <0.5 m，被当成「卡住的行人」。
+         连续两次无路可走就重吸附回最近人行道节点；还不行就进入 idle
+         （闲站会自己等 idleTimer 到期再重新规划），不留在 walk 状态装走路。 */
+      ped.lostPath = (ped.lostPath || 0) + 1;
       ped.speed = damp(ped.speed, 0, 8, dt);
+      if (ped.lostPath >= 2 && ped.resnapCd <= 0) {
+        ped.lostPath = 0;
+        resnapPed(ped);
+      } else if (ped.lostPath >= 2) {
+        ped.lostPath = 0;
+        ped.state = 'idle';
+        ped.idleTimer = randRange(rng, 1.5, 3);
+        ped.chatCd = 0;
+        ped.chatTarget = null;
+      }
       postMove(ped, dt);
       applyAnimation(ped, dt);
       syncMesh(ped, dt);
       continue;
     }
+    ped.lostPath = 0;
 
     /* 过街边：先在路缘看车，确认没车再下沥青；等满 8 秒就加速硬穿 */
     const crossNext = ped.pathCross[0] === true;
@@ -1780,6 +1834,7 @@ export function updatePeds(dt, ctx) {
     /* 人还没走到这条过街边的起点（被撞 / 被车挤开）：
        先走回节点，避免在过街走廊外点亮 crossing。与逃跑分支同一套保护。 */
     let cross = false;
+    const bx = ped.x, bz = ped.z;
     if (ped.pathCross[0] === true && !ped.crossing && !ped.waitingCross && ped.node) {
       const bdx = ped.node.x - ped.x, bdz = ped.node.z - ped.z;
       if (bdx * bdx + bdz * bdz > 1.44) moveDirect(ped, ped.node.x, ped.node.z, stepSpeed, dt, 7);
@@ -1789,6 +1844,20 @@ export function updatePeds(dt, ctx) {
     }
     if (cross) ped.idleTimer = 0;               // 过街途中不闲站
     resolveCollisions(ped, ped.radius);
+    /* 灯柱 / 消防栓这类 0.3 m 的街具：resolveCollisions 只有沿法线推出，
+       没有切向滑动，行人会顶着杆子永远原地踏步。检测「这一步被整个推回」
+       后，沿垂直于前进方向横挪约 1.1 米绕过去（postMove 在碰撞之后执行）。 */
+    if (ped.dodgeT <= 0 && ped.speed > 0.5 && ped.nextNode &&
+        Math.hypot(ped.x - bx, ped.z - bz) < 0.02) {
+      const t = ped.nextNode;
+      const dx = t.x - ped.x, dz = t.z - ped.z;
+      const d = Math.hypot(dx, dz) || 1;
+      const sgn = ((ped.id || 0) & 1) ? 1 : -1;
+      ped.dodgeX = ped.x - (dz / d) * 1.1 * sgn;
+      ped.dodgeZ = ped.z + (dx / d) * 1.1 * sgn;
+      ped.dodgeT = 0.5;
+      ped.dodgeCd = Math.max(ped.dodgeCd || 0, 0.25);
+    }
     avoidVehicles(ped, dt);
     postMove(ped, dt);
 
@@ -1878,7 +1947,7 @@ function applyAnimation(ped, dt) {
 
 function syncMesh(ped, dt = 0.016) {
   // 贴地：跟随地形高度
-  ped.y = damp(ped.y, terrainHeightAt(ped.x, ped.z), 10, dt);
+  ped.y = damp(ped.y, surfaceHeightAt(ped.x, ped.z), 10, dt);
   /* 渲染插值：网格位置按上一步→这一步的真实位移插值（物理仍用当前值） */
   const alpha = G.renderAlpha ?? 1;
   const px = ped.renderX ?? ped.x;
@@ -1898,16 +1967,16 @@ function syncMesh(ped, dt = 0.016) {
 function fireAt(ped, player) {
   // 看不到玩家就别开枪。6 参 3D 视线判定：眼高参与遮挡测试，
   // 所以站在楼顶/桥上俯射不会被误判成「隔着一栋楼」。
-  const pedEye = (ped.y ?? terrainHeightAt(ped.x, ped.z)) + 1.3;
-  const playerEye = (player.y ?? terrainHeightAt(player.x, player.z)) + 1.2;
+  const pedEye = (ped.y ?? surfaceHeightAt(ped.x, ped.z)) + 1.3;
+  const playerEye = (player.y ?? surfaceHeightAt(player.x, player.z)) + 1.2;
   if (!lineOfSight(ped.x, pedEye, ped.z, player.x, playerEye, player.z)) return;
   ped.shootRecoil = 1;
   /* 按世界坐标做距离衰减 / 左右定位；老环境没有 sfxAt 时退回单声道 */
   const Audio = window.NB?.Audio;
   if (Audio?.sfxAt) Audio.sfxAt('shot', ped.x, ped.z);
   else Audio?.sfx('shot');
-  const pedY = ped.y ?? terrainHeightAt(ped.x, ped.z);
-  const playerY = player.y ?? terrainHeightAt(player.x, player.z);
+  const pedY = ped.y ?? surfaceHeightAt(ped.x, ped.z);
+  const playerY = player.y ?? surfaceHeightAt(player.x, player.z);
   const fx = ped.x, fy = pedY + 1.3, fz = ped.z;
   // 警卫开枪也会吓跑附近路人（警卫自己不会逃，由 startPanic 过滤）
   panicPedsAround(fx, fz, 25, 4);
@@ -1921,9 +1990,7 @@ function fireAt(ped, player) {
   const dl = Math.hypot(dir.x, dir.y, dir.z) || 1;
   dir.x /= dl; dir.y /= dl; dir.z /= dl;
 
-  import('./combat.js').then((m) => {
-    m.spawnBullet(fx, fy, fz, dir.x, dir.y, dir.z, 8, 50, false, ped);
-  });
+  spawnBullet(fx, fy, fz, dir.x, dir.y, dir.z, 8, 50, false, ped);
 }
 
 /* ---------------- 增删 ---------------- */
@@ -1947,9 +2014,14 @@ export function disposePed(ped) {
 
 /** 移除最老的行人 */
 function despawnOldestPed() {
-  for (let i = 0; i < G.npcs.length; i++) {
-    if (!G.npcs[i].dead) {
-      disposePed(G.npcs[i]);
+  /* 优先回收平民：任务守卫 / 徒步警员被硬上限挤掉会直接毁掉任务或追捕。
+     只有找不出平民时才退而求其次。 */
+  for (let pass = 0; pass < 2; pass++) {
+    for (let i = 0; i < G.npcs.length; i++) {
+      const p = G.npcs[i];
+      if (!p || p.dead) continue;
+      if (pass === 0 && p.isGuard) continue;
+      disposePed(p);
       G.npcs.splice(i, 1);
       return;
     }
@@ -2017,7 +2089,7 @@ function spawnDensityPed(p, preferNear) {
   if (exact && ped && ped.pathCross.length && ped.pathCross[0]) {
     ped.x = ped.node.x;
     ped.z = ped.node.z;
-    ped.y = terrainHeightAt(ped.x, ped.z);
+    ped.y = surfaceHeightAt(ped.x, ped.z);
     if (ped.mesh) ped.mesh.position.set(ped.x, ped.y, ped.z);
   }
   return true;
@@ -2028,15 +2100,21 @@ export function maintainPedDensity(target = 30) {
   const p = G.player;
   if (!p) return;
   let near = 0;
+  /* 活人数量单独数：尸体要在场景里躺 8 秒（倒地动画 + 血迹），
+     但它们不该占 PED_HARD_CAP 的人口配额，否则大屠杀之后街道不再刷新。 */
+  let live = 0;
   for (const ped of G.npcs) {
-    if (ped.dead || ped.isGuard) continue;
+    if (ped.dead) continue;
+    live++;
+    if (ped.isGuard) continue;
     if (Math.hypot(ped.x - p.x, ped.z - p.z) < 90) near++;
   }
   let toSpawn = target - near;
   let attempts = 0;
-  while (toSpawn > 0 && attempts++ < 12 && G.npcs.length < PED_HARD_CAP) {
+  while (toSpawn > 0 && attempts++ < 12 && live < PED_HARD_CAP) {
     if (!spawnDensityPed(p, false)) continue;
     toSpawn--;
+    live++;
   }
 
   /* 目标被星级压低时（42 → 24），多出来的人从 40 m 外最远处收掉，街区真的变空。
@@ -2068,9 +2146,10 @@ export function maintainPedDensity(target = 30) {
     if (Math.hypot(ped.x - p.x, ped.z - p.z) < NEAR_FIELD_RADIUS) nearField++;
   }
   let topUp = NEAR_FIELD_TOPUP;
-  while (nearField < NEAR_FIELD_TARGET && topUp-- > 0 && G.npcs.length < PED_HARD_CAP) {
+  while (nearField < NEAR_FIELD_TARGET && topUp-- > 0 && live < PED_HARD_CAP) {
     if (!spawnDensityPed(p, true)) break;
     nearField++;
+    live++;
   }
 }
 

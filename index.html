@@ -54,11 +54,14 @@
     </div>
 
     <div id="crosshair" class="hidden"><i></i></div>
+    <div id="hit-indicator" class="hidden"></div>
     <div id="place-banner"></div>
     <div id="hint"></div>
     <div id="ambient"></div>
-    <div id="toast"></div>
   </div>
+  <!-- toast 必须在 #hud 外面：标题画面 / 枪店 / 简报里 HUD 是隐藏的，
+       放在里面的话「没有存档」「钱不够」这类反馈根本看不到 -->
+  <div id="toast"></div>
   <div id="wasted-banner" class="hidden">
     <div class="wb-main">WASTED</div>
     <div class="wb-sub"></div>
@@ -73,8 +76,8 @@
       <h1 class="logo"><span>雾层九重</span><em>NINE FOG TIERS</em></h1>
       <p class="tagline">重 庆 &nbsp;·&nbsp; 二 零 四 九 &nbsp;·&nbsp; 雾 都</p>
       <p class="logline">
-        雾都，凌晨。你有一台快报废的发射机，一辆别人的车，和七单没人敢接的活儿。<br>
-        街上到处是钱，到处是警察。抢、撞、跑——甩掉他们，或者被抓。
+        你替十八梯的周哥干活。钱是热的，朋友会翻脸，警察按喇叭比按警笛多。<br>
+        七单做完，要么全城都听见你的名字，要么你从码头消失。
       </p>
       <div class="menu">
         <button class="btn primary" data-act="start">开始游戏</button>
@@ -95,11 +98,11 @@
           <ul>
             <li><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> 移动</li>
             <li><kbd>Shift</kbd> 冲刺 / <kbd>Space</kbd> 跳跃</li>
-            <li><kbd>Ctrl</kbd> 翻滚（0.42 秒无敌）</li>
+            <li><kbd>Ctrl</kbd> / <kbd>Alt</kbd> 翻滚（0.42 秒无敌）</li>
             <li><kbd>左键</kbd> 开火 / 挥拳 · <kbd>右键</kbd> 越肩瞄准</li>
             <li><kbd>F</kbd> 抢车 / 下车</li>
-            <li><kbd>E</kbd> 接副业 / 收工</li>
-            <li><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd><kbd>4</kbd><kbd>5</kbd><kbd>6</kbd> 换武器</li>
+            <li><kbd>E</kbd> 接副业 / 进枪店 · <kbd>Q</kbd> 换电台</li>
+            <li><kbd>1</kbd>–<kbd>6</kbd> / <kbd>滚轮</kbd> 换武器</li>
             <li><kbd>R</kbd> 捡附近弹药</li>
           </ul>
         </div>
@@ -115,7 +118,7 @@
           <h3>其它</h3>
           <ul>
             <li><kbd>Q</kbd> 换电台</li>
-            <li><kbd>M</kbd> 雾都全图</li>
+            <li><kbd>M</kbd> 雾都全图（左键设路点 / 右键清除）</li>
             <li><kbd>Esc</kbd> 暂停 / 保存</li>
           </ul>
         </div>
@@ -184,11 +187,13 @@
 
   <!-- ===================== 城市地图 ===================== -->
   <div id="mapview" class="screen hidden">
-    <div class="panel wide">
-      <h2>雾都 · 重庆全图</h2>
-      <canvas id="bigmap" width="900" height="700"></canvas>
-      <p class="fineprint">点地图设自定路点（金色菱形）· 右键清除</p>
-      <button class="btn" data-act="closemap">关闭 (M)</button>
+    <div class="map-shell">
+      <div class="map-bar">
+        <span class="map-heading">雾都 · 重庆全图</span>
+        <span class="map-hint">滚轮缩放 · 拖动平移 · 单击设路点 · 右键清除 · 双击复位 · 地标下方是这单里头的用处</span>
+        <button class="btn map-close" data-act="closemap">关闭 (M)</button>
+      </div>
+      <canvas id="bigmap" width="1200" height="800"></canvas>
     </div>
   </div>
 

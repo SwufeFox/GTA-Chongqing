@@ -23,6 +23,11 @@ export const CELL_WATER = 0;
 export const CELL_LAND = 1;
 export const CELL_BRIDGE = 2;
 
+/** 一格最多能爬上的高度（米）：与 README「一格最多爬 4.5 米」一致 */
+export const MAX_CLIMB = 4.5;
+/** 挡土墙高差阈值（米）：city.js 在相邻格高差超过它时立墙 */
+export const WALL_STEP = 6.0;
+
 /* ============================================================
    水系：中心线折线 + 宽度
    ============================================================ */
@@ -183,47 +188,50 @@ export const DISTRICTS = [
   },
 ];
 
-/** 绿地 / 广场（不建楼） */
+/** 绿地 / 广场（不建楼）—— 每个矩形必须整块落在陆地上（江面/桥面上一格都没有） */
 export const GREEN_RECTS = [
   [59, 49, 62, 52],   // 解放碑中心广场
-  [69, 48, 72, 51],   // 朝天门码头空地
+  [66, 48, 68, 50],   // 朝天门码头空地（原 69..72/48..51 压在索道桥面上）
   [26, 40, 29, 43],   // 磁器口后街
   [75, 30, 78, 33],   // 观音桥商圈绿地
-  [66, 70, 70, 74],   // 南山茶园
+  [88, 76, 91, 79],   // 南山茶园（原 66..70/70..74 整块在长江江面上）
   [45, 50, 47, 52],   // 李子坝公园
 ];
 
 /** 地标（格坐标）—— 引擎为其保留地块并放置专属建筑 */
 export const LANDMARKS = [
-  { id: 'wugong', name: '雾场九号井', kind: 'wugong', cx: 86, cy: 84, district: 'nanshan_top' },
-  { id: 'ropeway', name: '江北索道站', kind: 'ropeway', cx: 84, cy: 38, district: 'guanyinqiao' },
-  { id: 'radio', name: '雾都电台', kind: 'radio', cx: 26, cy: 60, district: 'shapingba' },
-  { id: 'transmitter', name: '老君洞塔', kind: 'transmitter', cx: 96, cy: 78, district: 'nanshan_top' },
-  { id: 'hq', name: '雾霭集团总部', kind: 'hq', cx: 64, cy: 52, district: 'jiefangbei' },
-  { id: 'studio', name: '雾场调度中心', kind: 'studio', cx: 94, cy: 74, district: 'nanshan_top' },
-  { id: 'police', name: '雾都公安分局', kind: 'police', cx: 66, cy: 62, district: 'chaotianmen' },
-  { id: 'hospital', name: '江城医院', kind: 'hospital', cx: 60, cy: 58, district: 'hongyadong' },
-  { id: 'market', name: '十八梯夜市', kind: 'market', cx: 58, cy: 60, district: 'hongyadong' },
-  { id: 'safehouse', name: '码头吊脚楼', kind: 'safehouse', cx: 57, cy: 62, district: 'hongyadong' },
-  { id: 'club', name: '雾港俱乐部', kind: 'club', cx: 62, cy: 48, district: 'yuzhong' },
-  { id: 'hangar', name: '两江机库', kind: 'hangar', cx: 108, cy: 58, district: 'yubei' },
-  { id: 'apartment', name: '临江高层', kind: 'apartment', cx: 60, cy: 48, district: 'yuzhong' },
-  { id: 'gates', name: '九号闸口', kind: 'gates', cx: 80, cy: 84, district: 'nanshan_top' },
-  { id: 'archive', name: '雾务局档案库', kind: 'archive', cx: 106, cy: 50, district: 'yubei' },
-  { id: 'depot', name: '江北机修厂', kind: 'depot', cx: 88, cy: 34, district: 'guanyinqiao' },
-  { id: 'coastguard', name: '航务塔', kind: 'coastguard', cx: 68, cy: 64, district: 'chaotianmen' },
-  { id: 'press', name: '梯坎印刷所', kind: 'press', cx: 56, cy: 60, district: 'hongyadong' },
+  { id: 'wugong', name: '南山矿井', kind: 'wugong', cx: 86, cy: 84, district: 'nanshan_top', note: '井口封了' },
+  { id: 'ropeway', name: '江北索道站', kind: 'ropeway', cx: 84, cy: 38, district: 'guanyinqiao', note: '麦雅在这传话' },
+  { id: 'radio', name: '雾都电台', kind: 'radio', cx: 26, cy: 60, district: 'shapingba', note: '铁梅的台' },
+  { id: 'transmitter', name: '老君洞塔', kind: 'transmitter', cx: 96, cy: 78, district: 'nanshan_top', note: '拉闸的塔' },
+  { id: 'hq', name: '潮汐集团总部', kind: 'hq', cx: 64, cy: 52, district: 'jiefangbei', note: '陈铎的楼' },
+  { id: 'studio', name: '南岸货场', kind: 'studio', cx: 94, cy: 74, district: 'nanshan_top', note: '热钱在这' },
+  { id: 'police', name: '雾都公安分局', kind: 'police', cx: 66, cy: 62, district: 'chaotianmen', note: '何德生关在这' },
+  { id: 'hospital', name: '江城医院', kind: 'hospital', cx: 60, cy: 58, district: 'hongyadong', note: '死了从这醒' },
+  { id: 'market', name: '十八梯夜市', kind: 'market', cx: 58, cy: 60, district: 'hongyadong', note: '周哥的地盘' },
+  { id: 'safehouse', name: '码头吊脚楼', kind: 'safehouse', cx: 57, cy: 62, district: 'hongyadong', note: '人从这撤' },
+  { id: 'club', name: '雾港俱乐部', kind: 'club', cx: 62, cy: 48, district: 'yuzhong', note: '夜里开工' },
+  { id: 'hangar', name: '两江机库', kind: 'hangar', cx: 108, cy: 58, district: 'yubei', note: '陈铎的机库' },
+  { id: 'apartment', name: '临江高层', kind: 'apartment', cx: 60, cy: 48, district: 'yuzhong', note: '阿岚的窝' },
+  { id: 'gates', name: '南山闸口', kind: 'gates', cx: 80, cy: 84, district: 'nanshan_top', note: '上塔必经' },
+  { id: 'archive', name: '集团档案库', kind: 'archive', cx: 106, cy: 50, district: 'yubei', note: '陈铎的账' },
+  { id: 'depot', name: '江北机修厂', kind: 'depot', cx: 88, cy: 34, district: 'guanyinqiao', note: '图纸交到这' },
+  { id: 'coastguard', name: '航务塔', kind: 'coastguard', cx: 68, cy: 64, district: 'chaotianmen', note: '账本从这推上去' },
+  { id: 'press', name: '梯坎印刷所', kind: 'press', cx: 56, cy: 60, district: 'hongyadong', note: '账本在这印' },
 ];
 
 /** 玩家初始位置：渝中母城内部（十八梯北侧，街道密集） */
 export const START_CELL = { cx: 58, cy: 58 };
+
+/** 地标所在格：道路不铺、连通修补也不许占用（否则地标会被车道穿过） */
+const LANDMARK_CELLS = new Set(LANDMARKS.map((l) => l.cy * MAP_W + l.cx));
 
 export const RADIO_STATIONS = [
   { id: 'FM 98.7', name: '山城调频', sub: 'CHONGQING FM', genre: 'synthwave', locked: false },
   { id: 'FM 101.3', name: '雾里人间', sub: 'MIST RADIO', genre: 'house', locked: false },
   { id: 'CH 16', name: '江上航务', sub: 'RIVER TRAFFIC', genre: 'police', locked: false },
   { id: 'FM 104.5', name: '雾语', sub: 'AMBIENT', genre: 'ambient', locked: false },
-  { id: 'FM 89.3', name: '深夜频率', sub: 'DEEP FREQUENCY', genre: 'synthwave', locked: true, unlockChapter: 2 },
+  { id: 'FM 89.3', name: '海盗台', sub: 'PIRATE', genre: 'synthwave', locked: true, unlockChapter: 2 },
 ];
 
 /* ============================================================
@@ -406,8 +414,10 @@ export const SPANS = [
   { name: 'chaotianmen_bridge', pts: [[70, 74], [68, 70], [66, 66], [65, 63]], bridge: true },
   // 嘉陵江大桥：跨嘉陵江北岸（y≈40 → 渝中 y≈44）
   { name: 'jialing_bridge', pts: [[56, 39], [59, 41], [62, 43]], bridge: true },
-  // 东水门大桥：渝中南岸 → 长江南岸
-  { name: 'dongshuimen', pts: [[60, 62], [58, 66], [56, 70]], bridge: true },
+  // 东水门大桥：渝中（十八梯南侧）→ 长江南岸。
+  // 旧折线 [[60,62],[58,66],[56,70]] 整段都落在渝中陆地上（stampSpans 只在江面上铺桥格），
+  // 等于一座「没有江的桥」；这里按实测江面（x≈60 处水面 y≈71..85）改成真正跨江。
+  { name: 'dongshuimen', pts: [[60, 66], [60, 76], [60, 86]], bridge: true },
   // 长江索道：渝中 → 江北
   { name: 'cableway', pts: [[68, 46], [72, 48], [76, 51]], bridge: true },
   // 大渡口大桥：长江南岸东西向
@@ -428,93 +438,131 @@ export function getBridgeCells() { return BRIDGE_CELLS; }
 
 /** 桥的最大纵坡：0.12（12%），重庆山城桥的实际量级 */
 const BRIDGE_MAX_GRADE = 0.12;
-/** 每端最多把 6 个陆地格改造成引桥 */
-const MAX_APPROACH_CELLS = 6;
-/** 端点陆地高度兜底 */
+/** 每跨一格允许的最大高差（12% × 30 m = 3.6 m） */
+const BRIDGE_MAX_STEP = BRIDGE_MAX_GRADE * CELL;
+/** 桥面最低高度（米）：江面高程是 0，桥面不许沉进江里 */
+const BRIDGE_MIN_DECK_H = 3.0;
+/** 端点找不到岸线时的兜底高度（米） */
 const BRIDGE_FALLBACK_H = 3.0;
-/** 找岸线格时的搜索半径（格） */
-const SHORE_SEARCH_CELLS = 14;
 
 const DIR4 = [[1, 0], [-1, 0], [0, 1], [0, -1]];
 
 /**
- * 从桥端点向岸上找最近的陆地格。
+ * 从 span 端点朝「岸」的方向找最近的陆地格，返回其下标（找不到返回 -1）。
  *
- * span 的端点常常落在江心（折线是照着河道画的），所以不能只沿反方向直线走出去
- * —— 那样要么走不出江面，要么窜到对岸。这里在「朝岸半空间」内做 BFS（只穿过非陆地格），
- * 找不到才放宽到全向搜索。返回的路径供引桥栅格化使用。
+ * 半空间约束对**所有**格生效（旧实现只约束水面格）：只要允许从陆地格绕过去，
+ * BFS 就会回到端点身后，把近岸当成对岸。朝天门大桥因此曾把南岸锚点找成北岸
+ * (68,69)，桥面停在江心、车开到一半就没路。现在锚点必然落在端点外侧的岸边。
  */
-function findShorePath(cells, x0, y0, dx, dy) {
+function findShoreAnchor(cells, x0, y0, dx, dy) {
   const W = MAP_W, H = MAP_H;
-  const seen = new Uint8Array(W * H);
-  const prev = new Int32Array(W * H).fill(-1);
   const start = y0 * W + x0;
+  if (cells[start] === CELL_LAND) return start;
+  const seen = new Uint8Array(W * H);
   const queue = [start];
   seen[start] = 1;
-  const halfPlane = dx !== 0 || dy !== 0;
-  let hit = -1;
-
   for (let qi = 0; qi < queue.length; qi++) {
     const c = queue[qi];
+    if (cells[c] === CELL_LAND) return c;
     const x = c % W, y = (c / W) | 0;
-    if (c !== start && cells[c] === CELL_LAND) { hit = c; break; }
     for (const [ox, oy] of DIR4) {
       const nx = x + ox, ny = y + oy;
       if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue;
+      if ((nx - x0) * dx + (ny - y0) * dy < 0) continue;
       const n = ny * W + nx;
       if (seen[n]) continue;
-      if (cells[n] !== CELL_LAND && cells[n] !== CELL_BRIDGE) {
-        // 水面：允许经过
-      }
-      // 半空间约束只对水面格生效，陆地格不受限制
-      if (cells[n] !== CELL_LAND && halfPlane) {
-        const d = (nx - x0) * dx + (ny - y0) * dy;
-        if (d < 0) continue;
-      }
       seen[n] = 1;
-      prev[n] = c;
       queue.push(n);
     }
   }
-  if (hit < 0) return null;
-
-  const path = [];
-  for (let c = hit; c !== -1 && c !== start; c = prev[c]) {
-    path.push({ x: c % W, y: (c / W) | 0 });
-  }
-  path.reverse();
-  return path;
+  return -1;
 }
 
-/** 从端点向外找到岸边锚点高度（找不到就用兜底值） */
-function shoreHeight(cells, height, x0, y0, dx, dy) {
-  const path = findShorePath(cells, x0, y0, dx, dy);
-  if (!path || !path.length) return BRIDGE_FALLBACK_H;
-  const last = path[path.length - 1];
-  return height[last.y * MAP_W + last.x];
+/**
+ * 桥面纵坡松弛：陆地格是硬约束（不动），桥格之间互相拉平，
+ * 反复迭代直到与相邻陆地、以及相邻桥格的落差都不超过 12%（3.6 m）。
+ */
+function relaxBridgeHeights(cells, height, bridgeCells) {
+  for (let pass = 0; pass < 200; pass++) {
+    let worst = 0;
+    for (const j of bridgeCells) {
+      const x = j % MAP_W, y = (j / MAP_W) | 0;
+      let h = height[j];
+      for (const [dx, dy] of DIR4) {
+        const nx = x + dx, ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= MAP_W || ny >= MAP_H) continue;
+        const k = ny * MAP_W + nx;
+        if (cells[k] !== CELL_LAND) continue;
+        const excess = Math.abs(h - height[k]) - (BRIDGE_MAX_STEP - 1e-3);
+        if (excess > 0) h += Math.sign(height[k] - h) * excess;
+      }
+      height[j] = h;
+      for (const [dx, dy] of DIR4) {
+        const nx = x + dx, ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= MAP_W || ny >= MAP_H) continue;
+        const k = ny * MAP_W + nx;
+        if (cells[k] !== CELL_BRIDGE) continue;
+        const d = Math.abs(height[j] - height[k]);
+        if (d > worst) worst = d;
+      }
+    }
+    // 桥格之间：每轮把超限对的中点拉近一半
+    for (const j of bridgeCells) {
+      const x = j % MAP_W, y = (j / MAP_W) | 0;
+      for (const [dx, dy] of [[1, 0], [0, 1]]) {
+        const nx = x + dx, ny = y + dy;
+        if (nx >= MAP_W || ny >= MAP_H) continue;
+        const k = ny * MAP_W + nx;
+        if (cells[k] !== CELL_BRIDGE) continue;
+        const d = height[j] - height[k];
+        if (Math.abs(d) > BRIDGE_MAX_STEP - 1e-3) {
+          const target = (height[j] + height[k]) * 0.5;
+          height[j] += (target - height[j]) * 0.5;
+          height[k] += (target - height[k]) * 0.5;
+        }
+      }
+    }
+    if (worst <= BRIDGE_MAX_STEP - 1e-3) break;
+  }
+  for (const j of bridgeCells) height[j] = Math.max(BRIDGE_MIN_DECK_H, height[j]);
 }
 /**
  * 跨江桥：栅格化 + 连续坡道高度。
  *
  * 流程：
- *   1. 只在江面上铺桥格（陆地格一律不动）。
- *   2. 每个 span 找出两端的「岸线锚点」（BFS 穿过江面直到第一块陆地），
- *      得到锚点高度 hA/hB 与引桥路径。
- *   3. 桥体中心线 = 引桥路径 + span 折线 + 引桥路径，按弧长参数 t 线性插值，
- *      叠加与桥长成正比的小拱。桥面保证 ≥ 3 m（不沉江）。
- *   4. 相邻桥格高度差用 12% 纵坡约束做整体松弛，保证坡道连续可走。
- *
- * 旧实现用 MAX(h0,h1)+6 且会读到已有桥格（叠加 +6），
- * 桥与陆地交界处出现 25.9 m 断崖；现改为斜坡后落差压到 3.6 m 以内。
+ *   1. 每个 span 先向两端外推找到岸边锚点，中心线 = 锚点A + span 折线 + 锚点B。
+ *      span 折线本身常停在江心（它是照着河道画的），必须补上引桥段，
+ *      否则桥面会断在水里 —— 车开到一半没路。
+ *   2. 只把江面格改成桥格（陆地格一律不动），桥面 3 格宽。
+ *   3. 按弧长在两端岸线高度之间插值 + 小拱，再用 12% 纵坡约束松弛，
+ *      桥面保证 ≥ 3 m（不沉江）。
  */
-function stampSpans(cells, height) {
-  BRIDGE_CELLS = new Int32Array(MAP_W * MAP_H);
+function stampSpans(cells, height, bridges) {
+  bridges.fill(0);
 
-  // ---- 1. 江面上栅格化桥面 ----
+  // ---- 1. 中心线：锚点 + 折线 + 锚点 ----
+  const lines = [];
   for (const s of SPANS) {
-    for (let i = 0; i < s.pts.length - 1; i++) {
-      const [x0, y0] = s.pts[i], [x1, y1] = s.pts[i + 1];
-      const steps = Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0)) * 5;
+    const head = s.pts[0], tail = s.pts[s.pts.length - 1];
+    const ph = s.pts[1], pt = s.pts[s.pts.length - 2];
+    const aIdx = findShoreAnchor(cells, head[0], head[1], Math.sign(head[0] - ph[0]), Math.sign(head[1] - ph[1]));
+    const bIdx = findShoreAnchor(cells, tail[0], tail[1], Math.sign(tail[0] - pt[0]), Math.sign(tail[1] - pt[1]));
+    const nodes = [];
+    const push = (x, y) => {
+      const last = nodes[nodes.length - 1];
+      if (!last || last[0] !== x || last[1] !== y) nodes.push([x, y]);
+    };
+    if (aIdx >= 0) push(aIdx % MAP_W, (aIdx / MAP_W) | 0);
+    for (const p of s.pts) push(p[0], p[1]);
+    if (bIdx >= 0) push(bIdx % MAP_W, (bIdx / MAP_W) | 0);
+    lines.push({ nodes, aIdx, bIdx });
+  }
+
+  // ---- 2. 江面上栅格化桥面（3 格宽） ----
+  for (const { nodes } of lines) {
+    for (let i = 1; i < nodes.length; i++) {
+      const [x0, y0] = nodes[i - 1], [x1, y1] = nodes[i];
+      const steps = Math.max(1, Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0)) * 5);
       for (let st = 0; st <= steps; st++) {
         const t = st / steps;
         const x = Math.round(x0 + (x1 - x0) * t);
@@ -531,7 +579,6 @@ function stampSpans(cells, height) {
     }
   }
 
-  // ---- 2. 岸线锚点 ----
   const bridgeCellsAll = [];
   for (let i = 0; i < cells.length; i++) if (cells[i] === CELL_BRIDGE) bridgeCellsAll.push(i);
 
@@ -539,115 +586,53 @@ function stampSpans(cells, height) {
   const sum = new Float64Array(cells.length);
   const wsum = new Float64Array(cells.length);
 
-  for (const s of SPANS) {
-    const head = s.pts[0], tail = s.pts[s.pts.length - 1];
-    const prevHead = s.pts[1], prevTail = s.pts[s.pts.length - 2];
-    // 朝江心（内）方向
-    const in0x = Math.sign(prevHead[0] - head[0]), in0y = Math.sign(prevHead[1] - head[1]);
-    const in1x = Math.sign(prevTail[0] - tail[0]), in1y = Math.sign(prevTail[1] - tail[1]);
-
-    const pathA = findShorePath(cells, head[0], head[1], -in0x, -in0y) || [];
-    const pathB = findShorePath(cells, tail[0], tail[1], -in1x, -in1y) || [];
-
-    const hA = pathA.length ? height[pathA[pathA.length - 1].y * MAP_W + pathA[pathA.length - 1].x]
-                            : BRIDGE_FALLBACK_H;
-    const hB = pathB.length ? height[pathB[pathB.length - 1].y * MAP_W + pathB[pathB.length - 1].x]
-                            : BRIDGE_FALLBACK_H;
-
-    // 中心线点列（世界无关，格坐标 + 弧长）
-    const nodes = [];
-    for (const p of pathA) nodes.push({ x: p.x, y: p.y, end: true });
-    for (let i = 0; i < s.pts.length; i++) nodes.push({ x: s.pts[i][0], y: s.pts[i][1], end: false });
-    for (const p of pathB) nodes.push({ x: p.x, y: p.y, end: true });
+  for (const { nodes, aIdx, bIdx } of lines) {
+    const hA = aIdx >= 0 ? height[aIdx] : BRIDGE_FALLBACK_H;
+    const hB = bIdx >= 0 ? height[bIdx] : BRIDGE_FALLBACK_H;
 
     // 弧长
     const cum = [0];
     for (let i = 1; i < nodes.length; i++) {
-      cum.push(cum[i - 1] + Math.hypot(nodes[i].x - nodes[i - 1].x, nodes[i].y - nodes[i - 1].y));
+      cum.push(cum[i - 1] + Math.hypot(nodes[i][0] - nodes[i - 1][0], nodes[i][1] - nodes[i - 1][1]));
     }
     const L = cum[cum.length - 1] || 1;
     // 拱高：0.04 * 长度，上限 6 m
     const crown = Math.min(6, Math.max(0, 0.04 * (L * CELL)));
 
-    // 沿折线密集取样，把高度写到覆盖到的桥格
+    // 沿折线密集取样。高度写在中心线格的 Chebyshev 邻域上：
+    // 3 格宽的桥面同一站用同一个 deck，避免两侧各算各的。
     for (let i = 1; i < nodes.length; i++) {
-      const a = nodes[i - 1], b = nodes[i];
+      const [ax, ay] = nodes[i - 1], [bx, by] = nodes[i];
       const segLen = cum[i] - cum[i - 1];
       const steps = Math.max(1, Math.round(segLen * 4));
       for (let st = 0; st <= steps; st++) {
         const f = st / steps;
         const t = (cum[i - 1] + segLen * f) / L;
-        const x = Math.round(a.x + (b.x - a.x) * f);
-        const y = Math.round(a.y + (b.y - a.y) * f);
-        if (x < 0 || y < 0 || x >= MAP_W || y >= MAP_H) continue;
-        const j = y * MAP_W + x;
-        if (cells[j] !== CELL_BRIDGE) continue;
+        const x = Math.round(ax + (bx - ax) * f);
+        const y = Math.round(ay + (by - ay) * f);
         const deck = hA + (hB - hA) * t + crown * Math.sin(Math.PI * t);
-        sum[j] += deck;
-        wsum[j] += 1;
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            const nx = x + dx, ny = y + dy;
+            if (nx < 0 || ny < 0 || nx >= MAP_W || ny >= MAP_H) continue;
+            const k = ny * MAP_W + nx;
+            if (cells[k] !== CELL_BRIDGE) continue;
+            sum[k] += deck;
+            wsum[k] += 1;
+          }
+        }
       }
     }
   }
 
   for (const j of bridgeCellsAll) {
-    if (wsum[j] > 0) height[j] = Math.max(3, sum[j] / wsum[j]);
-    else height[j] = Math.max(3, height[j] || BRIDGE_FALLBACK_H);
+    if (wsum[j] > 0) height[j] = Math.max(BRIDGE_MIN_DECK_H, sum[j] / wsum[j]);
+    else height[j] = Math.max(BRIDGE_MIN_DECK_H, height[j] || BRIDGE_FALLBACK_H);
   }
 
-  // ---- 3. 用 12% 纵坡约束松弛 ----
-  // 陆地格是硬约束（不动），桥格之间互相拉平；
-  // 反复迭代直到桥面与相邻陆地、以及相邻桥格的落差都不超过 3.6 m。
-  const MAX_STEP = BRIDGE_MAX_GRADE * CELL;   // 3.6 m / 30 m
-  for (let pass = 0; pass < 200; pass++) {
-    let worst = 0;
-    for (const j of bridgeCellsAll) {
-      const x = j % MAP_W, y = (j / MAP_W) | 0;
-      let h = height[j];
-      // 硬约束：与相邻陆地格的高差
-      for (const [dx, dy] of DIR4) {
-        const nx = x + dx, ny = y + dy;
-        if (nx < 0 || ny < 0 || nx >= MAP_W || ny >= MAP_H) continue;
-        const k = ny * MAP_W + nx;
-        if (cells[k] !== CELL_LAND) continue;
-        const excess = Math.abs(h - height[k]) - (MAX_STEP - 1e-3);
-        if (excess > 0) h += Math.sign(height[k] - h) * excess;
-      }
-      height[j] = h;
-      // 软约束：与相邻桥格的高差（记录最坏值判断收敛）
-      for (const [dx, dy] of DIR4) {
-        const nx = x + dx, ny = y + dy;
-        if (nx < 0 || ny < 0 || nx >= MAP_W || ny >= MAP_H) continue;
-        const k = ny * MAP_W + nx;
-        if (cells[k] !== CELL_BRIDGE) continue;
-        const d = Math.abs(height[j] - height[k]);
-        if (d > worst) worst = d;
-      }
-    }
-    // 桥格之间：每轮把超限对的中点拉近一半
-    for (const j of bridgeCellsAll) {
-      const x = j % MAP_W, y = (j / MAP_W) | 0;
-      for (const [dx, dy] of [[1, 0], [0, 1]]) {
-        const nx = x + dx, ny = y + dy;
-        if (nx >= MAP_W || ny >= MAP_H) continue;
-        const k = ny * MAP_W + nx;
-        if (cells[k] !== CELL_BRIDGE) continue;
-        const d = height[j] - height[k];
-        if (Math.abs(d) > MAX_STEP - 1e-3) {
-          const target = (height[j] + height[k]) * 0.5;
-          height[j] += (target - height[j]) * 0.5;
-          height[k] += (target - height[k]) * 0.5;
-        }
-      }
-    }
-    if (worst <= MAX_STEP - 1e-3) break;
-  }
-  // 桥面绝不能沉进江里
-  for (const j of bridgeCellsAll) height[j] = Math.max(1, height[j]);
-
-  // ---- 4. 标记 + 可行驶 ----
-  for (let i = 0; i < cells.length; i++) {
-    if (cells[i] === CELL_BRIDGE) BRIDGE_CELLS[i] = 1;
-  }
+  // ---- 3. 12% 纵坡松弛 + 标记 ----
+  relaxBridgeHeights(cells, height, bridgeCellsAll);
+  for (const j of bridgeCellsAll) bridges[j] = 1;
 }
 
 
@@ -681,121 +666,205 @@ const districtIndex = buildDistrictIndex();
 /**
  * 路网连通性修复。
  *
- * 1) 4 邻域 flood fill 求出所有道路连通块；
- *    小于 12 格的碎片直接抹掉（它们只是区域边界上的孤立网格线，
- *    留着会让人在荒山上看到断头路），但含桥面的碎片必须保留 ——
- *    那是真正跨江的桥。
- * 2) 剩下的每个非最大连通块，找与最大块最近的一对格，
- *    沿「先 x 后 z」的 L 形折线补路，直到只剩一个连通块。
+ * 1) 4 邻域 flood fill 求出所有道路连通块；小于 12 格的碎片直接抹掉
+ *    （它们只是区域边界上的孤立网格线，留着会让人在荒山上看到断头路），
+ *    但含桥面的碎片必须保留 —— 那是真正跨江的桥。
+ * 2) 剩下的每个非最大连通块，用**只走陆地**的 Dijkstra 接到主干：
+ *    - 不许穿水（旧实现沿 L 形折线把水格改造成桥，凭空造出 18 格假桥，
+ *      其中 4 格还贴着地图边界，与 SPANS 里的真桥毫无关系）；
+ *    - 不许过地标保留格；
+ *    - 每一步都要满足可攀爬高差（MAX_CLIMB），接出来的路才开得动。
+ *    找不到可行路径的碎片直接丢弃，绝不为了「连通块 = 1」硬造桥。
  */
-function connectRoads(road, cells) {
-  const lab = new Int32Array(MAP_W * MAP_H).fill(-1);
-  const comps = [];
-  const stack = [];
+function connectRoads(road, cells, height) {
+  const N = MAP_W * MAP_H;
+  const maxStep = MAX_CLIMB + 1e-6;
+  const climbOk = (a, b) => Math.abs(height[a] - height[b]) <= maxStep;
 
-  for (let i = 0; i < road.length; i++) {
-    if (!road[i] || lab[i] >= 0) continue;
-    const id = comps.length;
-    const cellsOf = [];
-    stack.length = 0;
-    stack.push(i);
-    lab[i] = id;
-    while (stack.length) {
-      const c = stack.pop();
-      cellsOf.push(c);
-      const x = c % MAP_W, y = (c / MAP_W) | 0;
-      for (let d = 0; d < 4; d++) {
-        const nx = x + (d === 0 ? 1 : d === 1 ? -1 : 0);
-        const ny = y + (d === 2 ? 1 : d === 3 ? -1 : 0);
-        if (nx < 0 || ny < 0 || nx >= MAP_W || ny >= MAP_H) continue;
-        const j = ny * MAP_W + nx;
-        if (road[j] && lab[j] < 0) { lab[j] = id; stack.push(j); }
+  const neighbours = (i, out) => {
+    out.length = 0;
+    const x = i % MAP_W, y = (i / MAP_W) | 0;
+    if (x + 1 < MAP_W) out.push(y * MAP_W + x + 1);
+    if (x > 0) out.push(y * MAP_W + x - 1);
+    if (y + 1 < MAP_H) out.push((y + 1) * MAP_W + x);
+    if (y > 0) out.push((y - 1) * MAP_W + x);
+    return out;
+  };
+  const nb = [];
+
+  const collect = () => {
+    const lab = new Int32Array(N).fill(-1);
+    const out = [];
+    const stack = [];
+    for (let i = 0; i < N; i++) {
+      if (!road[i] || lab[i] >= 0) continue;
+      const id = out.length;
+      const cellsOf = [];
+      stack.length = 0;
+      stack.push(i);
+      lab[i] = id;
+      while (stack.length) {
+        const c = stack.pop();
+        cellsOf.push(c);
+        neighbours(c, nb);
+        for (const j of nb) if (road[j] && lab[j] < 0) { lab[j] = id; stack.push(j); }
+      }
+      out.push(cellsOf);
+    }
+    return out;
+  };
+
+  /** 0/1 权 Dijkstra：已有道路格 cost 0，新铺一格 cost 1；返回路径（含两端）或 null */
+  const findPath = (from, target) => {
+    const dist = new Float64Array(N).fill(Infinity);
+    const prev = new Int32Array(N).fill(-1);
+    const heap = [];
+    const less = (a, b) => heap[a][0] < heap[b][0] || (heap[a][0] === heap[b][0] && heap[a][1] < heap[b][1]);
+    const push = (c, i) => {
+      heap.push([c, i]);
+      let k = heap.length - 1;
+      while (k > 0) {
+        const p = (k - 1) >> 1;
+        if (!less(k, p)) break;
+        const t = heap[p]; heap[p] = heap[k]; heap[k] = t;
+        k = p;
+      }
+    };
+    const pop = () => {
+      const top = heap[0], last = heap.pop();
+      if (heap.length) {
+        heap[0] = last;
+        let k = 0;
+        for (;;) {
+          const l = 2 * k + 1, r = l + 1;
+          let m = k;
+          if (l < heap.length && less(l, m)) m = l;
+          if (r < heap.length && less(r, m)) m = r;
+          if (m === k) break;
+          const t = heap[m]; heap[m] = heap[k]; heap[k] = t;
+          k = m;
+        }
+      }
+      return top;
+    };
+    for (const i of from) { dist[i] = 0; push(0, i); }
+    let goal = -1;
+    while (heap.length) {
+      const [cost, i] = pop();
+      if (cost > dist[i]) continue;
+      if (target.has(i)) { goal = i; break; }
+      neighbours(i, nb);
+      for (const j of nb) {
+        if (cells[j] === CELL_WATER) continue;     // 不穿水
+        if (LANDMARK_CELLS.has(j)) continue;        // 不占地标
+        if (!climbOk(i, j)) continue;              // 坡度必须能爬
+        const nc = cost + (road[j] ? 0 : 1);
+        if (nc < dist[j]) { dist[j] = nc; prev[j] = i; push(nc, j); }
       }
     }
-    comps.push(cellsOf);
-  }
+    if (goal < 0) return null;
+    const path = [];
+    for (let c = goal; c !== -1; c = prev[c]) {
+      path.push(c);
+      if (dist[c] === 0) break;
+    }
+    return path.reverse();
+  };
+
+  const countComponents = () => {
+    const seen = new Uint8Array(N);
+    let n = 0;
+    const stack = [];
+    for (let i = 0; i < N; i++) {
+      if (!road[i] || seen[i]) continue;
+      n++;
+      stack.length = 0;
+      stack.push(i);
+      seen[i] = 1;
+      while (stack.length) {
+        const c = stack.pop();
+        neighbours(c, nb);
+        for (const j of nb) if (road[j] && !seen[j]) { seen[j] = 1; stack.push(j); }
+      }
+    }
+    return n;
+  };
 
   let dropped = 0;
-  const kept = [];
-  for (const cellsOf of comps) {
-    if (cellsOf.length < 12 && !cellsOf.some((c) => cells[c] === CELL_BRIDGE)) {
-      for (const c of cellsOf) { road[c] = 0; lab[c] = -1; }
-      dropped++;
-    } else {
-      kept.push(cellsOf);
-    }
-  }
-
-  // 最大块为主干
-  let main = 0;
-  for (let k = 1; k < kept.length; k++) {
-    if (kept[k].length > kept[main].length) main = k;
-  }
-  const mainCells = kept[main] ? kept[main].slice() : [];
   let connectors = 0;
+  let unconnected = 0;
 
-  const others = kept.filter((_, k) => k !== main);
-  // 大的先接，避免小碎片把主干拉偏
-  others.sort((a, b) => b.length - a.length);
-  for (const comp of others) {
-    if (!comp.length) continue;
-    let bestD = Infinity, bestA = -1, bestB = -1;
-    for (const a of comp) {
-      const ax = a % MAP_W, ay = (a / MAP_W) | 0;
-      for (const b of mainCells) {
-        const bx = b % MAP_W, by = (b / MAP_W) | 0;
-        const dx = ax - bx, dy = ay - by;
-        const d = dx * dx + dy * dy;
-        if (d < bestD) { bestD = d; bestA = a; bestB = b; }
+  // ---- 1. 丢碎片（含桥面的必须留下，那是真正跨江的桥） ----
+  const comps = collect();
+  if (comps.length > 1) {
+    let mainK = 0;
+    for (let k = 1; k < comps.length; k++) if (comps[k].length > comps[mainK].length) mainK = k;
+    for (let k = 0; k < comps.length; k++) {
+      if (k === mainK) continue;
+      if (comps[k].some((c) => cells[c] === CELL_BRIDGE)) continue;
+      if (comps[k].length < 12) {
+        for (const c of comps[k]) road[c] = 0;
+        dropped++;
+        comps[k] = null;
       }
     }
-    if (bestA < 0 || bestB < 0) continue;
 
-    const ax = bestA % MAP_W, ay = (bestA / MAP_W) | 0;
-    const bx = bestB % MAP_W, by = (bestB / MAP_W) | 0;
-    const sx = Math.min(ax, bx), ex = Math.max(ax, bx);
-    const sz = Math.min(ay, by), ez = Math.max(ay, by);
-    for (let x = sx; x <= ex; x++) {
-      const j = ay * MAP_W + x;
-      if (!road[j]) { road[j] = 1; mainCells.push(j); }
+    // ---- 2. 只走陆地接通剩下的块 ----
+    const main = new Set(comps[mainK]);
+    const pending = comps.filter((c) => c && c !== comps[mainK]);
+    pending.sort((a, b) => b.length - a.length);
+    for (const comp of pending) {
+      const path = findPath(comp, main);
+      if (!path) {
+        // 只能靠水接上：含桥的块保留（它在等真实桥），其余丢弃
+        if (!comp.some((c) => cells[c] === CELL_BRIDGE)) {
+          for (const c of comp) road[c] = 0;
+          dropped++;
+        } else {
+          unconnected++;
+        }
+        continue;
+      }
+      let fresh = 0;
+      for (const i of path) {
+        if (!road[i]) { road[i] = 1; fresh++; }
+        main.add(i);
+      }
+      for (const i of comp) main.add(i);
+      if (fresh) connectors++;
     }
-    for (let y = sz; y <= ez; y++) {
-      const j = y * MAP_W + bx;
-      if (!road[j]) { road[j] = 1; mainCells.push(j); }
-    }
-    connectors++;
-
-    // 补上的格子并入主干，后续连通块直接对接主干
-    for (const c of comp) mainCells.push(c);
   }
 
-  return { components: kept.length, connectors, dropped };
+  return { components: countComponents(), connectors, dropped, unconnected };
 }
 
-/** 统计道路 4 连通块数量 */
-function countRoadComponents(road) {
-  const seen = new Uint8Array(road.length);
-  const stack = [];
-  let n = 0;
-  for (let i = 0; i < road.length; i++) {
-    if (!road[i] || seen[i]) continue;
-    n++;
-    stack.length = 0;
-    stack.push(i);
-    seen[i] = 1;
-    while (stack.length) {
-      const c = stack.pop();
-      const x = c % MAP_W, y = (c / MAP_W) | 0;
-      for (let d = 0; d < 4; d++) {
-        const nx = x + (d === 0 ? 1 : d === 1 ? -1 : 0);
-        const ny = y + (d === 2 ? 1 : d === 3 ? -1 : 0);
+/**
+ * 整理地形：相邻陆地格的高差只允许两种形态 ——
+ *   ≤ MAX_CLIMB（能爬上去的坡）或 > WALL_STEP（city.js 会立挡土墙的坎）。
+ * 旧地形在 (4.5, 6] 这段有 621 处：既爬不上去、又不会立墙，等于隐形墙。
+ * 只下压较高的一侧（不抬山、不改水面），所以山头轮廓保持原样。
+ */
+function enforceClimbOrWall(cells, height) {
+  for (let pass = 0; pass < 200; pass++) {
+    let changed = 0;
+    for (let i = 0; i < cells.length; i++) {
+      if (cells[i] !== CELL_LAND) continue;
+      const x = i % MAP_W, y = (i / MAP_W) | 0;
+      for (const [dx, dy] of DIR4) {
+        const nx = x + dx, ny = y + dy;
         if (nx < 0 || ny < 0 || nx >= MAP_W || ny >= MAP_H) continue;
         const j = ny * MAP_W + nx;
-        if (road[j] && !seen[j]) { seen[j] = 1; stack.push(j); }
+        if (j <= i || cells[j] !== CELL_LAND) continue;
+        const d = height[j] - height[i];
+        const ad = Math.abs(d);
+        if (ad <= MAX_CLIMB + 1e-9 || ad > WALL_STEP) continue;
+        const hi = d > 0 ? j : i, lo = d > 0 ? i : j;
+        const target = height[lo] + MAX_CLIMB;
+        if (target < height[hi] - 1e-9) { height[hi] = target; changed++; }
       }
     }
+    if (!changed) break;
   }
-  return n;
 }
 
 /**
@@ -804,13 +873,15 @@ function countRoadComponents(road) {
  */
 export function buildMap() {
   const cells = rasterizeWater();
-  // 除江面外都是陆地
-  for (let i = 0; i < cells.length; i++) if (cells[i] !== CELL_WATER) cells[i] = CELL_LAND;
-
   erode(cells, 1);
 
   const height = buildHeight(cells);
-  stampSpans(cells, height);
+  enforceClimbOrWall(cells, height);
+
+  // 桥面在整理后的地形上落位：引桥高度直接读锚点陆地的高度
+  const bridges = new Int32Array(MAP_W * MAP_H);
+  stampSpans(cells, height, bridges);
+  BRIDGE_CELLS = bridges;
 
   // 绿地
   const green = new Uint8Array(MAP_W * MAP_H);
@@ -844,11 +915,8 @@ export function buildMap() {
     if (cells[i] === CELL_LAND) road[i] = 0;
   }
 
-  const roadStats = connectRoads(road, cells);
-  // 连通块数按修补后的结果重新统计（期望值 1）
-  roadStats.components = countRoadComponents(road);
-
-  return { cells, dist: districtIndex, road, green, height, roadStats, bridges: BRIDGE_CELLS };
+  const roadStats = connectRoads(road, cells, height);
+  return { cells, dist: districtIndex, road, green, height, roadStats, bridges };
 }
 
 /** 取某格所属区域 */

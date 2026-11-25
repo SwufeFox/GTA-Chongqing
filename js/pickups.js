@@ -3,8 +3,9 @@
    ============================================================ */
 
 import * as THREE from '../vendor/three.module.js';
-import { G, isDrivable, cellToWorld, terrainHeightAt } from './state.js';
+import { G, isDrivable, cellToWorld, surfaceHeightAt } from './state.js';
 import { makeRng, randRange } from './core.js';
+import { AMMO_CEIL } from './economy.js';
 
 const rng = makeRng(884422);
 let group = null;
@@ -42,7 +43,7 @@ export function initPickups(scene, map) {
 export function addPickup(x, z, kind, value = 0) {
   if (!group) return null;
 
-  const y = terrainHeightAt(x, z) + 0.85;
+  const y = surfaceHeightAt(x, z) + 0.85;
   const item = new THREE.Group();
   const colors = { ammo: 0x3b4d2b, cash: 0x62ba6e, armor: 0x1e2c3e, medkit: 0xf4f7fb };
   const col = colors[kind] ?? 0xffffff;
@@ -106,6 +107,32 @@ export function addPickup(x, z, kind, value = 0) {
   G.pickups.push(pk);
   return pk;
 }
+/** 垂直门限（米）：脚底/轮底相对拾取物基准 y。同层差约 0.85，桥面最低 3 m */
+export const PICKUP_Y_GATE = 2.0;
+
+/**
+ * 实际上在用的世界坐标。
+ * player.y 是脚底（= surfaceHeightAt），上车后 updatePlayer 提前 return，
+ * y/xz 停在上车前的地面；载具 v.y 是轮底贴地高度，和脚底同一基准。
+ */
+export function actorWorldPos(p) {
+  const v = p?.inVehicle;
+  if (v && Number.isFinite(v.x) && Number.isFinite(v.z)) {
+    return { x: v.x, y: Number.isFinite(v.y) ? v.y : (p.y ?? 0), z: v.z };
+  }
+  return { x: p?.x ?? 0, y: Number.isFinite(p?.y) ? p.y : 0, z: p?.z ?? 0 };
+}
+
+/** 水平 reachXZ 内、且垂直差小于 PICKUP_Y_GATE 才算可捡。pk.y 优先，否则用 mesh */
+export function canTakePickup(actorY, pk, ax, az, reachXZ = 1.9) {
+  if (!pk || pk.taken) return false;
+  if (!Number.isFinite(actorY) || !Number.isFinite(ax) || !Number.isFinite(az)) return false;
+  const py = Number.isFinite(pk.y) ? pk.y
+    : (Number.isFinite(pk.mesh?.position?.y) ? pk.mesh.position.y : NaN);
+  if (!Number.isFinite(py) || !Number.isFinite(pk.x) || !Number.isFinite(pk.z)) return false;
+  return Math.hypot(pk.x - ax, pk.z - az) < reachXZ && Math.abs(actorY - py) < PICKUP_Y_GATE;
+}
+
 
 /** 每帧：旋转 + 贴地起伏 + 拾取判定 */
 export function updatePickups(dt) {
@@ -118,16 +145,18 @@ export function updatePickups(dt) {
     pk.mesh.rotation.y += dt * 1.6;
     pk.mesh.position.y = pk.y + Math.sin(pk.bob) * 0.14;
 
-    const d = Math.hypot(pk.x - p.x, pk.z - p.z);
-    if (d < 1.9) {
+    const a = actorWorldPos(p);
+    if (canTakePickup(a.y, pk, a.x, a.z)) {
       pk.taken = true;
       pk.mesh.visible = false;
       if (pk.kind === 'ammo') {
-        G.ammo.pistol = Math.min(120, G.ammo.pistol + 18);
-        G.ammo.smg = Math.min(240, G.ammo.smg + 40);
-        G.ammo.shotgun = Math.min(40, G.ammo.shotgun + 6);
+        G.ammo.pistol = Math.min(AMMO_CEIL.pistol, (G.ammo.pistol || 0) + 18);
+        G.ammo.smg = Math.min(AMMO_CEIL.smg, (G.ammo.smg || 0) + 40);
+        G.ammo.shotgun = Math.min(AMMO_CEIL.shotgun, (G.ammo.shotgun || 0) + 6);
+        G.ammo.rifle = Math.min(AMMO_CEIL.rifle, (G.ammo.rifle || 0) + 24);
+        G.ammo.sniper = Math.min(AMMO_CEIL.sniper, (G.ammo.sniper || 0) + 3);
         G.audio?.sfx('pickup');
-        showPickupToast('弹药箱', '手枪 +18 / 冲锋枪 +40 / 霰弹 +6');
+        showPickupToast('弹药箱', '手枪+18 / 冲锋+40 / 霰弹+6 / 步枪+24');
       } else if (pk.kind === 'cash') {
         G.money += pk.value;
         G.audio?.sfx('pickup');

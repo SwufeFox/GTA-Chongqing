@@ -26,6 +26,7 @@ export const SHOP = Object.freeze({
   ammoPistol: 1.2,
   ammoSmg: 0.8,
   ammoShotgun: 4,
+  ammoRifle: 2.0,
   ammoSniper: 5,
   armor: 250,
 });
@@ -33,10 +34,10 @@ export const SHOP = Object.freeze({
 /** 弹药上限：与街上拾取物完全一致 */
 export const AMMO_CEIL = Object.freeze({ pistol: 120, smg: 240, shotgun: 40, rifle: 180, sniper: 20 });
 
-/** 买枪自带的弹匣（街上不刷这些弹，没有别的补弹来源） */
+/** 买枪自带的弹匣 */
 const STARTER_MAG = { rifle: 90, sniper: 10 };
 
-/** 橱窗的九行 */
+/** 橱窗货架 */
 export const SHOP_ROWS = Object.freeze([
   { key: 'pistol', label: '手枪', sub: '制式手枪', kind: 'weapon', weapon: 'pistol' },
   { key: 'smg', label: '冲锋枪', sub: '连发压制', kind: 'weapon', weapon: 'smg' },
@@ -45,6 +46,8 @@ export const SHOP_ROWS = Object.freeze([
   { key: 'sniper', label: '狙击枪', sub: '两百米一枪', kind: 'weapon', weapon: 'sniper' },
   { key: 'ammoPistol', label: '手枪弹 × 30', sub: '合装', kind: 'ammo', ammo: 'pistol', qty: 30 },
   { key: 'ammoSmg', label: '冲锋枪弹 × 60', sub: '弹匣', kind: 'ammo', ammo: 'smg', qty: 60 },
+  { key: 'ammoShotgun', label: '霰弹 × 10', sub: '鹿弹盒', kind: 'ammo', ammo: 'shotgun', qty: 10 },
+  { key: 'ammoRifle', label: '步枪弹 × 45', sub: '制式弹匣', kind: 'ammo', ammo: 'rifle', qty: 45 },
   { key: 'ammoSniper', label: '狙击弹 × 5', sub: '精确弹', kind: 'ammo', ammo: 'sniper', qty: 5 },
   { key: 'armor', label: '护甲', sub: '补满 100', kind: 'armor' },
 ]);
@@ -53,7 +56,7 @@ export const SHOP_ROWS = Object.freeze([
 export function priceOf(key, qty) {
   const unit = SHOP[key];
   if (unit == null) return Infinity;
-  if (key === 'ammoPistol' || key === 'ammoSmg' || key === 'ammoShotgun' || key === 'ammoSniper') {
+  if (key === 'ammoPistol' || key === 'ammoSmg' || key === 'ammoShotgun' || key === 'ammoRifle' || key === 'ammoSniper') {
     const n = Number.isFinite(qty) ? qty : 1;
     return Math.max(1, Math.round(unit * n));
   }
@@ -111,7 +114,9 @@ export function accrueAssets(now = Date.now()) {
     const a = G.assets[p.id];
     if (!a || !a.bought) continue;
     if (!a.lastTick) { a.lastTick = now; continue; }
-    const dt = Math.max(0, now - a.lastTick) / 1000;
+    const dt = (now - a.lastTick) / 1000;
+    // 系统时钟回拨 / 存档来自未来：把时间戳拉回现在，否则进账会永久停摆
+    if (dt < 0) { a.lastTick = now; continue; }
     if (dt <= 0) continue;
     const cap = p.daily * 3;
     a.pending = Math.min(cap, (a.pending || 0) + p.daily * PER_SECOND * dt);
@@ -234,6 +239,7 @@ export function nearProperty() {
    ============================================================ */
 
 let uiRefs = null;
+let shopReturnMode = 'play';   // 枪店是从哪个模式打开的（通常是 play）
 const rowEls = new Map();
 
 function sfx(name, volume) {
@@ -266,7 +272,15 @@ function buildShopUI() {
   rows.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-shop-key]');
     if (!btn) return;
-    buy(btn.dataset.shopKey, btn.dataset.shopQty ? Number(btn.dataset.shopQty) : undefined);
+    const res = buy(btn.dataset.shopKey, btn.dataset.shopQty ? Number(btn.dataset.shopQty) : undefined);
+    if (res.ok) return;
+    // 买不成必须有回音：以前点现金不够的货架完全没反应
+    if (res.reason === 'money') toast('钱不够', `${formatMoney(res.price)} · 手里 ${formatMoney(res.money)}`);
+    else if (res.reason === 'full') toast('已经满了', '');
+    else if (res.reason === 'held') toast('已持有', '');
+    else if (res.reason === 'no-ammo') toast('缺弹', '先买弹药再买枪');
+    else if (res.reason === 'stock') toast('断货', '');
+    sfx('ui');
   });
   close?.addEventListener('click', closeShop);
   document.getElementById('shop')?.addEventListener('click', (e) => {
@@ -316,21 +330,26 @@ export function refreshShop() {
 
 /** 打开枪店（E 键 / 控制台直接调用） */
 export function openShop() {
+  // 只允许从街上打开：结算 / 简报 / 过场里被调用会把模式机搞坏
+  if (G.mode !== 'play') return false;
   buildShopUI();
   if (!uiRefs) return false;
+  shopReturnMode = G.mode;
   uiRefs.shop.classList.remove('hidden');
   G.mode = 'shop';
   if (document.pointerLockElement) document.exitPointerLock?.();
+  G.audio?.setEngine?.(false);
   refreshShop();
   sfx('ui');
   return true;
 }
 
-/** 关闭枪店，回到街上 */
+/** 关闭枪店，回到打开前的模式 */
 export function closeShop() {
   if (!uiRefs) return false;
   uiRefs.shop.classList.add('hidden');
-  if (G.mode === 'shop') G.mode = 'play';
+  if (G.mode === 'shop') G.mode = shopReturnMode || 'play';
+  shopReturnMode = 'play';
   sfx('ui');
   return true;
 }
@@ -359,23 +378,27 @@ export function buy(item, qty) {
     return { ok: true, price, money: G.money };
   }
 
-  if (item === 'ammoPistol' || item === 'ammoSmg' || item === 'ammoShotgun' || item === 'ammoSniper') {
+  if (item === 'ammoPistol' || item === 'ammoSmg' || item === 'ammoShotgun' || item === 'ammoRifle' || item === 'ammoSniper') {
     const ammo = item === 'ammoPistol' ? 'pistol'
       : item === 'ammoSmg' ? 'smg'
+      : item === 'ammoRifle' ? 'rifle'
       : item === 'ammoSniper' ? 'sniper' : 'shotgun';
     const pack = item === 'ammoPistol' ? 30
       : item === 'ammoSmg' ? 60
+      : item === 'ammoRifle' ? 45
       : item === 'ammoSniper' ? 5 : 10;
-    const n = Number.isFinite(qty) ? Math.max(1, Math.round(qty)) : pack;
+    const requested = Number.isFinite(qty) ? Math.max(1, Math.round(qty)) : pack;
     const room = AMMO_CEIL[ammo] - (G.ammo[ammo] || 0);
     if (room <= 0) return { ok: false, reason: 'full' };
+    // 只卖装得下的部分，按实际发数收钱：不能收 30 发却只给 5 发
+    const n = Math.min(requested, room);
     const price = priceOf(item, n);
     if ((G.money || 0) < price) return { ok: false, reason: 'money', price, money: G.money || 0 };
     G.money -= price;
     G.ammo[ammo] = Math.min(AMMO_CEIL[ammo], (G.ammo[ammo] || 0) + n);
     sfx('pickup');
-    const label = ammo === 'pistol' ? '手枪' : ammo === 'smg' ? '冲锋枪' : ammo === 'sniper' ? '狙击' : '霰弹';
-    toast(item === 'ammoShotgun' ? '霰弹' : item === 'ammoSniper' ? '狙击弹' : '弹药', `${label} ${G.ammo[ammo]} 发`);
+    const label = ammo === 'pistol' ? '手枪' : ammo === 'smg' ? '冲锋枪' : ammo === 'rifle' ? '步枪' : ammo === 'sniper' ? '狙击' : '霰弹';
+    toast(item === 'ammoShotgun' ? '霰弹' : item === 'ammoRifle' ? '步枪弹' : item === 'ammoSniper' ? '狙击弹' : '弹药', `${label} ${G.ammo[ammo]} 发`);
     refreshShop();
     return { ok: true, price, money: G.money, ammo: G.ammo[ammo] };
   }

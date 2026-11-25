@@ -246,10 +246,16 @@ export function createPlayer() {
     });
   }
 
-  /* --- 夹克身份细节：拉链头 / 翻领边 / 腰带挂具 / 右胯枪套 --- */
+  /* --- 夹克身份细节：拉链头 / 翻领边 / 脊柱战术骨节 / 胸挂扣 / 腰带挂具 / 右胯枪套 --- */
   /* 拉链头：门襟顶端的金属滑块 + 拉环 */
   put(mMetal, roundedBox(0.016, 0.030, 0.012, 0.004, 1), { y: 1.272, z: 0.168 });
   put(mMetal, roundedBox(0.010, 0.022, 0.008, 0.003, 1), { y: 1.248, z: 0.170, rx: 0.30 });
+  /* 胸口战术插扣 + 背部脊柱机能骨节与微光信号条 */
+  put(mMetal, new THREE.BoxGeometry(0.044, 0.026, 0.018), { x: 0.082, y: 1.268, z: 0.146, ry: 0.24 });
+  for (let i = 0; i < 3; i++) {
+    put(mMetal, new THREE.BoxGeometry(0.046, 0.028, 0.016), { x: 0, y: 1.18 + i * 0.058, z: -0.150 });
+  }
+  put(mStripe, new THREE.BoxGeometry(0.014, 0.014, 0.012), { x: 0, y: 1.38, z: -0.142 });
   /* 翻领：从立领向胸口收成 V 字的两条包边 */
   for (const side of [-1, 1]) {
     put(mTrim, roundedBox(0.014, 0.105, 0.010, 0.004, 1), {
@@ -438,8 +444,10 @@ export function createPlayer() {
     put(mLeather, roundedBox(0.095, 0.095, 0.038, 0.016, 2), { y: -0.01, z: 0.062 });
     flush(knee);
 
-    /* 机能战靴 + 橡胶大底 + 青色鞋跟反光点 */
+    /* 机能战靴 + 踝部护带 + 橡胶大底 + 青色鞋跟反光点 */
     put(mShoe, roundedBox(0.142, 0.125, 0.16, 0.032, 2), { y: -0.35, z: 0.008 });
+    put(mLeather, new THREE.BoxGeometry(0.148, 0.030, 0.168), { y: -0.312, z: 0.010 });
+    put(mStripe, new THREE.BoxGeometry(0.056, 0.012, 0.014), { y: -0.312, z: 0.092 });
     put(mShoe, roundedBox(0.152, 0.095, 0.285, 0.038, 3), { y: -0.432, z: 0.052 });
     put(mLeather, roundedBox(0.158, 0.032, 0.294, 0.012, 2), { y: -0.470, z: 0.052 });
     put(mStripe, roundedBox(0.158, 0.010, 0.04, 0.003, 1), { y: -0.455, z: -0.088 });
@@ -475,7 +483,9 @@ export function createPlayer() {
     put(mTrim, new THREE.CylinderGeometry(0.054, 0.050, 0.036, 12), { y: -0.195 });
     if (side < 0) {
       put(mMetal, new THREE.CylinderGeometry(0.047, 0.046, 0.036, 10), { y: -0.228 });
+      put(mMetal, new THREE.BoxGeometry(0.022, 0.095, 0.056), { x: -0.046, y: -0.145, z: 0 });
       put(mStripe, new THREE.BoxGeometry(0.022, 0.022, 0.012), { x: -0.044, y: -0.228, z: 0.012 });
+      put(mStripe, new THREE.BoxGeometry(0.010, 0.064, 0.018), { x: -0.056, y: -0.145, z: 0.010 });
     }
     flush(elbow);
 
@@ -689,7 +699,7 @@ export function createPlayer() {
 /** 让玩家出现在世界某点 */
 export function placePlayer(p, x, z) {
   p.x = x; p.z = z; p.vx = 0; p.vz = 0; p.vy = 0;
-  p.y = terrainHeightAt(x, z);
+  p.y = surfaceHeightAt(x, z);
   p.grounded = true;
   p.obj.position.set(x, p.y, z);
 }
@@ -749,7 +759,7 @@ function computeCrosshairTarget(ray, maxRange = 180) {
         }
       }
     }
-    const gy = terrainHeightAt(px, pz);
+    const gy = surfaceHeightAt(px, pz);
     if (py <= gy + 0.05) {
       return new THREE.Vector3(px, gy + 0.05, pz);
     }
@@ -794,7 +804,7 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
     if (p.muzzleFlash.visible) p.muzzleFlash.rotation.z += dt * 45;
   }
 
-  // 驾驶中：汽车隐藏模型；摩托车保留骑乘坐姿
+  // 驾驶中：汽车隐藏模型；摩托车保留骑乘坐姿（极速或 Shift 冲刺时前倾俯伏）
   if (p.inVehicle) {
     p.entering = null;
     const v = p.inVehicle;
@@ -802,23 +812,26 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
       p.obj.visible = true;
       p.gun.visible = false;
       const c = Math.cos(v.angle), s = Math.sin(v.angle);
-      const seatY = (v.y ?? terrainHeightAt(v.x, v.z)) + 0.34;
-      p.obj.position.set(v.x - c * 0.14, seatY, v.z - s * 0.14);
-      p.obj.rotation.set(0, Math.PI * 0.5 - v.angle, -(v.bodyRoll || 0) * 0.85);
+      const seatY = (v.y ?? surfaceHeightAt(v.x, v.z)) + 0.34;
+      const tuck = v.boosting ? 0.24 : clamp(Math.abs(v.speed) / 38, 0, 1) * 0.11;
+      p.obj.position.set(v.x - c * (0.14 - tuck * 0.16), seatY, v.z - s * (0.14 - tuck * 0.16));
+      p.obj.rotation.order = 'YZX';
+      p.obj.rotation.set(tuck, Math.PI * 0.5 - v.angle, -(v.bodyRoll || 0) * 0.85);
       p.legs[0].rotation.set(-0.78, 0, -0.34);
       p.legs[1].rotation.set(-0.78, 0, 0.34);
       p.legs[0].userData.knee.rotation.x = 1.05;
       p.legs[1].userData.knee.rotation.x = 1.05;
-      p.arms[0].rotation.set(-1.08, 0, 0.18);
-      p.arms[1].rotation.set(-1.08, 0, -0.18);
-      p.arms[0].userData.elbow.rotation.x = 0.45;
-      p.arms[1].userData.elbow.rotation.x = 0.45;
+      p.arms[0].rotation.set(-1.08 - tuck * 0.65, 0, 0.18);
+      p.arms[1].rotation.set(-1.08 - tuck * 0.65, 0, -0.18);
+      p.arms[0].userData.elbow.rotation.x = 0.45 + tuck * 0.7;
+      p.arms[1].userData.elbow.rotation.x = 0.45 + tuck * 0.7;
     } else {
       p.obj.visible = false;
     }
     return;
   }
   p.obj.visible = true;
+  p.obj.rotation.order = 'XYZ';
   p.obj.rotation.z = damp(p.obj.rotation.z, 0, 18, dt);
 
   // 平滑跑向较近一侧车门并上车（0.28 秒过渡动画）
@@ -837,7 +850,7 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
       const ease = k * (2 - k);
       p.x = ent.startX + (doorX - ent.startX) * ease;
       p.z = ent.startZ + (doorZ - ent.startZ) * ease;
-      p.y = terrainHeightAt(p.x, p.z);
+      p.y = surfaceHeightAt(p.x, p.z);
       p.angle = Math.atan2(doorX - ent.startX, doorZ - ent.startZ);
       p.walkPhase += 11 * dt;
       const sw = Math.sin(p.walkPhase);
@@ -864,10 +877,10 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
   const sprint = input.down('ShiftLeft', 'ShiftRight') && !ads;
   const moving = (axis.x !== 0 || axis.y !== 0);
 
-  /* Ctrl 翻滚：按当前移动方向起身；站定时朝面朝方向。
+  /* Ctrl / LeftAlt 翻滚：按当前移动方向起身；站定时朝面朝方向。
      冷却 1.1 秒，翻滚期间不再是普通移动。 */
   let rolling = !!p.roll;
-  if (!rolling && input.hit('ControlLeft')) {
+  if (!rolling && input.hit('ControlLeft', 'ControlRight', 'AltLeft')) {
     let rdx, rdz;
     if (moving) {
       camera.getWorldDirection(_camFwd);
@@ -904,7 +917,7 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
     if (aiming) sp *= AIM_SPEED_MUL;
 
     // 山城手感：上坡略慢，下坡略快
-    const ahead = terrainHeightAt(p.x + dx * 2.2, p.z + dz * 2.2);
+    const ahead = surfaceHeightAt(p.x + dx * 2.2, p.z + dz * 2.2);
     const grade = (ahead - p.y) / 2.2;
     if (grade > 0.12) sp *= clamp(1 - (grade - 0.12) * 1.9, 0.35, 1);
     else if (grade < -0.12) sp *= 1.12;
@@ -926,25 +939,42 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
     }
   }
 
-  // 跳跃（含 0.10s 土狼时间，台阶边缘起跳不吞输入）
+  // 跳跃（0.10s 土狼时间 + 0.12s 输入缓冲 + 松键可变跳高）
   if (p.grounded) p.coyoteTimer = 0.10;
   else p.coyoteTimer = Math.max(0, (p.coyoteTimer || 0) - dt);
-  if (input.hit('Space') && !rolling && (p.grounded || p.coyoteTimer > 0)) {
-    p.vy = 6.6;
+  if (input.hit('Space')) p.jumpBuffer = 0.12;
+  else p.jumpBuffer = Math.max(0, (p.jumpBuffer || 0) - dt);
+  if (!rolling && p.jumpBuffer > 0 && (p.grounded || p.coyoteTimer > 0)) {
+    p.vy = 6.8;
     p.grounded = false;
     p.coyoteTimer = 0;
+    p.jumpBuffer = 0;
+  }
+  if (!p.grounded && p.vy > 2.2 && !input.down('Space')) {
+    p.vy -= 14 * dt;
   }
 
   // X/Z 分轴试步移动 + 禁入深水 + 按坡度限行（不再按格子高度差一刀切）
   const canStepTo = (tx, tz) => {
     const tc = worldToCell(tx, tz);
     if (!isDrivable(tc.cx, tc.cy)) return false;        // 水 / 出界
-    const stepLen = Math.hypot(tx - p.x, tz - p.z);
-    const rise = surfaceHeightAt(tx, tz) - surfaceHeightAt(p.x, p.z);
-    /* 上坡：坡度超过 MAX_SLOPE（≈50°）就走不动 */
-    if (rise / Math.max(1e-4, stepLen) > MAX_SLOPE) return false;
-    /* 下坡：可以跳下去，但落差不能超过「这步长度能跨过的」高度 */
-    if (rise < -0.35 - stepLen * MAX_SLOPE) return false;
+    const dx = tx - p.x, dz = tz - p.z;
+    const stepLen = Math.hypot(dx, dz);
+    const here = surfaceHeightAt(p.x, p.z);
+    const rise = surfaceHeightAt(tx, tz) - here;
+    /* 坡度要用固定探针长度评估，不能拿「这一帧走了多长」当分母：
+       步行 4.2 m/s 一帧 0.07 m，0.08 m 的路缘算出来是 1.14（能过）；
+       瞄准慢走 2.6 m/s 一帧 0.043 m，同一个路缘变成 1.86 > MAX_SLOPE，
+       直接被永久挡在路缘前（实测：瞄准时 240 帧一步都上不去人行道）。 */
+    const probe = Math.max(stepLen, 0.5);
+    let grade = 0;
+    if (stepLen > 1e-6) {
+      const ahead = surfaceHeightAt(p.x + (dx / stepLen) * probe, p.z + (dz / stepLen) * probe);
+      grade = (ahead - here) / probe;
+    }
+    if (grade > MAX_SLOPE) return false;                // 上坡太陡（≈50°）
+    /* 下坡：可以跳下去，但台阶落差不能超过探针能跨过的高度 */
+    if (rise < -0.35 - probe * MAX_SLOPE) return false;
     return true;
   };
   if (rolling) {
@@ -1018,10 +1048,10 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
   }
   p.speed = Math.hypot(p.vx, p.vz);
 
-  // 垂直物理 + 落地屈膝缓冲触发
+  // 垂直物理 + 落地屈膝缓冲触发（采用含人行道抬升的 surfaceHeightAt，鞋底不陷路沿）
   const wasGrounded = p.grounded;
-  const groundY = terrainHeightAt(p.x, p.z);
-  if (!p.grounded || p.y > groundY + 0.08) {
+  const groundY = surfaceHeightAt(p.x, p.z);
+  if (!p.grounded || p.y > groundY + 0.14) {
     p.vy = (p.vy || 0) - 19.5 * dt;
     p.y += p.vy * dt;
     if (p.y <= groundY) {
@@ -1187,16 +1217,33 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
     }
   }
 
-  // 换武器
+  // 换武器（数字键 + 鼠标滚轮循环可用武器）
   if (input.hit('Digit1')) setWeapon(p, 'fists');
   if (input.hit('Digit2')) setWeapon(p, 'pistol');
   if (input.hit('Digit3')) setWeapon(p, 'smg');
   if (input.hit('Digit4')) setWeapon(p, 'shotgun');
   if (input.hit('Digit5')) setWeapon(p, 'rifle');
   if (input.hit('Digit6')) setWeapon(p, 'sniper');
+  /* 滚轮是「一次一格」的边沿输入，消费掉它：固定步长一帧可能跑 2~5 步，
+     不消费的话同一格滚轮会在一步里连切 5 把武器。 */
+  if (input.wheel) { cycleWeapon(p, Math.sign(input.wheel)); input.wheel = 0; }
   if (input.hit('KeyR')) {
     // 捡起最近的武器/弹药
     if (ctx.onReloadRequest) ctx.onReloadRequest(p);
+  }
+}
+
+const WEAPON_ORDER = ['fists', 'pistol', 'smg', 'shotgun', 'rifle', 'sniper'];
+function cycleWeapon(p, dir) {
+  const cur = Math.max(0, WEAPON_ORDER.indexOf(p.weapon));
+  for (let step = 1; step < WEAPON_ORDER.length; step++) {
+    const idx = (cur + dir * step + WEAPON_ORDER.length * 4) % WEAPON_ORDER.length;
+    const name = WEAPON_ORDER[idx];
+    const ammoKey = WEAPONS[name]?.ammo;
+    if (!ammoKey || (G.ammo[ammoKey] || 0) > 0) {
+      setWeapon(p, name);
+      return;
+    }
   }
 }
 
@@ -1222,16 +1269,24 @@ export function setWeapon(p, name) {
 
 /** 开火：生成子弹或近战判定 */
 export function fire(p, ray, w, ctx) {
-  const py = p.y ?? terrainHeightAt(p.x, p.z);
+  const py = p.y ?? surfaceHeightAt(p.x, p.z);
   const dir = ray.ray.direction.clone();
 
   if (w.ammo === null) {
     // 近战：左右交替挥拳 + 第三击重拳位移前冲
     p.punchArm = (p.punchArm || 0) ^ 1;
     p.comboStep = ((p.comboStep || 0) + 1) % 3;
+    const heavy = p.comboStep === 2;
     p.punchTimer = 0.24;
+    const lunge = heavy ? 4.6 : 2.4;
+    const fx = Math.sin(p.angle), fz = Math.cos(p.angle);
+    const tc = worldToCell(p.x + fx * 0.45, p.z + fz * 0.45);
+    if (isDrivable(tc.cx, tc.cy)) {
+      p.vx = fx * lunge;
+      p.vz = fz * lunge;
+    }
     /* comboStep 0→1→2 循环：第三拳（2）才是重拳 */
-    ctx.onMelee?.(p, w, p.comboStep === 2);
+    ctx.onMelee?.(p, w, heavy);
     if (ctx.audio) ctx.audio.sfx('hit');
     return;
   }
@@ -1265,9 +1320,14 @@ export function fire(p, ray, w, ctx) {
   }
 }
 
-/** 车内射击（GTA Drive-by）：有冲锋枪或手枪时可向车外开火 */
+/** 车内射击（GTA Drive-by）：有冲锋枪或手枪时可向车外开火，滚轮可切换手枪/冲锋枪 */
 export function updateDriveBy(p, input, camera, canvas, ctx) {
   if (!p.inVehicle || !p.alive) return;
+  if (input.wheel) {
+    const alt = p.weapon === 'smg' ? 'pistol' : 'smg';
+    if ((G.ammo[alt] || 0) > 0) setWeapon(p, alt);
+    input.wheel = 0;            // 边沿输入：消费掉，避免一帧多步重复切换
+  }
   const wName = p.weapon === 'smg' || p.weapon === 'pistol' ? p.weapon
     : (G.ammo.smg > 0 ? 'smg' : G.ammo.pistol > 0 ? 'pistol' : null);
   if (!wName) return;
@@ -1336,7 +1396,18 @@ export function damagePlayer(p, amount, ctx, src) {
 
 /** 复活 / 医院重生 */
 export function revivePlayer(p, x, z) {
-  /* 死亡时可能还在车里：先彻底下车复位，否则 p.obj 会一直隐藏并被冰回残骸处 */
+  /* 死亡 / 被捕时可能还在车里：先把司机身份还给那辆车再下车。
+     只清 p.inVehicle 不清 v.driver 的话，那辆车仍带着 driver='player'，
+     复活后它在主循环里继续读全局 WASD —— 玩家徒步按 W，空车会自己开走，
+     引擎声也一直挂在这辆车上（状态 + 音频双泄漏）。 */
+  const old = p.inVehicle;
+  if (old && old.driver === 'player') {
+    old.driver = null;
+    old.throttle = 0;
+    old.steer = 0;
+    old.brake = 0.6;
+    old.handbrake = false;
+  }
   p.inVehicle = null;
   G.inVehicle = null;
   p.entering = null;
@@ -1353,7 +1424,7 @@ export function revivePlayer(p, x, z) {
   p.armor = 0;
   p.alive = true;
   p.x = x; p.z = z; p.vx = 0; p.vz = 0; p.vy = 0;
-  p.y = terrainHeightAt(x, z);
+  p.y = surfaceHeightAt(x, z);
   p.grounded = true;
   p.obj.position.set(x, p.y, z);
 }

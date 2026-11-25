@@ -25,6 +25,31 @@ const TOTAL = POOL_CAP + STREAK_CAP;
 
 const _led = new THREE.Color(LAMP.led);
 const _mix = new THREE.Color(LAMP.sodium).lerp(_led, 1 - LAMP.mix);
+const _spot = new THREE.Color();
+
+/**
+ * 额外灯位（夜市摊位灯泡 / 门口暖灯）。props.js 建完街面后注册，
+ * createLightPools 取走并清空，避免重建世界时重复叠加。
+ * 元素：{ x, z, alongX, color?: 0xRRGGBB, size?: number }
+ */
+const pendingSpots = [];
+
+/** 注册一批额外暖灯位（只影响地面光斑，不产生真实光源）。 */
+export function registerLampSpots(list) {
+  if (!Array.isArray(list)) return 0;
+  for (const L of list) {
+    if (L && Number.isFinite(L.x) && Number.isFinite(L.z)) pendingSpots.push(L);
+  }
+  return pendingSpots.length;
+}
+
+/** 取走待建灯位（createLightPools 内部用；取走后清空）。 */
+function takePendingSpots() {
+  if (!pendingSpots.length) return [];
+  const out = pendingSpots.slice();
+  pendingSpots.length = 0;
+  return out;
+}
 
 /** 路灯色：钠灯 LAMP.mix + LED 其余（与 city.js 的 lampTint 同一公式） */
 export function poolColor(out) {
@@ -88,11 +113,15 @@ const FRAG = /* glsl */`
 
 /**
  * 建夜间地面光池。
+ * 灯位可带 { color?: 0xRRGGBB, size?: number }：color 覆盖默认钠灯/LED 混色，
+ * size 是圆斑直径（默认沿用沿路拉长的 15/11 m）。
  * @param {THREE.Scene} scene
  * @param {Array<{x:number,z:number,alongX:boolean}>} lamps city.lampSpots 的引用
  */
 export function createLightPools(scene, lamps) {
-  const list = Array.isArray(lamps) ? lamps : [];
+  const base = Array.isArray(lamps) ? lamps : [];
+  // 额外灯位排在前面：光池上限吃紧时先保证夜市摊位的暖色光斑不掉。
+  const list = takePendingSpots().concat(base);
   const tex = makePoolTexture();
 
   const geo = new THREE.PlaneGeometry(1, 1);
@@ -173,7 +202,7 @@ export function createLightPools(scene, lamps) {
     }
 
     const w = Number.isFinite(wet) ? Math.max(0, Math.min(1, wet)) : 0;
-    const bright = 0.40 * k * (1 + 0.35 * w);
+    const bright = 0.52 * k * (1 + 0.35 * w);
 
     // ① 光池
     let n = 0;
@@ -184,11 +213,12 @@ export function createLightPools(scene, lamps) {
       if (!(d2 < POOL_RANGE * POOL_RANGE)) continue;
       const f = fade(Math.sqrt(d2));
       if (f <= 0.002) continue;
-      const gy = surfaceHeightAt(L.x, L.z);
+      const gy = Number.isFinite(L.y) ? L.y : surfaceHeightAt(L.x, L.z);
       if (!Number.isFinite(gy)) continue;
-      // 沿路方向拉长 1.3×
-      const sx = L.alongX ? 15 : 11;
-      const sz = L.alongX ? 11 : 15;
+      // 默认沿路方向拉长 1.3×；夜市灯泡指定 size 时按圆斑铺（直径 = size）。
+      const size = Number.isFinite(L.size) ? Math.max(2, Math.min(30, L.size)) : 0;
+      const sx = size || (L.alongX ? 15 : 11);
+      const sz = size || (L.alongX ? 11 : 15);
       pos.set(L.x, gy + 0.1, L.z);
       euler.set(0, 0, 0);
       quat.setFromEuler(euler);
@@ -196,11 +226,18 @@ export function createLightPools(scene, lamps) {
       mtx.compose(pos, quat, scl);
       mesh.setMatrixAt(n, mtx);
       alpha[n] = bright * f;
+      // 有 color 用灯位指定的颜色，否则用钠灯 / LED 混合色。
+      // 每帧重写：同一个实例槽可能在不同更新里换给不同灯。
+      if (L.color != null) _spot.setHex(L.color); else _spot.copy(_mix);
+      mesh.setColorAt(n, _spot);
       n++;
     }
 
-    // ② 湿路反光条：窄长光带指向玩家（竖直 quad 从驾驶视角几乎是侧边一条线，
-    //    所以做成贴在路面上的斜向光带 —— 同一个 draw call）
+    // ② 湿路反光条：紧跟在光池后面连续打包（第 n..n+s-1 个实例就是反光条）。
+    //    旧版把反光条固定写在 POOL_CAP 槽，而 mesh.count 只取到 n+s ——
+    //    全城 90 m 内路灯中位数只有 1 盏（最多 7 盏），n 远小于 64，
+    //    于是反光条永远不会落进绘制范围，湿路反光条实际上从来没出现过。
+    //    旧槽位仍写一份 alpha 镜像（不占绘制实例），供按旧索引读取的调用方。
     let s = 0;
     if (w > 0.05) {
       const base = 0.16 * w * k;
@@ -219,14 +256,20 @@ export function createLightPools(scene, lamps) {
         quat.setFromEuler(euler);
         scl.set(2.4, 1, 13);
         mtx.compose(pos, quat, scl);
-        mesh.setMatrixAt(POOL_CAP + s, mtx);
-        alpha[POOL_CAP + s] = base * f;
+        mesh.setMatrixAt(n + s, mtx);
+        alpha[n + s] = base * f;
+        if (L.color != null) _spot.setHex(L.color); else _spot.copy(_mix);
+        mesh.setColorAt(n + s, _spot);
         s++;
+      }
+      if (s > 0 && POOL_CAP + s <= alpha.length) {
+        for (let i = 0; i < s; i++) alpha[POOL_CAP + i] = alpha[n + i];
       }
     }
 
     mesh.count = n + s;
     mesh.instanceMatrix.needsUpdate = n + s > 0;
+    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = n + s > 0;
     alphaAttr.needsUpdate = n + s > 0;
     stats.pools = n;
     stats.streaks = s;

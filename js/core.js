@@ -9,6 +9,7 @@ export const TAU = Math.PI * 2;
 
 /** 角度归一到 (-PI, PI] */
 export function normAngle(a) {
+  if (!Number.isFinite(a)) return 0;   // NaN 一旦流进角度会污染整条相机/朝向链
   a = (a + Math.PI) % TAU;
   if (a < 0) a += TAU;
   return a - Math.PI;
@@ -45,7 +46,7 @@ export function makeRng(seed) {
 
 export const randRange = (rng, a, b) => a + rng() * (b - a);
 export const randInt = (rng, a, b) => Math.floor(a + rng() * (b - a + 1));
-export const pick = (rng, arr) => arr[Math.floor(rng() * arr.length) % arr.length];
+export const pick = (rng, arr) => (arr && arr.length ? arr[Math.floor(rng() * arr.length) % arr.length] : undefined);
 
 /** 洗牌（原地） */
 export function shuffle(rng, arr) {
@@ -82,8 +83,15 @@ export const Input = {
     addEventListener('keyup', (e) => this.keys.delete(e.code));
     addEventListener('blur', () => {
       this.keys.clear();
+      this.pressed.clear();
+      this.wheel = 0;
       this.mouse.down = false;
       this.mouse.rightDown = false;
+      this.mouse.clicked = false;
+      this.mouse.dx = 0;
+      this.mouse.dy = 0;
+      this._lastCX = null;
+      this._lastCY = null;
     });
 
     canvas.addEventListener('mousemove', (e) => {
@@ -110,6 +118,12 @@ export const Input = {
       if (e.button === 0) this.mouse.down = false;
       if (e.button === 2) this.mouse.rightDown = false;
     });
+    canvas.addEventListener('wheel', (e) => {
+      if (e.deltaY !== 0) {
+        this.wheel += Math.sign(e.deltaY);
+        e.preventDefault();
+      }
+    }, { passive: false });
     canvas.addEventListener('contextmenu', (e) => e.preventDefault());
   },
 
@@ -126,9 +140,10 @@ export const Input = {
     return { x, y };
   },
   endFrame() {
-    this.pressed.clear();
-    this.mouse.clicked = false;
-    this.mouse.dx = 0;    // 视角增量是逐帧量，用完即清零
+    /* pressed / mouse.clicked 由模拟侧的第一步消费（main.js 的 consumeFrameEdges），
+       这里只清逐帧的视角增量与滚轮。若在这里也清 pressed/clicked，
+       渲染期间到达的点击会被丢掉（半自动武器出现「点了没响」）。 */
+    this.mouse.dx = 0;
     this.mouse.dy = 0;
     this.wheel = 0;
   },
@@ -208,7 +223,9 @@ export function shade(hex, amt) {
    杂项
    ------------------------------------------------------------ */
 export function formatMoney(n) {
-  return '$' + Math.round(n).toLocaleString('en-US');
+  // 存档 / 经济链路偶尔会收到 NaN：宁可显示 $0 也不要让 HUD 出现 NaN
+  const v = Number.isFinite(n) ? n : 0;
+  return '$' + Math.round(v).toLocaleString('en-US');
 }
 
 export function formatTime(sec) {

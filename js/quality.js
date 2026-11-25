@@ -74,6 +74,10 @@ export function detectDefaultTier() {
       if (gl) {
         const dbg = gl.getExtension?.('WEBGL_debug_renderer_info');
         if (dbg) name += ` ${gl.getParameter?.(dbg.UNMASKED_RENDERER_WEBGL) || ''}`;
+        // 探测用的上下文要立刻归还：浏览器对同时存活的 WebGL 上下文有数量上限（约 16），
+        // 让它挂着不给，重建世界时可能拿不到游戏自己的上下文。
+        const lose = gl.getExtension?.('WEBGL_lose_context');
+        if (lose) lose.loseContext();
       }
     }
   } catch { /* 拿不到 GPU 信息：按低端处理更安全 */ }

@@ -242,3 +242,30 @@
   在本轮同时被编辑，`drawMinimap()` 调用了只在 `drawBigMap()` 里声明的 `toMap`，
   每帧抛 `ReferenceError`，渲染循环在 `composer.render()` 之前就中断（HUD 仍绘制、3D 视口全黑）。
   ART 侧不触碰该文件，等经济侧修好提交后再补测。
+
+---
+
+## 跨 owner 契约：`js/street.js` → `boardVehicle(player, best, opts = {})`
+
+**请求方：GAMEPLAY（`js/mission/checkpoint.js` / `js/main.js`）。执行方：core-sim（`js/street.js`）。**
+
+检查点恢复与读档续任务需要「静默上车」：载具是系统按存档生成的，不是玩家抢来的，
+不能触发 `reportCrime('carSteal')`（误上星）与 `G.showPlace()`（「征用车辆」浮标）。
+
+约定（向后兼容，第二个参数保持原义）：
+
+```js
+export function boardVehicle(player, best, opts = {}) {
+  // ...原有逻辑...
+  if (!opts.silent) {
+    G.showPlace?.(best.spec?.label || '车辆', 'car');
+    reportCrime('carSteal', best.x, best.z);
+  }
+  // engine_start / startRadio / 车灯提示 / 救护车医药箱等仍然照常执行
+}
+```
+
+- 调用方已改为 `boardVehicle(p, v, { silent: true })`（多传参对旧实现无副作用，JS 会忽略）。
+- `silent` **只**跳过报案与浮标，不要跳过 `driver='player'`、`G.inVehicle`、
+  `player.obj.visible=false`、`startRadio` —— 恢复后的状态必须和正常上车完全一致。
+- 该参数同样适用于将来「读档把玩家放回车里」的调用点；普通 `F` 抢车 / `tryStealVehicle` 不传。

@@ -20,6 +20,7 @@ import {
 } from './wanted.js';
 import { clamp, randRange, makeRng, normAngle, angleDiff } from './core.js';
 import { updateHelis, clearHelis } from './police/heli.js';
+import { spawnBullet } from './combat.js';
 
 /* 自定义驾驶员标记：绕开 vehicles.js 的交通 AI，由本模块驾驶 */
 const PURSUIT_DRIVER = 'pursuit';
@@ -64,7 +65,9 @@ export function updatePolice(dt) {
   const pressure = wantedPressure();
   const seen = isPlayerSeen();
   const searched = isSearched();
-  const lkp = getLastKnownPos() || { x: p.x, z: p.z };
+  /* getLastKnownPos() 每次都会新建对象；没有 LKP 时直接复用玩家对象（只读 x/z），
+     避免这一行在每帧的追捕循环里制造垃圾。 */
+  const lkp = getLastKnownPos() || p;
 
   /* ---- 升星 / 清零：无线电里的增援与收队 ---- */
   watchStars();
@@ -104,6 +107,9 @@ export function updatePolice(dt) {
     let sirenOn = false;
     for (const v of G.vehicles) {
       if (!v.isPolice || v.destroyed || !v.sirenOn) continue;
+      /* 弃置的空车（玩家下车后留下的警车）不该继续拉警笛；玩家正开着的车
+         （H 键手动开关警笛）和路障车照常算。 */
+      if (v.driver == null && !v.roadblock) continue;
       if (Math.hypot(v.x - p.x, v.z - p.z) > 260) continue;
       sirenOn = true;
       break;
@@ -126,6 +132,21 @@ function pursuitCount() {
     if (v.isPolice && !v.destroyed && !v.roadblock && v.driver === PURSUIT_DRIVER) n++;
   }
   return n;
+}
+
+/**
+ * 生成点是否空着：minR 米内没有别的车。
+ * 警车 / 路障以前只检查「是不是路」，会直接叠在玩家车或民用车上生成，
+ * 两具 OBB 一出生就互相顶开（原地弹飞 / 车体插进对方）。
+ */
+function spawnSpotClear(x, z, minR = 8) {
+  const r2 = minR * minR;
+  for (const o of G.vehicles) {
+    if (!o || o.destroyed) continue;
+    const dx = o.x - x, dz = o.z - z;
+    if (dx * dx + dz * dz < r2) return false;
+  }
+  return true;
 }
 
 /** 增援：数量不足且还在被搜/被看见时才刷车 */
@@ -159,7 +180,8 @@ function spawnPoliceCar(pressure, p, lkp, seen) {
       const bx = p.x + Math.cos(back) * d;
       const bz = p.z + Math.sin(back) * d;
       const bc = worldToCell(bx, bz);
-      if (!isDrivable(bc.cx, bc.cy)) return;      // 背后是江/楼：这一轮不刷
+      if (!isDrivable(bc.cx, bc.cy)) continue;    // 背后是江/楼：换下一次尝试
+      if (!spawnSpotClear(bx, bz, 8)) continue;   // 别叠在别的车上
       placePursuitCar(pressure, heavy, bx, bz, back);
       return;
     }
@@ -181,6 +203,7 @@ function spawnPoliceCar(pressure, p, lkp, seen) {
     if (attempt < 40 && !isRoad(c.cx, c.cy)) continue;   // 优先刷在路面上
     // 镜头里看得见就别刷（前 20 次硬性要求；之后放宽，免得永远刷不出来）
     if (hiddenOnly > 0 && isInViewFrustum(x, z)) { hiddenOnly--; continue; }
+    if (!spawnSpotClear(x, z, 8)) continue;
 
     placePursuitCar(pressure, heavy, x, z, ang);
     return;
@@ -253,7 +276,10 @@ function updatePursuitCars(dt, p, pressure, lkp) {
       v.steer = 0;
       v.handbrake = true;
       v.sirenOn = false;
-      if (v.coolOff <= 0 || dp > 120) { removePoliceCar(v); continue; }
+      if (v.coolOff <= 0 || dp > 120) removePoliceCar(v);
+      /* 关键：不要落到下面的 driveTo —— 那里会把 throttle 重新写成 1、
+         把 sirenOn 打开，通缉清零后的 4 秒里警车仍在追着玩家跑。 */
+      continue;
     } else if (dp > 260) {
       removePoliceCar(v);
       continue;
@@ -421,7 +447,8 @@ function updateGunfire(dt, p, pressure) {
   const range = pressure.heavy ? 45 : 34;
   for (const v of G.vehicles) {
     if (!v.isPolice || v.destroyed) continue;
-    if (v.driver === 'player') continue;
+    /* 只有正在追捕的警车开火：玩家抢来又丢下的警车不是自动炮台 */
+    if (v.driver !== PURSUIT_DRIVER) continue;
     if (v.roadblock) continue;                    // 路障车是布景，不会开火
     const dist = Math.hypot(p.x - v.x, p.z - v.z);
     if (dist > range) continue;
@@ -454,9 +481,7 @@ function shootAtPlayer(car, player, dmg) {
   const dl = Math.hypot(dir.x, dir.y, dir.z) || 1;
   dir.x /= dl; dir.y /= dl; dir.z /= dl;
 
-  import('./combat.js').then((m) => {
-    m.spawnBullet(from.x, from.y, from.z, dir.x, dir.y, dir.z, dmg, 60, false, car);
-  });
+  spawnBullet(from.x, from.y, from.z, dir.x, dir.y, dir.z, dmg, 60, false, car);
 }
 
 /* ============================================================
@@ -527,8 +552,21 @@ function updateFootCops(dt, p, searched, pressure) {
 
   /* 上限：星级决定（wantedPressure().foot），再夹在硬上限内 */
   const cap = clamp(pressure?.foot ?? MAX_FOOT_COPS, 0, MAX_FOOT_COPS);
+  const lkpNow = getLastKnownPos() || p;
+  const spreadNow = Math.max(6, Math.min(30, getSearchRadius()));
   let count = 0;
-  for (const n of G.npcs) if (n.isCop && !n.dead) count++;
+  for (const n of G.npcs) {
+    if (!n.isCop || n.dead) continue;
+    /* 上一轮搜索结束时被清了岗位的警员：重新搜索时把他们派回岗位。
+       只清 guardPost 不重新武装的话，这些警员仍占着人数上限却永远
+       在 updatePeds 里走平民分支 —— 第二次追捕就再也叫不动徒步警员了。 */
+    if (!n.guardPost) {
+      n.guardPost = { x: lkpNow.x + randRange(rng, -3, 3), z: lkpNow.z + randRange(rng, -3, 3), radius: spreadNow };
+      n.state = 'walk';
+      if (!n.cop) n.cop = { think: 0, los: false, phase: 'idle', timer: 0, burst: 0, routeT: 0, next: null, last: null };
+    }
+    count++;
+  }
   if (count >= cap) return;
 
   copTimer -= dt;
@@ -636,6 +674,7 @@ function spawnRoadblock(p) {
     const z = p.z + Math.sin(ang) * dist;
     const c = worldToCell(x, z);
     if (!isDrivable(c.cx, c.cy) || !isRoad(c.cx, c.cy)) continue;
+    if (!spawnSpotClear(x, z, 8)) continue;      // 别叠在玩家/别的车上
 
     const roadAng = roadTangent(x, z);
     if (roadAng == null) continue;

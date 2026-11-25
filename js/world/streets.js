@@ -23,11 +23,11 @@ export const WALK_LIFT = 0.10;
 /** 沥青半宽（米） */
 export const ASPHALT_HALF = ROAD_W / 2;
 
-/** 车道中心偏移（米）≈ 2.5 */
-export const LANE_OFFSET = ROAD_W * 0.2083;
+/** 车道中心偏移（米）= 5/24 路宽 = 2.5 */
+export const LANE_OFFSET = ROAD_W * (5 / 24);
 
-/** 路边停车带中心偏移（米）≈ 5.2 */
-export const PARK_OFFSET = ROAD_W * 0.4333;
+/** 路边停车带中心偏移（米）= 13/30 路宽 = 5.2 */
+export const PARK_OFFSET = ROAD_W * (13 / 30);
 
 /** 画质档位（由 main.js 写入，渲染模块读取） */
 export const QUALITY = { level: 'high' };

@@ -178,7 +178,16 @@ export async function preloadTextures(keys = [], renderer = null) {
         const tex = await new Promise((resolve, reject) => {
           loader.load(e.url, resolve, undefined, reject);
         });
-        tex.colorSpace = THREE.SRGBColorSpace;
+        /* 颜色空间按清单条目走：清单里可以写 "colorSpace": "linear"（法线 / 粗糙度），
+           缺省仍按 sRGB（albedo）。以前一律 sRGB，一旦有人把法线贴图登记进来就会解错。 */
+        const cs = e.colorSpace;
+        tex.colorSpace = (cs === 'linear' || cs === 'none' || cs === 'no-color-space')
+          ? THREE.NoColorSpace : THREE.SRGBColorSpace;
+        /* 清单里的 repeat 只在同一张贴图被所有使用者共享时才有意义；
+           城市会在 city.js 里自己按世界米数改 repeat，这里仅作缺省值。 */
+        if (Array.isArray(e.repeat) && e.repeat.length === 2) {
+          tex.repeat.set(Number(e.repeat[0]) || 1, Number(e.repeat[1]) || 1);
+        }
         tex.wrapS = THREE.RepeatWrapping;
         tex.wrapT = THREE.RepeatWrapping;
         tex.anisotropy = maxAniso;

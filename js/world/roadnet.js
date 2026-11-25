@@ -110,7 +110,7 @@ function buildLinkPath(link) {
  * @param {{road: Uint8Array, cells: Uint8Array}} map buildMap() 的结果
  */
 export function buildRoadNetwork(map) {
-  const road = map.road;
+  const road = (map && map.road) || new Uint8Array(MAP_W * MAP_H);
   const roadAt = (cx, cy) => (
     cx >= 0 && cy >= 0 && cx < MAP_W && cy < MAP_H && road[cy * MAP_W + cx] === 1
   );
@@ -298,6 +298,10 @@ export function buildRoadNetwork(map) {
   /** 找到离 (x,z) 最近的节点；r 为搜索半径（米） */
   function nearestNode(x, z, r = HASH_CELL * 2) {
     if (!nodes.length) return null;
+    if (!Number.isFinite(x) || !Number.isFinite(z)) return null;
+    if (!Number.isFinite(r) || r < 0) r = HASH_CELL * 2;
+    // 半径过大时哈希遍历会退化成全图扫描，直接夹到一个桶级上限
+    r = Math.min(r, halfW + halfH);
     const i0 = Math.floor((x - r) / HASH_CELL);
     const i1 = Math.floor((x + r) / HASH_CELL);
     const j0 = Math.floor((z - r) / HASH_CELL);
@@ -357,6 +361,7 @@ export function buildRoadNetwork(map) {
 
   /** 点到最近车道中线的距离（米）。热路径专用：零分配。 */
   function laneDistance(x, z) {
+    if (!Number.isFinite(x) || !Number.isFinite(z)) return Infinity;
     let best = Infinity;
     for (let o = 0; o < laneData.length; o += LANE_STRIDE) {
       const ax = laneData[o], az = laneData[o + 1];
@@ -379,6 +384,20 @@ export function buildRoadNetwork(map) {
    * 连接段是折线，逐段取最近；直车道就一段。
    */
   function laneProject(lane, x, z) {
+    // 边界安全：没有车道 / 坐标非有限时不抛异常，也不把 NaN 交给车辆状态
+    if (!lane || typeof lane !== 'object') {
+      projHit.t = 0; projHit.off = 0; projHit.x = 0; projHit.z = 0;
+      projHit.ux = 1; projHit.uz = 0;
+      return projHit;
+    }
+    if (!Number.isFinite(x) || !Number.isFinite(z)) {
+      projHit.t = 0;
+      projHit.off = 0;
+      projHit.x = Number.isFinite(lane.ax) ? lane.ax : 0;
+      projHit.z = Number.isFinite(lane.az) ? lane.az : 0;
+      projHit.ux = 1; projHit.uz = 0;
+      return projHit;
+    }
     const pts = lane.pts;
     if (!pts) {
       const dx = lane.bx - lane.ax, dz = lane.bz - lane.az;
@@ -425,7 +444,15 @@ export function buildRoadNetwork(map) {
    * exclude 是车道 id：用于「别把车投回它刚开完的那条车道」。
    */
   function laneFor(x, z, heading, exclude, lanesOnly) {
-    const hasHeading = typeof heading === 'number';
+    if (!Number.isFinite(x) || !Number.isFinite(z)) {
+      laneHit.lane = null;
+      laneHit.t = 0;
+      laneHit.dist = Infinity;
+      laneHit.x = 0;
+      laneHit.z = 0;
+      return laneHit;
+    }
+    const hasHeading = typeof heading === 'number' && Number.isFinite(heading);
     const hx = hasHeading ? Math.cos(heading) : 0;
     const hz = hasHeading ? Math.sin(heading) : 0;
     let best = Infinity, bi = -1, bt = 0;
@@ -448,7 +475,10 @@ export function buildRoadNetwork(map) {
       }
       if (d < best) { best = d; bi = i; bt = t; }
     }
-    if (bi < 0) { laneHit.lane = null; laneHit.dist = Infinity; return laneHit; }
+    if (bi < 0) {
+      laneHit.lane = null; laneHit.t = 0; laneHit.dist = Infinity; laneHit.x = 0; laneHit.z = 0;
+      return laneHit;
+    }
     const lane = allLanes[segOwner[bi]];
     const o = bi * LANE_STRIDE;
     laneHit.lane = lane;
@@ -464,8 +494,25 @@ export function buildRoadNetwork(map) {
    * 返回 { lane, t }，t 是车在车道上的投影参数 —— 由调用方决定从哪一段开始开。
    */
   function nearestLane(x, z) {
+    if (!Number.isFinite(x) || !Number.isFinite(z)) return null;
     let best = null, bestD = Infinity, bestT = 0;
     for (const lane of allLanes) {
+      if (lane.pts) {
+        // 连接段是圆弧折线：按折线逐段投影，用弦会把 90° 弯的转角抹掉 1 m 以上
+        const pts = lane.pts, cum = lane.cum, total = lane.length || 1;
+        for (let k = 0; k + 3 < pts.length; k += 2) {
+          const ax = pts[k], az = pts[k + 1];
+          const dx = pts[k + 2] - ax, dz = pts[k + 3] - az;
+          const l2 = dx * dx + dz * dz;
+          if (l2 < 1e-9) continue;
+          let t = ((x - ax) * dx + (z - az) * dz) / l2;
+          t = t < 0 ? 0 : t > 1 ? 1 : t;
+          const px = ax + dx * t, pz = az + dz * t;
+          const d = (x - px) ** 2 + (z - pz) ** 2;
+          if (d < bestD) { bestD = d; best = lane; bestT = (cum[k >> 1] + Math.sqrt(l2) * t) / total; }
+        }
+        continue;
+      }
       const dx = lane.bx - lane.ax, dz = lane.bz - lane.az;
       const l2 = dx * dx + dz * dz;
       if (l2 < 1e-6) continue;
@@ -485,9 +532,12 @@ export function buildRoadNetwork(map) {
   function route(fromNode, toNode) {
     const fromId = fromNode && typeof fromNode === 'object' ? fromNode.id : fromNode;
     const toId = toNode && typeof toNode === 'object' ? toNode.id : toNode;
-    if (fromId == null || toId == null || fromId < 0 || toId < 0) return null;
-    if (fromId === toId) return [];
+    /* 必须是合法整数下标：NaN / 1.5 以前能绕过 <0 和 >=length 两道检查，
+       进到 BFS 里 adj[NaN] 是 undefined，for...of 直接抛异常。 */
+    if (!Number.isInteger(fromId) || !Number.isInteger(toId)) return null;
+    if (fromId < 0 || toId < 0) return null;
     if (fromId >= nodes.length || toId >= nodes.length) return null;
+    if (fromId === toId) return [];
     const prev = new Int32Array(nodes.length).fill(-1);
     const prevSeg = new Array(nodes.length).fill(null);
     const depth = new Int32Array(nodes.length).fill(-1);
@@ -523,7 +573,9 @@ export function buildRoadNetwork(map) {
   function randomTrip(fromNode, rngFn, minSeg = 3, maxSeg = 6) {
     const start = fromNode && typeof fromNode === 'object' ? fromNode.id : fromNode;
     if (start == null || start < 0 || start >= nodes.length) return null;
-    const want = minSeg + Math.floor(rngFn() * (maxSeg - minSeg + 1));
+    const wantRoll = rngFn();
+    if (!Number.isFinite(wantRoll)) return null;
+    const want = minSeg + Math.floor(Math.min(1, Math.max(0, wantRoll)) * (maxSeg - minSeg + 1));
     const out = [];
     let cur = start;
     for (let k = 0; k < want; k++) {
@@ -535,7 +587,9 @@ export function buildRoadNetwork(map) {
           ? out[out.length - 1].seg.from : out[out.length - 1].seg.to))
         : options;
       const pickFrom = viable.length ? viable : options;
-      const edge = pickFrom[Math.floor(rngFn() * pickFrom.length) % pickFrom.length];
+      const roll = rngFn();
+      if (!Number.isFinite(roll)) return null;
+      const edge = pickFrom[Math.min(pickFrom.length - 1, Math.max(0, Math.floor(roll * pickFrom.length)))];
       out.push(edge);
       cur = edge.dir > 0 ? edge.seg.to : edge.seg.from;
     }
@@ -545,15 +599,23 @@ export function buildRoadNetwork(map) {
   /** 随机取一条路段的某个方向（交通车生成用） */
   function randomLane(rngFn) {
     if (!segments.length) return null;
-    const seg = segments[Math.floor(rngFn() * segments.length) % segments.length];
-    return { seg, dir: rngFn() < 0.5 ? 1 : -1 };
+    const a = rngFn();
+    const b = rngFn();
+    if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
+    const k = Math.min(segments.length - 1, Math.max(0, Math.floor(a * segments.length)));
+    return { seg: segments[k], dir: b < 0.5 ? 1 : -1 };
   }
 
   /** 该节点在该轴向上此刻是否绿灯 */
   function isGreen(node, axis, t) {
-    if (!node) return true;
-    const phase = axis === 'x' ? 0 : node.signal.cycle / 2;
-    const local = (t + node.signal.offset + phase) % node.signal.cycle;
+    if (!node || !node.signal) return true;
+    /* 没有可信时钟就放行：NaN 会让 local 变成 NaN，比较恒为 false，
+       整城车辆会一起「永久红灯」。 */
+    if (!Number.isFinite(t)) return true;
+    const cycle = node.signal.cycle;
+    if (!(cycle > 0)) return true;
+    const phase = axis === 'x' ? 0 : cycle / 2;
+    const local = (((t + node.signal.offset + phase) % cycle) + cycle) % cycle;
     return local < node.signal.green;
   }
 

@@ -25,11 +25,12 @@ const BURST = 3;               // 每组弹数
 const BURST_CD = 2.6;          // 两组之间
 const SPREAD = 0.06;
 
-/** 机身涂装（顶点色），与警车同一套深蓝 */
+/** 机身涂装，与警车同一套深蓝 */
 const BODY_DARK = 0x121826;
-const BODY_MID = 0x1c2436;
-const BODY_LIGHT = 0x2a3448;
-const GLASS = 0x0d1a2a;
+const BODY_MID = 0x1e283c;
+const BODY_LIGHT = 0x2c3852;
+const STRIPE_WHITE = 0xdbe5f4;
+const GLASS = 0x0d1e30;
 
 /** G.helis 数组（state.js 不声明也无妨：在这里惰性建立） */
 function helis() {
@@ -37,88 +38,156 @@ function helis() {
   return G.helis;
 }
 
-/** 顶点着色放样体 → 单个 Mesh（一次 draw call） */
-function loftMesh(sections, color, sides = 12) {
+/** 放样体 → 单个 Mesh（loftY 不生成顶点色属性，不可开 vertexColors） */
+function loftMesh(sections, color, sides = 14) {
   const geo = loftY(sections, sides);
   return new THREE.Mesh(geo, new THREE.MeshStandardMaterial({
-    color, vertexColors: true, roughness: 0.62, metalness: 0.24,
+    color, roughness: 0.44, metalness: 0.34, emissive: 0x050812,
   }));
 }
 
 /**
- * 程序化机身：放样主机身 + 尾梁 + 双叶主旋翼 + 尾旋翼 + 起落滑橇
+ * 程序化机身：气动放样主机身 + 一体化渐变尾梁 + 双发顶罩 + 四叶交叉主/尾旋翼 + 警灯与探照灯
  */
 function buildHeliMesh() {
   const g = new THREE.Group();
+  const matDark = new THREE.MeshStandardMaterial({ color: BODY_DARK, roughness: 0.50, metalness: 0.32 });
+  const matLight = new THREE.MeshStandardMaterial({ color: BODY_LIGHT, roughness: 0.45, metalness: 0.30 });
+  const matStripe = new THREE.MeshStandardMaterial({ color: STRIPE_WHITE, roughness: 0.42, metalness: 0.16 });
+  const matIntake = new THREE.MeshStandardMaterial({ color: 0x090c12, roughness: 0.78, metalness: 0.25 });
 
-  // 主机身：机头到机尾的连续轮廓
+  // 主机身：沿 +X（机头）到 -X（机尾）放样
   const fuselage = loftMesh([
-    { y: -0.55, hw: 0.55, hd: 0.85 },
-    { y: 0.05, hw: 1.25, hd: 1.65 },
-    { y: 0.95, hw: 1.20, hd: 1.55 },
-    { y: 1.55, hw: 0.80, hd: 1.05 },
+    { y: -1.65, hw: 0.40, hd: 0.44 },
+    { y: -0.95, hw: 0.72, hd: 0.88 },
+    { y:  0.10, hw: 0.78, hd: 1.02 },
+    { y:  1.15, hw: 0.68, hd: 0.88 },
+    { y:  2.05, hw: 0.34, hd: 0.50 },
   ], BODY_MID, 14);
-  fuselage.position.y = 1.35;
+  fuselage.rotation.z = -Math.PI / 2;
+  fuselage.position.y = 1.38;
   g.add(fuselage);
 
-  // 尾梁
+  // 机身两侧警用白条涂装
+  const livery = new THREE.Mesh(new THREE.BoxGeometry(2.15, 0.16, 1.98), matStripe);
+  livery.position.set(-0.15, 1.26, 0);
+  g.add(livery);
+
+  // 顶置双发涡轴引擎舱 + 进气口 + 尾喷管
+  const cowling = new THREE.Mesh(new THREE.BoxGeometry(2.05, 0.42, 0.96), matLight);
+  cowling.position.set(-0.35, 2.20, 0);
+  g.add(cowling);
+  for (const sz of [-0.28, 0.28]) {
+    const intake = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.18, 0.36, 10), matIntake);
+    intake.rotation.z = Math.PI / 2;
+    intake.position.set(0.68, 2.22, sz);
+    g.add(intake);
+    const exhaust = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.13, 0.40, 10), matDark);
+    exhaust.rotation.z = Math.PI / 2;
+    exhaust.position.set(-1.42, 2.22, sz);
+    g.add(exhaust);
+  }
+
+  // 渐变尾梁（从机身尾部 x=-1.15 连续延伸至尾翼 x=-5.15）
   const boom = loftMesh([
-    { y: 0.00, hw: 0.30, hd: 0.34 },
-    { y: 0.00, hw: 0.16, hd: 0.20 },
-  ], BODY_DARK, 8);
-  boom.scale.set(1, 1, 1);
+    { y: -2.00, hw: 0.14, hd: 0.14 },
+    { y: -0.40, hw: 0.20, hd: 0.20 },
+    { y:  1.20, hw: 0.27, hd: 0.28 },
+    { y:  2.00, hw: 0.32, hd: 0.35 },
+  ], BODY_DARK, 10);
   boom.rotation.z = -Math.PI / 2;
-  boom.position.set(-2.9, 1.5, 0);
+  boom.position.set(-3.15, 1.56, 0);
   g.add(boom);
 
-  // 垂尾 + 尾旋翼护圈
-  const fin = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.16, 0.10), new THREE.MeshStandardMaterial({
-    color: BODY_LIGHT, roughness: 0.6, metalness: 0.2,
-  }));
-  fin.position.set(-5.0, 2.0, 0);
-  g.add(fin);
+  // 后掠垂尾 + 水平安定翼 + 腹鳍
+  const vFin = new THREE.Mesh(new THREE.BoxGeometry(0.76, 1.18, 0.11), matLight);
+  vFin.position.set(-5.02, 2.02, 0);
+  vFin.rotation.z = 0.28;
+  g.add(vFin);
+  const vStripe = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.18, 0.13), matStripe);
+  vStripe.position.set(-5.10, 2.30, 0);
+  vStripe.rotation.z = 0.28;
+  g.add(vStripe);
+  const hStab = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.06, 1.62), matDark);
+  hStab.position.set(-4.65, 1.58, 0);
+  g.add(hStab);
 
-  // 座舱玻璃
-  const glass = new THREE.Mesh(new THREE.BoxGeometry(1.55, 0.72, 1.55), new THREE.MeshStandardMaterial({
-    color: GLASS, roughness: 0.06, metalness: 0.18, transparent: true, opacity: 0.72,
-    emissive: 0x06101c, emissiveIntensity: 0.6,
-  }));
-  glass.position.set(1.05, 1.72, 0);
+  // 包裹式座舱挡风玻璃
+  const glassMat = new THREE.MeshStandardMaterial({
+    color: GLASS, roughness: 0.08, metalness: 0.22, transparent: true, opacity: 0.74,
+    emissive: 0x0a1e34, emissiveIntensity: 0.65,
+  });
+  const glass = new THREE.Mesh(new THREE.BoxGeometry(1.52, 0.68, 1.58), glassMat);
+  glass.position.set(1.08, 1.68, 0);
+  glass.rotation.z = -0.22;
   g.add(glass);
 
-  // 起落滑橇
-  const skidMat = new THREE.MeshStandardMaterial({ color: 0x0a0d14, roughness: 0.8, metalness: 0.3 });
-  for (const sz of [-0.85, 0.85]) {
-    const skid = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 3.4, 6), skidMat);
+  // 机鼻前视红外光电转塔
+  const flir = new THREE.Mesh(new THREE.SphereGeometry(0.20, 10, 8), matIntake);
+  flir.position.set(1.88, 1.02, 0);
+  g.add(flir);
+
+  // 起落滑橇 + 斜撑杆 + 登机踏板
+  const skidMat = new THREE.MeshStandardMaterial({ color: 0x0a0d14, roughness: 0.78, metalness: 0.35 });
+  for (const sz of [-0.90, 0.90]) {
+    const skid = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.055, 3.6, 8), skidMat);
     skid.rotation.z = Math.PI / 2;
-    skid.position.set(0, 0.02, sz);
+    skid.position.set(0.10, 0.04, sz);
     g.add(skid);
-    for (const sx of [-1.0, 1.0]) {
-      const strut = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.55, 0.08), skidMat);
-      strut.position.set(sx, 0.32, sz * 0.68);
+    const tip = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.055, 0.38, 8), skidMat);
+    tip.rotation.z = -0.78;
+    tip.position.set(2.02, 0.16, sz);
+    g.add(tip);
+    for (const sx of [-0.95, 0.95]) {
+      const strut = new THREE.Mesh(new THREE.BoxGeometry(0.075, 0.68, 0.075), skidMat);
+      strut.position.set(sx, 0.36, sz * 0.72);
+      strut.rotation.x = sz > 0 ? 0.32 : -0.32;
       g.add(strut);
     }
   }
 
-  // 主旋翼（双叶）：一根长桨叶 + 桨毂
+  // 四叶交叉主旋翼 + 旋转虚影盘 + 桨毂轴柱
   const rotor = new THREE.Group();
-  const bladeMat = new THREE.MeshStandardMaterial({ color: 0x0e1119, roughness: 0.55, metalness: 0.4 });
-  const blade = new THREE.Mesh(new THREE.BoxGeometry(7.6, 0.05, 0.26), bladeMat);
-  rotor.add(blade);
-  const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.18, 0.22, 10), bladeMat);
-  rotor.add(hub);
-  rotor.position.y = 2.62;
+  const bladeMat = new THREE.MeshStandardMaterial({ color: 0x0d1018, roughness: 0.52, metalness: 0.42 });
+  const blade1 = new THREE.Mesh(new THREE.BoxGeometry(7.9, 0.045, 0.24), bladeMat);
+  const blade2 = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.045, 7.9), bladeMat);
+  const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.20, 0.24, 0.32, 12), bladeMat);
+  const disc = new THREE.Mesh(
+    new THREE.CircleGeometry(3.9, 24),
+    new THREE.MeshBasicMaterial({
+      color: 0x9ab0cc, transparent: true, opacity: 0.11, depthWrite: false, side: THREE.DoubleSide,
+    }),
+  );
+  disc.rotation.x = -Math.PI / 2;
+  rotor.add(blade1, blade2, hub, disc);
+  rotor.position.set(0, 2.58, 0);
   g.add(rotor);
 
-  // 尾旋翼
-  const tailRotor = new THREE.Mesh(new THREE.BoxGeometry(0.05, 1.15, 0.14), bladeMat);
-  tailRotor.position.set(-5.0, 2.0, 0.16);
+  // 交叉四叶尾旋翼 + 轴壳
+  const tailRotor = new THREE.Group();
+  const tr1 = new THREE.Mesh(new THREE.BoxGeometry(0.045, 1.24, 0.13), bladeMat);
+  const tr2 = new THREE.Mesh(new THREE.BoxGeometry(0.045, 0.13, 1.24), bladeMat);
+  const trHub = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 0.18, 8), bladeMat);
+  trHub.rotation.x = Math.PI / 2;
+  tailRotor.add(tr1, tr2, trHub);
+  tailRotor.position.set(-5.10, 2.08, 0.16);
   g.add(tailRotor);
 
+  // 机腹红蓝频闪警灯 + 尾灯
+  const strobeRedMat = new THREE.MeshBasicMaterial({ color: 0xff2848, toneMapped: false });
+  const strobeBlueMat = new THREE.MeshBasicMaterial({ color: 0x2e88ff, toneMapped: false });
+  const strobeRed = new THREE.Mesh(new THREE.SphereGeometry(0.11, 8, 6), strobeRedMat);
+  strobeRed.position.set(-0.55, 0.74, 0.28);
+  const strobeBlue = new THREE.Mesh(new THREE.SphereGeometry(0.11, 8, 6), strobeBlueMat);
+  strobeBlue.position.set(-0.55, 0.74, -0.28);
+  const tailNav = new THREE.Mesh(new THREE.SphereGeometry(0.08, 6, 5), new THREE.MeshBasicMaterial({ color: 0xffe4b8, toneMapped: false }));
+  tailNav.position.set(-5.26, 2.56, 0);
+  g.add(strobeRed, strobeBlue, tailNav);
+
   /* 探照灯 + 半透明光锥 */
-  const spot = new THREE.SpotLight(0xdfe9ff, 40, 90, 0.16, 0.5, 1.2);
-  spot.position.set(0.4, 0.55, 0);
-  spot.target.position.set(0.4 + 6, -22, 0);
+  const spot = new THREE.SpotLight(0xdfe9ff, 44, 95, 0.18, 0.5, 1.2);
+  spot.position.set(0.65, 0.62, 0);
+  spot.target.position.set(6.5, -22, 0);
   g.add(spot, spot.target);
 
   const coneGeo = new THREE.ConeGeometry(7.5, 26, 16, 1, true);
@@ -127,11 +196,11 @@ function buildHeliMesh() {
     color: 0xdfe9ff, transparent: true, opacity: 0.055, depthWrite: false,
     side: THREE.DoubleSide, toneMapped: false,
   }));
-  cone.position.set(0.4, 0.5, 0);
+  cone.position.set(0.65, 0.58, 0);
   cone.rotation.z = -0.24;
   g.add(cone);
 
-  return { group: g, rotor, tailRotor, spot, cone };
+  return { group: g, rotor, tailRotor, spot, cone, strobeRed, strobeBlue };
 }
 
 /** 在玩家附近刷一架直升机 */
@@ -148,6 +217,8 @@ function spawnHeli(p) {
     tailRotor: parts.tailRotor,
     spot: parts.spot,
     cone: parts.cone,
+    strobeRed: parts.strobeRed,
+    strobeBlue: parts.strobeBlue,
     x, z,
     y: (terrainHeightAt(x, z) ?? 0) + ALT,
     angle: ang + Math.PI,
@@ -234,8 +305,8 @@ export function updateHelis(dt) {
     h.targetY = groundY + ALT;
     h.y = damp(h.y, h.targetY + Math.sin(G.time * 0.42 + h.orbit) * 2.2, 1.6, dt);
 
-    // 机头/机身朝向玩家（rotateY 是顺时针，故取负）
-    const wantAngle = Math.atan2(p.z - h.z, p.x - h.x) + Math.PI;
+    // 机头/机身朝向玩家（+X 朝向玩家方向）
+    const wantAngle = Math.atan2(p.z - h.z, p.x - h.x);
     let dA = wantAngle - h.angle;
     dA = Math.atan2(Math.sin(dA), Math.cos(dA));
     h.angle += dA * clamp(dt * 3.4, 0, 1);
@@ -245,10 +316,15 @@ export function updateHelis(dt) {
       h.mesh.rotation.set(0.06, -h.angle, Math.sin(h.orbit) * 0.05);
     }
 
-    /* ---- 旋翼 ---- */
+    /* ---- 旋翼与频闪警灯 ---- */
     h.rotorSpin = (h.rotorSpin + dt * 34) % (Math.PI * 2);
     if (h.rotor) h.rotor.rotation.y = h.rotorSpin;
     if (h.tailRotor) h.tailRotor.rotation.x = h.rotorSpin * 1.7;
+    if (h.strobeRed && h.strobeBlue) {
+      const ph = Math.floor(G.time * 5.2) % 2;
+      h.strobeRed.visible = ph === 0;
+      h.strobeBlue.visible = ph === 1;
+    }
 
     /* ---- 开火：只有 4★+ 的硬单位才打，且要看得见、够近 ---- */
     h.fireCd = Math.max(0, h.fireCd - dt);

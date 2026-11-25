@@ -40,7 +40,7 @@ import { QUALITY_PRESETS, loadTier, saveTier, stepTier, fxPreset } from './quali
 import { createGradePass, applyGradePreset } from './render/grade-pass.js';
 import { createContactShadows } from './render/contact.js';
 import { createLightPools } from './render/lightpools.js';
-import { buildMinimapBase, drawMinimap, drawBigMap } from './minimap.js';
+import { buildMinimapBase, drawMinimap, drawBigMap, attachMapControls } from './minimap.js';
 import { saveGame, loadGame, hasSave } from './save.js';
 import {
   initEconomy, openShop, closeShop, tryEconomyInteract, nearbyEconomyHint,
@@ -299,6 +299,7 @@ const UI = {
   ambient: document.getElementById('ambient'),
   toast: document.getElementById('toast'),
   crosshair: document.getElementById('crosshair'),
+  hitIndicator: document.getElementById('hit-indicator'),
   placeBanner: document.getElementById('place-banner'),
   flash: document.getElementById('wantedflash'),
   wastedBanner: document.getElementById('wasted-banner'),
@@ -595,6 +596,7 @@ function buildWorld() {
   placePlayer(player, px, pz);
   player.angle = Math.PI;
   player.aimAngle = Math.PI;
+  spawnPoint = { x: px, z: pz };
 
   // 停在平坦路缘的跑车与特色载具，开局即可抢车或骑摩托穿街
   const parkSpot = (type, x, z, ang, opts = {}) => {
@@ -622,7 +624,7 @@ function buildWorld() {
     }
   }
 
-  buildMinimapBase(map);
+  buildMinimapBase(map, city);
   seedStreetCash(24);
 
   G.ammo.pistol = 24;
@@ -672,7 +674,8 @@ function updateCamera(dt) {
       const blendAng = v.angle + Math.atan2(Math.sin(travelAng - v.angle), Math.cos(travelAng - v.angle)) * 0.35;
       const desired = -Math.PI / 2 - blendAng;
       camYaw = dampAngle(camYaw, desired, 4.8 + sr * 3.0, dt);
-      camPitch = damp(camPitch, 0.17, 2.2, dt);
+      const slopePitch = clamp(-(v.pitch || 0) * 0.55, -0.10, 0.14);
+      camPitch = damp(camPitch, 0.17 + slopePitch, 2.8, dt);
     }
   }
 
@@ -680,7 +683,7 @@ function updateCamera(dt) {
   const rearView = G.mode === 'play' && !!player.inVehicle && Input.down('KeyC');
   const activeYaw = rearView ? (-Math.PI / 2 - player.inVehicle.angle + Math.PI) : camYaw;
 
-  // 开车动态 FOV 速度感 / 步行右键越肩 ADS 推近
+  // 开车动态 FOV 速度感 / 步行越肩 ADS 推近
   const inVeh = !!player.inVehicle;
   const ads = G.mode === 'play' && !inVeh && !!player.ads;
   const speedRatio = inVeh ? clamp(Math.abs(player.inVehicle.speed) / (player.inVehicle.spec?.maxSpeed || 34), 0, 1) : 0;
@@ -689,9 +692,10 @@ function updateCamera(dt) {
   const wantDist = G.mode === 'wasted' ? 7.2 : (inVeh ? (6.8 + speedRatio * 1.5) : (ads ? 2.7 : preset.dist));
   const wantHigh = G.mode === 'wasted' ? 2.2 : (inVeh ? 2.45 : (ads ? 1.62 : preset.high));
   const wantShoulder = ads ? 0.62 : 0;
-  // 步行冲刺时给 3.5° 的极轻 FOV 推进（速度感，不晃）
+  // 步行冲刺 / 重机加速时给流畅 FOV 推进
   const runRatio = inVeh ? 0 : clamp(Math.hypot(player.vx || 0, player.vz || 0) / 8.2, 0, 1);
-  const wantFov = inVeh ? (62 + speedRatio * 14) : (ads ? 48 : 62 + runRatio * 3.5);
+  const boostFov = inVeh && player.inVehicle?.boosting ? 4.5 : 0;
+  const wantFov = inVeh ? (62 + speedRatio * 14 + boostFov) : (ads ? 48 : 62 + runRatio * 3.5);
 
   camDistance = damp(camDistance, wantDist, G.mode === 'wasted' ? 2.5 : (ads ? 9 : 5), dt);
   if (camDistCur === undefined) camDistCur = camDistance;
@@ -762,9 +766,12 @@ function updateCamera(dt) {
     G.camShake = Math.max(0, G.camShake - dt * 2.8);
   }
 
-  // 看向玩家胸口/车顶稍上方（ADS 时也带右肩偏移，准星与镜头平行）
+  // 看向玩家胸口/车顶稍上方（ADS 带右肩偏移，驾驶转向时轻微前瞻）
+  const lookAhead = inVeh ? clamp((player.inVehicle.steerCur || 0) * speedRatio * 0.55, -0.65, 0.65) : 0;
+  const laX = Math.cos(activeYaw) * lookAhead;
+  const laZ = -Math.sin(activeYaw) * lookAhead;
   const lookY = ty + (inVeh ? 1.8 : (ads ? 1.56 : 1.45));
-  cameraTarget.set(tx + shX, lookY, tz + shZ);
+  cameraTarget.set(tx + shX + laX, lookY, tz + shZ + laZ);
   camera.lookAt(cameraTarget);
 }
 
@@ -801,8 +808,10 @@ const combatCtx = {
     }
     if (best) {
       damageNpc(best, heavy ? Math.round(w.dmg * 1.45) : w.dmg, fx, fz);
+      G.stats.pedsHit = (G.stats.pedsHit || 0) + 1;
+      G.hitMarker = heavy ? 0.16 : 0.10;
       G.camShake = Math.max(G.camShake || 0, heavy ? 0.16 : 0.08);
-      reportCrime('pedKill', best.x, best.z);
+      if (!best.dead && best.isCop) reportCrime('copHit', best.x, best.z);
     }
   },
   onEnterVehicle: (v) => {
@@ -810,30 +819,79 @@ const combatCtx = {
   },
   onReloadRequest: () => {
     for (const pk of G.pickups) {
+      if (!pk.kind || pk.taken) continue;
       if (pk.kind === 'ammo' && Math.hypot(pk.x - player.x, pk.z - player.z) < 2.6) {
-        G.ammo.pistol = Math.min(120, G.ammo.pistol + 30);
-        G.ammo.smg = Math.min(240, G.ammo.smg + 60);
-        G.ammo.shotgun = Math.min(40, G.ammo.shotgun + 8);
+        G.ammo.pistol = Math.min(AMMO_CEIL.pistol, (G.ammo.pistol || 0) + 30);
+        G.ammo.smg = Math.min(AMMO_CEIL.smg, (G.ammo.smg || 0) + 60);
+        G.ammo.shotgun = Math.min(AMMO_CEIL.shotgun, (G.ammo.shotgun || 0) + 8);
+        G.ammo.rifle = Math.min(AMMO_CEIL.rifle, (G.ammo.rifle || 0) + 30);
+        G.ammo.sniper = Math.min(AMMO_CEIL.sniper, (G.ammo.sniper || 0) + 4);
         pk.taken = true;
+        if (pk.mesh) pk.mesh.visible = false;
         Audio?.sfx('pickup');
-        showToast('弹药补给', '+ 手枪30 / 冲锋枪60 / 霰弹8');
+        showToast('弹药补给', '+ 手枪30 / 冲锋60 / 霰弹8 / 步枪30');
         return;
       }
     }
     showHint('附近没有弹药');
   },
-  onDeath: () => startWasted('wasted', '你被放倒了', '雾霭的巡逻车从你身边开过去，没有人下车。'),
+  onDeath: () => startWasted('wasted', '你被放倒了', '巡逻车从你身边开过去，没有人下车。'),
 };
 
-/* 伤害来源与命中点交给 damagePlayer：爆炸/撞车不吃无敌帧，AI 也知道该往哪反击 */
+/* 伤害来源、方位提示与命中点交给 damagePlayer */
 G.onPlayerDamaged = (dmg, src, hx, hz) => {
   combatCtx.hitX = hx;
   combatCtx.hitZ = hz;
+  if (Number.isFinite(hx) && Number.isFinite(hz)) {
+    G.hitIndicator = { x: hx, z: hz, t: 0.85, max: 0.85 };
+  }
   damagePlayer(player, dmg, combatCtx, src);
 };
 G.onReachMarker = (ch) => onReachMarker(ch);
 G.onNpcKilled = (npc) => {
+  G.killMarker = 0.24;
+  if (G.activity?.kind === 'rampage') G.rampageKills = (G.rampageKills || 0) + 1;
   if (Math.random() < 0.7) dropCash(npc.x, npc.z, 20 + Math.floor(Math.random() * 65));
+};
+/* 载具炸毁前强制弹出幸存玩家，防止玩家隐身卡死在残骸内 */
+G.ejectBurningPlayer = (v) => {
+  if (!v || !player) return;
+  if (v.driver !== 'player' && player.inVehicle !== v) return;
+  const side = (v.wid || 2) * 0.5 + 1.15;
+  const a = v.angle || 0;
+  const clearSpot = (px, pz) => {
+    if (!G.colliders) return true;
+    for (const b of G.colliders.query(px, pz, 0.55)) {
+      if (px > b.x - b.hw - 0.45 && px < b.x + b.hw + 0.45 &&
+          pz > b.z - b.hd - 0.45 && pz < b.z + b.hd + 0.45) return false;
+    }
+    return true;
+  };
+  let ex = v.x + Math.sin(a) * side, ez = v.z - Math.cos(a) * side;
+  if (!clearSpot(ex, ez)) {
+    ex = v.x - Math.sin(a) * side; ez = v.z + Math.cos(a) * side;
+    if (!clearSpot(ex, ez)) {
+      const back = (v.len || 4.4) * 0.5 + 1.15;
+      ex = v.x - Math.cos(a) * back; ez = v.z - Math.sin(a) * back;
+    }
+  }
+  v.driver = null;
+  v.throttle = 0;
+  v.steer = 0;
+  v.handbrake = false;
+  player.inVehicle = null;
+  G.inVehicle = null;
+  player.entering = null;
+  player.obj.visible = true;
+  player.x = ex;
+  player.z = ez;
+  player.y = surfaceHeightAt(ex, ez);
+  player.vx = (ex - v.x) * 2.8;
+  player.vz = (ez - v.z) * 2.8;
+  player.vy = 3.2;
+  player.grounded = false;
+  Audio?.stopRadio();
+  Audio?.setEngine(false);
 };
 
 /* ============================================================
@@ -841,8 +899,12 @@ G.onNpcKilled = (npc) => {
    ============================================================ */
 function startWasted(kind, title, line) {
   if (G.mode === 'wasted' || G.mode === 'result') return;
+  // 死亡 / 被捕结束副业；布局面板前先松开鼠标（结算按钮得点得到）
+  stopActivity();
+  releasePointerLock();
   G.mode = 'wasted';
   G.wasted = { kind, title, line, t: 0, dur: 2.35 };
+  G.hitIndicator = null;
   player.entering = null;
   Audio?.setEngine(false);
   Audio?.setSiren(false);
@@ -872,12 +934,14 @@ function respawnAfter(title, line, kind, fee, placeKind) {
   showResult(title, `<p>${line}</p>
     <p style="margin-top:12px">${kind === 'busted'
       ? '他们把你带进分局，登记、按手印，收走了你身上的现金和枪。'
-      : '有人在雾里把你捡了回来，账单寄到了你的户头。'}</p>
+      : '医院把你捞回来了，账单记在你头上。'}</p>
     <p class="reward" style="margin-top:18px">− ${formatMoney(fee)}</p>`, () => {
     UI.result.classList.add('hidden');
     G.money = broke;
     clearWanted();
     clearPursuit();
+    detachVehicle();          // 残骸 / 旧车不能继续挂着 driver==='player'
+    G.arrestTimer = 0;
     const lm = LANDMARKS.find((l) => l.kind === placeKind);
     const w = lm ? cellToWorld(lm.cx, lm.cy) : cellToWorld(60, 58);
     revivePlayer(player, w.x + 4, w.z + 4);
@@ -890,16 +954,9 @@ function respawnAfter(title, line, kind, fee, placeKind) {
       if (G.mission && !G.mission.done) {
         G.lastFailReason = kind === 'busted' ? '你被带进了分局。这单黄了。' : '你被放倒了。这单黄了。';
         missionFailed();
-        return;
       }
     }
-    // 丢掉的进度：任务中断，回简报重接
-    if (G.mission && !G.mission.done) {
-      G.mission = null;
-      startChapter(G.chapterIndex);
-    }
   });
-  // P4.1 hook: showResult 的 kind 参数与重试按钮由 P4.1 接管
 }
 
 /** 被打死：只扣医疗费，弹药与武器保留，医院门口醒来 */
@@ -945,6 +1002,10 @@ function showDialogue(lines, done) {
   cutSceneHalf = 0;
   cutMidpoint = Math.max(1, Math.ceil(dialogueQueue.length / 2));
   G.mode = 'cutscene';
+  releasePointerLock();
+  Audio?.setEngine(false);
+  Audio?.setSiren(false);
+  Audio?.stopRadio();
   UI.cutscene?.classList.add('on');
   UI.hud?.classList.add('hidden');      // 过场里没有 HUD（GTA 的做法）
   Audio?.sfx('wave');
@@ -992,6 +1053,8 @@ function endCutscene() {
   onDialogueEnd = null;
   dialogueQueue = [];
   G.mode = 'play';
+  // 过场里静音了车载电台，回到街上按「只在车内播放」复位
+  if (player?.inVehicle) Audio?.startRadio(G.radioIndex);
   if (cb) cb();
 }
 
@@ -1064,23 +1127,33 @@ function startChapter(index) {
   G.chapterIndex = index;
   // 第 3 单开始：锁定频率解除
   if (index >= 2) G.radioUnlocked = true;
+  if (briefTimer) { clearTimeout(briefTimer); briefTimer = null; }
+  G.pendingRetry = null;
+  G.lastFailReason = '';
+  G.markerLock = false;
+  // 副业/上一单的残余目标都不能带进新章
+  stopActivity();
+  clearObjective();
+  jobsClearMarker();
   G.mission = null;
   G.currentObjective = null;
   G.pendingChapter = null;
-  G.markerLock = false;
-  clearObjective();
-  jobsClearMarker();
 
   // 关掉可能还开着的面板
   UI.brief.classList.add('hidden');
   UI.result.classList.add('hidden');
   UI.interlude.classList.add('hidden');
+  UI.ending.classList.add('hidden');
+  UI.choice.classList.add('hidden');
   UI.cutscene?.classList.remove('on');
+  releasePointerLock();
 
   // 不自动开始：在街上放一个黄圈，开车进去才接活
   setMissionMarker(ch);
   G.mode = 'play';
   saveGame();
+  if (player.inVehicle) Audio?.startRadio(G.radioIndex);
+  else Audio?.stopRadio();
   showToast(`第 ${CHAPTER_LABELS[index] ?? index + 1} 单 · ${ch.title}`, '开车进黄圈接活');
 }
 
@@ -1089,6 +1162,11 @@ let briefTimer = null;
 function onReachMarker(ch) {
   G.pendingChapter = ch;
   G.mode = 'interlude';
+  releasePointerLock();
+  Audio?.setEngine(false);
+  Audio?.setSiren(false);
+  Audio?.stopRadio();
+  Input.keys.clear();
   UI.interlude.classList.remove('hidden');
   UI.chapterNum.textContent = chapterLabel(ch.index);
   UI.chapterTitle.textContent = ch.title;
@@ -1098,9 +1176,9 @@ function onReachMarker(ch) {
   if (briefTimer) clearTimeout(briefTimer);
   briefTimer = setTimeout(() => {
     briefTimer = null;
-    // 期间已经接活/死了/进过场了 → 别再抢模式
-    if (G.mode !== 'interlude') return;
+    // 先把过场卡收掉：即便模式变了也不能留一张盖住屏幕的卡
     UI.interlude.classList.add('hidden');
+    if (G.mode !== 'interlude') return;
     G.mode = 'brief';
     UI.brief.classList.remove('hidden');
     UI.briefChapter.textContent = chapterLabel(ch.index);
@@ -1117,11 +1195,30 @@ function chapterLabel(index) {
   return `第 ${zh ?? index} 单`;
 }
 
+/** Esc：暂不接活，把黄圈放回街上（简报/过场卡不能变成死路） */
+function cancelBriefing() {
+  if (briefTimer) { clearTimeout(briefTimer); briefTimer = null; }
+  UI.brief.classList.add('hidden');
+  UI.interlude.classList.add('hidden');
+  const ch = G.pendingChapter;
+  G.pendingChapter = null;
+  G.mission = null;
+  G.currentObjective = null;
+  G.markerLock = false;
+  G.mode = 'play';
+  const cur = CHAPTERS[G.chapterIndex];
+  if (cur) setMissionMarker(cur);
+  if (ch) showToast('暂不接活', `${ch.title} · 黄圈还在街上`);
+}
+
 function acceptBrief() {
+  if (G.mode !== 'brief') return;      // 双击 / 键盘重复只接一次
   if (briefTimer) { clearTimeout(briefTimer); briefTimer = null; }
   const ch = G.pendingChapter || CHAPTERS[G.chapterIndex];
+  if (!ch) { G.mode = 'play'; return; }
   G.markerLock = false;
   UI.brief.classList.add('hidden');
+  stopActivity();
   G.mission = { chapter: ch, index: ch.index, step: 0, timer: 0, done: false, checkpoint: null };
   G.currentObjective = null;
   showDialogue(ch.dialogueIn, () => {
@@ -1160,25 +1257,37 @@ function nextObjective() {
   G.currentObjective = null;
   Audio?.sfx('ui');
   if (m.step >= m.chapter.objectives.length) { completeChapter(); return; }
-  captureCheckpoint(m.step);
+  // beginObjective 自己会抓检查点，这里不重复落盘
   beginObjective();
+}
+
+/** 从面板/选项回到 play 时恢复鼠标锁定（必须在用户手势里调用） */
+function requestGameLock() {
+  if (G.mode !== 'play' || document.pointerLockElement === canvas) return;
+  try {
+    const p = canvas.requestPointerLock?.();
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+  } catch { /* 受限上下文忽略 */ }
 }
 
 function presentChoice(spec, done) {
   if (!spec || !UI.choice) { done?.(); return; }
+  const options = Array.isArray(spec.options) ? spec.options : [];
+  if (!options.length) { done?.(); return; }
   G.mode = 'choice';
-  if (document.pointerLockElement) document.exitPointerLock?.();
+  releasePointerLock();
   const promptEl = UI.choice.querySelector('.choice-prompt');
   const optsEl = UI.choice.querySelector('.choice-options');
   if (promptEl) promptEl.textContent = spec.prompt || '';
   if (optsEl) {
     optsEl.innerHTML = '';
-    for (const opt of spec.options || []) {
+    for (const opt of options) {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'choice-opt';
       btn.innerHTML = `<span class="co-label">${opt.label}</span><span class="co-sub">${opt.sub || ''}</span>`;
       btn.onclick = () => {
+        btn.onclick = null;              // 一次选择只生效一次
         G.choices = G.choices || {};
         G.choices[spec.key] = opt.id;
         const eff = opt.effect || {};
@@ -1189,6 +1298,7 @@ function presentChoice(spec, done) {
         UI.choice.classList.add('hidden');
         G.mode = 'play';
         done?.();
+        requestGameLock();
       };
       optsEl.appendChild(btn);
     }
@@ -1198,6 +1308,7 @@ function presentChoice(spec, done) {
 
 function completeChapter() {
   const m = G.mission;
+  if (!m || m.done) return;
   m.done = true;
   const ch = m.chapter;
   G.money += ch.reward;
@@ -1205,6 +1316,11 @@ function completeChapter() {
   clearObjective();
   G.currentObjective = null;
   clearCheckpoint();
+
+  /* 进度在这个瞬间就推进并落盘：此时读档不会重复领本单的报酬 */
+  const nextIndex = ch.index === 0 ? FIRST_CHAPTER : ch.index + 1;
+  const finished = nextIndex >= CHAPTERS.length;
+  G.chapterIndex = finished ? CHAPTERS.length : nextIndex;
   G.mode = 'result';
   saveGame();
   Audio?.sfx('mission_pass');
@@ -1218,14 +1334,9 @@ function completeChapter() {
         G.mode = 'play';
         G.mission = null;
         // 教学单（ch0）完成后进入第一单，之后按序号往下走，最后一单通关
-        if (ch.index === 0) {
-          G.tutorialDone = true;
-          startChapter(FIRST_CHAPTER);
-        } else if (G.chapterIndex + 1 >= CHAPTERS.length) {
-          finishGame();
-        } else {
-          startChapter(G.chapterIndex + 1);
-        }
+        if (ch.index === 0) G.tutorialDone = true;
+        if (finished) finishGame();
+        else startChapter(nextIndex);
       };
       if (ch.choiceAfter) presentChoice(ch.choiceAfter, proceed);
       else proceed();
@@ -1240,6 +1351,7 @@ function missionFailed() {
   m.done = true;
   clearObjective();
   G.currentObjective = null;
+  G.pendingRetry = null;
   G.mode = 'result';
   Audio?.sfx('mission_fail');
   const reason = G.lastFailReason || '目标没了。这单白干。';
@@ -1249,29 +1361,39 @@ function missionFailed() {
 }
 
 function finishGame() {
+  G.chapterIndex = CHAPTERS.length;   // 进度标记：通关后读档留在雾都
+  G.mission = null;
+  G.currentObjective = null;
+  jobsClearMarker();
   G.mode = 'ending';
-  if (document.pointerLockElement) document.exitPointerLock?.();
+  releasePointerLock();
+  Audio?.setEngine(false);
+  Audio?.setSiren(false);
+  Audio?.stopRadio();
+  UI.hud.classList.add('hidden');
+  UI.hud.setAttribute('aria-hidden', 'true');
+  saveGame();
   const c = G.choices || {};
   const expose = c.expose || 0;
-  let routeName = '深雾余波';
+  let routeName = '人从码头消失';
   let bodyHtml = '';
   if (expose >= 3 || (c.ch5Seal === 'public' && c.ch7Broadcast === 'open')) {
-    routeName = '真相破雾 · 曝光结局';
+    routeName = '全城都听见了';
     bodyHtml = `
-      <p>凌晨三点，暴雨刚停，山城的汽笛与广播仍未歇。</p>
-      <p style="margin-top:12px">赫德森群发的红章账本与主塔全频段录音撞在一起。清晨六点前，半座城的茶馆与出租车里都在复述九号井的四个编号。</p>
-      <p style="margin-top:12px">潮汐局的三名副局长当天停职。陈雾的档案从尘封柜里搬上桌面，十七年来第一次有了公开听证会的日期。</p>`;
+      <p>账本先上了街，塔上又播了一遍。你的名字和周哥的名字写在一起。</p>
+      <p style="margin-top:12px">天亮以前，出租车上都在说这单。十八梯的门关上了。陈铎的人在烧车，烧的是认识你的人。</p>
+      <p style="margin-top:12px">码头没有你的位子。名字已经收不回来。</p>`;
   } else if (c.ch7Broadcast === 'mesh') {
-    routeName = '百花齐放 · 暗网镜像结局';
+    routeName = '盘口还在';
     bodyHtml = `
-      <p>航务塔被特警封锁前八分钟，一百二十份加密磁带镜像已经落地江北码头的工棚与货轮。</p>
-      <p style="margin-top:12px">官方公告依然写着“电路检修、信号误触”，但每个夜晚的短波 89.3 总有新的声音接力读出那张名单——关掉一个发射台，熄不灭整座山城。</p>`;
+      <p>朝天门塔保不住。账本已经切进江北的地下盘口，收账的人手里都有一份。</p>
+      <p style="margin-top:12px">陈铎可以把塔炸了。他炸不掉所有盘口。周哥还在找你，可他得先把那些收账的人找完。</p>`;
   } else {
-    routeName = '雾夜独行 · 沉潜结局';
+    routeName = '十八梯不认你';
     bodyHtml = `
-      <p>天亮的时候，雾还没散。</p>
-      <p style="margin-top:12px">你手里有一台能响的发射机、一份写着编号的台账、一张签过字的纸。潮汐局下了三页低调的整改清单，九号井封了口。</p>
-      <p style="margin-top:12px">陈雾没有转岗。她申请下井做检修，而你的车还停在朝天门湿漉漉的石阶下。</p>`;
+      <p>你没在码头把账本扔上街，城没有提前封。最后还是在塔上全城播了。</p>
+      <p style="margin-top:12px">周哥的名字在里面。没有提前戒严，十八梯一样不认你。</p>
+      <p style="margin-top:12px">车可以留。人最好别回去。</p>`;
   }
   const st = G.stats || {};
   UI.ending.classList.remove('hidden');
@@ -1283,7 +1405,7 @@ function finishGame() {
       <div class="jr"><span>街头冲突</span><b>${st.pedsHit ?? 0} 次</b></div>
       <div class="jr"><span>账户余款</span><b>${formatMoney(G.money)}</b></div>
     </div>
-    <p style="margin-top:16px;color:var(--cyan)">雾都还在。你可以继续开车、改装、收集，或随时重开新档选择另一条路。</p>`;
+    <p style="margin-top:16px;color:var(--cyan)">城还在。你可以继续开车、抢、躲，或者重开一档换一条路。</p>`;
   Audio?.stopRadio();
 }
 
@@ -1293,6 +1415,8 @@ function finishGame() {
 function showResult(title, html, kind = 'ok', onOk) {
   // 兼容旧签名 showResult(title, html, onOk)：第三参是函数时按 ok 处理
   if (typeof kind === 'function') { onOk = kind; kind = 'ok'; }
+  releasePointerLock();
+  Audio?.stopRadio();
   UI.resTitle.textContent = title;
   UI.resBody.innerHTML = html;
   UI.result.classList.remove('hidden');
@@ -1304,7 +1428,15 @@ function showResult(title, html, kind = 'ok', onOk) {
 
   okBtn?.classList.toggle('hidden', fail);
   failMenu?.classList.toggle('hidden', !fail);
-  if (okBtn) okBtn.onclick = () => onOk?.();
+  if (okBtn) {
+    okBtn.onclick = null;               // 先摘掉上一次面板的回调
+    if (!fail) {
+      okBtn.onclick = () => {
+        okBtn.onclick = null;           // 连点只结算一次
+        onOk?.();
+      };
+    }
+  }
 
   if (fail && retryCp) {
     // 没有检查点（例如简报阶段就失败）→ 只能整单重开
@@ -1333,10 +1465,10 @@ function showComm(who, text, dur = 4.6) {
 G.showComm = showComm;
 
 const DISTRICT_LINES = {
-  yuzhong: '高架桥下霓虹渗进石板缝，十八梯的短波信号从这里起跳。',
-  nanshan_top: '盘山雾气裹着铁塔风声，南山顶能俯瞰整座半岛灯海。',
-  chaotianmen: '两江汇流的码头号子还没散，朝天门货栈彻夜亮着探照灯。',
-  jiangbei: '江北大道车流密集，夜风里混着喷漆店松节油与江水味。',
+  yuzhong: '十八梯。周哥的地盘。车别停在别人的车位上。',
+  nanshan_top: '南山。盘山路弯急，夜里翻了没人拖你。',
+  chaotianmen: '朝天门。货在码头，枪也在码头。',
+  jiangbei: '江北。车多，喷漆店的味比江水重。',
 };
 
 let placeTimer = 0;
@@ -1353,9 +1485,102 @@ G.showPlace = showPlace;
 /* ============================================================
    流程
    ============================================================ */
+/** 开局/读档的出生点：buildWorld 找到的净空点，重开一局复用 */
+let spawnPoint = null;
+
+/** 松开鼠标锁定（进入任何需要点击的界面之前调用） */
+function releasePointerLock() {
+  if (document.pointerLockElement) document.exitPointerLock?.();
+}
+
+/** 把玩家与人车关系彻底摘开：旧车里不能留着 driver==='player' */
+function detachVehicle() {
+  const v = player?.inVehicle;
+  if (v) {
+    v.driver = null;
+    v.throttle = 0;
+    v.steer = 0;
+    v.handbrake = false;
+    v.brake = 0.35;
+  }
+  if (player) {
+    player.inVehicle = null;
+    player.entering = null;
+    player.obj.visible = true;
+    player.ads = false;
+  }
+  G.inVehicle = null;
+}
+
+/** 所有运行时状态（任务 / 副业 / 通缉 / 计时 / HUD 残影）复位 */
+function resetRunState() {
+  stopActivity();
+  clearObjective();
+  jobsClearMarker();
+  clearWanted();
+  clearPursuit();
+  detachVehicle();
+
+  if (briefTimer) { clearTimeout(briefTimer); briefTimer = null; }
+  G.pendingChapter = null;
+  G.pendingRetry = null;
+  G.lastFailReason = '';
+  G.markerLock = false;
+  G.currentObjective = null;
+  G.mission = null;
+  G.activityText = '';
+  G.markers = [];
+  G.gpsTarget = null;
+  G.blackout = false;
+  G.arrestTimer = 0;
+  G.rampageKills = 0;
+  G.hitMarker = 0;
+  G.killMarker = 0;
+  G.hitIndicator = null;
+  G.camShake = 0;
+  G.wasted = null;
+  lastDispatchWanted = 0;
+
+  for (const pk of G.pickups) { if (pk && pk.mesh) pk.mesh.visible = false; }
+  Input.keys.clear();
+  Input.pressed.clear();
+  Input.wheel = 0;
+  Input.mouse.clicked = false;
+  Input.mouse.down = false;
+  Input.mouse.rightDown = false;
+  Input.mouse.dx = 0;
+  Input.mouse.dy = 0;
+
+  /* 计时 / 提示 / 面板残影 */
+  commTimer = 0;
+  placeTimer = 0;
+  moneyPopTimer = 0;
+  lastDistrictId = null;
+  UI.ambient?.classList.remove('show');
+  UI.placeBanner?.classList.remove('show');
+  UI.toast?.classList.remove('show');
+  UI.hint?.classList.remove('show');
+  UI.wastedBanner?.classList.add('hidden');
+  UI.result?.classList.add('hidden');
+  UI.brief?.classList.add('hidden');
+  UI.interlude?.classList.add('hidden');
+  UI.choice?.classList.add('hidden');
+  UI.ending?.classList.add('hidden');
+  UI.mapview?.classList.add('hidden');
+  UI.shop?.classList.add('hidden');
+  UI.pause?.classList.add('hidden');
+  UI.controls?.classList.add('hidden');
+  mapReturnMode = null;
+
+  Audio?.setEngine(false);
+  Audio?.setSiren(false);
+  Audio?.stopRadio();
+}
+
 /**
  * 重开一局：把上一局的实体、通缉、经济与任务进度清空。
  * 世界（city / 路网 / 碰撞索引）不重建——只在同一座山上重新开始。
+ * 调用方（startGame）已经先跑过 resetRunState()。
  */
 function resetRun() {
   /* 实体：先从场景摘掉并释放，再清空数组，否则旧网格会永远留在场上 */
@@ -1382,22 +1607,19 @@ function resetRun() {
   G.pickups = [];
   initPickups(scene, G.map);
 
-  /* 通缉与追捕 */
-  G.heat = 0;
-  G.wanted = 0;
-  clearWanted();
-  clearPursuit();
-
-  /* 玩家：彻底下车、满血、空手 */
-  player.inVehicle = null;
-  G.inVehicle = null;
-  player.entering = null;
-  player.ads = false;
+  /* 玩家：回到出生点、满血、空手 */
+  if (spawnPoint) {
+    placePlayer(player, spawnPoint.x, spawnPoint.z);
+    player.angle = Math.PI;
+    player.aimAngle = Math.PI;
+  }
   player.recoil = 0;
   player.punchTimer = 0;
   player.aimHoldTimer = 0;
   player.hurtCooldown = 0;
-  player.obj.visible = true;
+  player.roll = null;
+  player.rollCd = 0;
+  player.rollVisual = 0;
   player.health = 100;
   player.armor = 0;
   player.alive = true;
@@ -1411,41 +1633,90 @@ function resetRun() {
 
   /* 经济 / 统计 / 剧情进度（章节由调用方设定） */
   G.money = 300;
-  G.stats = { pedsHit: 0, carsStolen: 0, jobs: 0 };
+  G.stats = { pedsHit: 0, carsStolen: 0, jobs: 0, resprays: 0 };
   G.assets = {};
   G.tutorialDone = false;
+  G.radioUnlocked = false;
+  G.radioIndex = 0;
+  G.choices = {};
+  G.exposed = 0;
+  G.sidequestsDone = 0;
+  G.sidequestIds = [];
+  G.archiveUnlocked = new Set();
+  G.hasWorkerVoices = false;
+  G.hasStreetRegister = false;
+  G.hasOldLetter = false;
+  G.hasRopeRecords = false;
+  G.waypoint = null;
+  G.savedCheckpoint = null;
+  G.pendingRetry = null;
+  G.lastFailReason = '';
+  G.time = 0;
+  G.timeOfDay = 17.6;
 }
 
 function startGame(fresh) {
+  /* 通缉状态要先留住：resetRunState() 会清空 wanted/heat */
+  const savedWanted = fresh ? 0 : clamp(Math.round(G.wanted) || 0, 0, 5);
+  const savedHeat = fresh ? 0 : Math.max(0, G.heat || 0);
+  resetRunState();
   UI.title.classList.add('hidden');
-  UI.wastedBanner?.classList.add('hidden');
   UI.hud.classList.remove('hidden');
   UI.hud.setAttribute('aria-hidden', 'false');
   G.mode = 'play';
-  G.heat = 0;
-  G.wanted = 0;
 
   if (fresh) {
     resetRun();
-    G.choices = {};
-    G.blackout = false;
     lastDispatchWanted = 0;
-    // 教学单（ch0）只有当玩家还没上过课时；否则直接从第一单开始
-    startChapter(G.tutorialDone ? FIRST_CHAPTER : 0);
+    startChapter(0);
   } else {
     const sp = G.savedPlayer;
     if (sp) {
-      placePlayer(player, sp.x, sp.z);
-      player.health = sp.health ?? 100;
-      player.armor = sp.armor ?? 0;
-      if (sp.weapon) setWeapon(player, sp.weapon);
+      const cell = worldToCell(sp.x, sp.z);
+      if (isDrivable(cell.cx, cell.cy)) placePlayer(player, sp.x, sp.z);
+      else if (spawnPoint) placePlayer(player, spawnPoint.x, spawnPoint.z);
+      player.health = clamp(sp.health ?? 100, 1, 100);
+      player.armor = clamp(sp.armor ?? 0, 0, 100);
+      player.alive = true;
+      setWeapon(player, sp.weapon || 'fists');
     }
-    if (G.chapterIndex >= CHAPTERS.length) {
+
+    const cp = G.savedCheckpoint;
+    G.savedCheckpoint = null;
+    const ch = CHAPTERS[G.chapterIndex];
+    if (ch && cp && cp.chapter === G.chapterIndex) {
+      /* 存档里有本单的检查点：直接在那一步续上（载具 / 弹药 / 位置一起还原） */
+      G.mission = {
+        chapter: ch, index: ch.index, step: cp.step,
+        timer: 0, done: false, checkpoint: cp,
+      };
+      jobsClearMarker();
+      if (restoreCheckpoint()) {
+        G.mode = 'play';
+        showToast('继续本单', `从检查点 ${cp.step + 1} 接着干`);
+      } else {
+        G.mission = null;
+        startChapter(G.chapterIndex);
+      }
+    } else if (G.chapterIndex >= CHAPTERS.length) {
+      /* 已经通关：读档后留在雾都自由活动 */
+      G.currentObjective = null;
+      jobsClearMarker();
       G.mode = 'play';
-      UI.hud.classList.remove('hidden');
+      showToast('雾都', '故事已通关，接着开车');
     } else {
       startChapter(G.chapterIndex);
     }
+
+    /* 通缉状态跟着存档走：没有 LKP 的星级是坏状态，必须落一个搜索圈 */
+    G.wanted = savedWanted;
+    if (G.wanted > 0) {
+      G.heat = Math.max(savedHeat, STAR_HEAT[G.wanted]);
+      setLkp(player.x, player.z, SEARCH_R[G.wanted]);
+    } else {
+      G.heat = 0;
+    }
+    lastDispatchWanted = G.wanted;
   }
   Audio?.init();
   // GTA 习惯：车载电台只在车内播放，步行时关闭
@@ -1457,7 +1728,10 @@ function togglePause() {
   if (G.mode === 'play') {
     G.mode = 'paused';
     UI.pause.classList.remove('hidden');
+    syncSettingsUI();
+    releasePointerLock();
     Audio?.setEngine(false);
+    Audio?.setSiren(false);
     refreshPauseWallet();
   } else if (G.mode === 'paused') {
     G.mode = 'play';
@@ -1512,7 +1786,7 @@ function updateHUD(dt) {
   const w = WEAPONS[player.weapon];
   UI.wpName.textContent = w.name;
   UI.wpAmmo.textContent = w.ammo
-    ? `${G.ammo[w.ammo] ?? 0} / ${w.ammo === 'pistol' ? 24 : w.ammo === 'smg' ? 120 : w.ammo === 'rifle' ? 30 : w.ammo === 'sniper' ? 10 : 20}`
+    ? `${G.ammo[w.ammo] ?? 0} / ${AMMO_CEIL[w.ammo] ?? 100}`
     : '—';
 
   // 通缉星与雷达脉冲边框
@@ -1520,7 +1794,7 @@ function updateHUD(dt) {
   for (let i = 0; i < 5; i++) UI.wanted.children[i].classList.toggle('on', i < G.wanted);
   UI.radarWrap?.classList.toggle('wanted-pulse', G.wanted > 0);
 
-  const st = RADIO_STATIONS[G.radioIndex];
+  const st = RADIO_STATIONS[G.radioIndex] || RADIO_STATIONS[0];
   UI.radioName.textContent = player.inVehicle ? `${st.id} ${st.name}` : '车载电台（上车收听）';
 
   // 驾驶仪表盘：实时时速 KM/H + 车体耐久条
@@ -1535,20 +1809,52 @@ function updateHUD(dt) {
     }
   }
 
-  // 准星：步行持枪或车内可射击时显示，ADS 收缩、命中闪红
+  // 准星：动态扩散、ADS 收缩、命中闪红、击杀脉冲
   if (UI.crosshair) {
+    // 与 player.js updateDriveBy 的武器选择一致：车内只用小枪，没弹时的回退也一致
+    const driveByW = player.weapon === 'smg' || player.weapon === 'pistol'
+      ? player.weapon
+      : (G.ammo.smg > 0 ? 'smg' : G.ammo.pistol > 0 ? 'pistol' : null);
     const showAim = G.mode === 'play' && (
       (!player.inVehicle && player.weapon !== 'fists') ||
-      (player.inVehicle && (G.ammo.smg > 0 || G.ammo.pistol > 0))
+      (player.inVehicle && !!driveByW)
     );
     UI.crosshair.classList.toggle('hidden', !showAim);
-    UI.crosshair.classList.toggle('ads', !player.inVehicle && !!player.ads);
+    const ads = !player.inVehicle && !!player.ads;
+    UI.crosshair.classList.toggle('ads', ads);
     UI.crosshair.classList.toggle('kick', player.recoil > 0.35);
+    const spdGap = player.inVehicle ? 3.5 : clamp((player.speed || 0) * 0.65, 0, 5);
+    const spreadGap = (w.spread || 0) * (ads ? 18 : 34);
+    const gap = Math.round(clamp((ads ? 1.5 : 3.0) + spdGap + spreadGap + player.recoil * 6.5, 1.5, 14) * 10) / 10;
+    UI.crosshair.style.setProperty('--gap', `${gap}px`);
     if (G.hitMarker > 0) {
       G.hitMarker = Math.max(0, G.hitMarker - dt);
       UI.crosshair.classList.add('hit');
     } else {
       UI.crosshair.classList.remove('hit');
+    }
+    if (G.killMarker > 0) {
+      G.killMarker = Math.max(0, G.killMarker - dt);
+      UI.crosshair.classList.add('kill');
+    } else {
+      UI.crosshair.classList.remove('kill');
+    }
+  }
+
+  // 受击方向指示弧
+  if (UI.hitIndicator) {
+    const hi = G.hitIndicator;
+    if (hi && hi.t > 0 && G.mode === 'play') {
+      hi.t = Math.max(0, hi.t - dt);
+      const dx = hi.x - player.x, dz = hi.z - player.z;
+      const fwdX = -Math.sin(camYaw), fwdZ = -Math.cos(camYaw);
+      const rightX = Math.cos(camYaw), rightZ = -Math.sin(camYaw);
+      const ang = Math.atan2(dx * rightX + dz * rightZ, dx * fwdX + dz * fwdZ);
+      UI.hitIndicator.classList.remove('hidden');
+      UI.hitIndicator.style.setProperty('--ang', `${ang.toFixed(3)}rad`);
+      UI.hitIndicator.style.setProperty('--op', (hi.t / hi.max).toFixed(3));
+    } else {
+      UI.hitIndicator.classList.add('hidden');
     }
   }
 
@@ -1576,21 +1882,22 @@ function updateHUD(dt) {
   }
 
   // 底部任务条与实时距离：GPS 只认 gpsTarget（移动目标）→ 接活点 → 自定路点
-  const gpsTarget = G.gpsTarget || G.jobMarker || G.waypoint || null;
+  const playing = G.mode === 'play';
+  const gpsTarget = G.gpsTarget || (G.activity ? null : G.jobMarker) || G.waypoint || null;
   const distTag = gpsTarget ? ` · ${Math.round(Math.hypot(gpsTarget.x - player.x, gpsTarget.z - player.z))}m` : '';
-  if (G.activity) {
+  if (playing && G.activity) {
     UI.objTitle.textContent = G.activity.kind === 'taxi' ? '出租'
       : G.activity.kind === 'vigilante' ? '赏金' : '横冲直撞';
     UI.objText.textContent = (G.activityText || '') + distTag;
-  } else if (G.mission && G.currentObjective) {
+  } else if (playing && G.mission && G.currentObjective) {
     UI.objTitle.textContent = G.mission.chapter.title;
     UI.objText.textContent = jobsObjectiveText(G.currentObjective) + distTag;
-  } else if (G.jobMarker) {
+  } else if (playing && G.jobMarker) {
     UI.objTitle.textContent = G.jobMarker.chapter.title;
     UI.objText.textContent = '去黄圈接活' + distTag;
   } else {
-    UI.objTitle.textContent = G.mode === 'play' ? '雾都' : '';
-    UI.objText.textContent = G.mode === 'play'
+    UI.objTitle.textContent = playing ? '雾都' : '';
+    UI.objText.textContent = playing
       ? `抢车 · 搞事 · 甩掉警察　（${G.stats?.jobs ?? 0} 单已结）` + distTag
       : '';
   }
@@ -1615,6 +1922,58 @@ function updateHUD(dt) {
 /* ============================================================
    输入
    ============================================================ */
+/* 地图打开时冻结模拟；关闭时回到打开前的状态（游玩 / 暂停菜单） */
+let mapReturnMode = null;
+
+/** 按实际显示尺寸重设画布内部分辨率，短窗口下文字也不会缩成针尖 */
+function renderBigMap() {
+  const c = UI.bigmap;
+  if (!c) return;
+  const r = c.getBoundingClientRect();
+  const dpr = Math.min(globalThis.devicePixelRatio || 1, 2);
+  const cssW = r.width || 900;
+  const w = Math.max(760, Math.min(1900, Math.round(cssW * dpr)));
+  const h = Math.round(w / 1.5);
+  if (c.width !== w || c.height !== h) {
+    c.width = w;
+    c.height = h;
+  }
+  drawBigMap(c);
+}
+
+function setMapOpen(open) {
+  const isOpen = !UI.mapview.classList.contains('hidden');
+  if (open === isOpen) return;
+
+  if (open) {
+    mapReturnMode = G.mode;
+    if (G.mode === 'play') G.mode = 'paused';
+    UI.pause.classList.add('hidden');
+    UI.mapview.classList.remove('hidden');
+    if (document.pointerLockElement) document.exitPointerLock?.();
+    Input.keys.clear();
+    Input.mouse.dx = 0;
+    Input.mouse.dy = 0;
+    Input.mouse.down = false;
+    Input.mouse.rightDown = false;
+    Audio?.setEngine(false);
+    Audio?.setSiren(false);
+    renderBigMap();
+  } else {
+    UI.mapview.classList.add('hidden');
+    Input.keys.clear();
+    Input.mouse.dx = 0;
+    Input.mouse.dy = 0;
+    if (mapReturnMode === 'play') {
+      if (G.mode === 'paused') G.mode = 'play';
+      requestGameLock();
+    } else if (mapReturnMode === 'paused') {
+      UI.pause.classList.remove('hidden');
+    }
+    mapReturnMode = null;
+  }
+}
+
 function bindUI() {
   document.addEventListener('click', (e) => {
     const act = e.target.closest('[data-act]')?.dataset.act;
@@ -1623,22 +1982,23 @@ function bindUI() {
       case 'start': startGame(true); break;
       case 'continue':
         if (!hasSave()) { showToast('没有存档', '先开一局'); break; }
-        if (loadGame()) restoreSavedSettings();
+        if (!loadGame()) { showToast('存档损坏', '无法读取，已留在标题'); break; }
+        restoreSavedSettings();
         startGame(false);
         break;
       case 'controls': UI.controls.classList.remove('hidden'); break;
       case 'back': UI.controls.classList.add('hidden'); break;
       case 'resume': togglePause(); break;
       case 'save':
-        if (saveGame()) showToast('已保存', `第 ${G.chapterIndex + 1} 单`);
+        if (saveGame()) showToast('已保存', chapterLabel(G.chapterIndex));
         else showToast('保存失败', '浏览器禁用了本地存储');
         break;
       case 'quit':
+        resetRunState();
         G.mode = 'title';
-        UI.pause.classList.add('hidden');
         UI.hud.classList.add('hidden');
+        UI.hud.setAttribute('aria-hidden', 'true');
         UI.title.classList.remove('hidden');
-        Audio?.stopRadio();
         break;
       case 'accept': acceptBrief(); break;
       case 'quality':
@@ -1648,9 +2008,13 @@ function bindUI() {
       case 'campreset':
         cycleCamPreset();
         break;
-      case 'resok': UI.result.querySelector('[data-act="resok"]').click(); break;
+      // 成功面板的「继续」由 showResult() 直接挂 onclick，不能再走这里
+      // （否则 document 委托会再 .click() 同一个按钮，递归到爆栈）
       case 'retrycp':
         UI.result.classList.add('hidden');
+        G.pendingRetry = null;
+        G.lastFailReason = '';
+        detachVehicle();
         if (!restoreCheckpoint()) {
           // 检查点丢了（例如切章清了任务）→ 退化成整单重开
           G.mission = null;
@@ -1660,31 +2024,41 @@ function bindUI() {
       case 'retrymission':
         UI.result.classList.add('hidden');
         G.mission = null;
+        detachVehicle();
         startChapter(G.chapterIndex);
         break;
       case 'abandon':
         UI.result.classList.add('hidden');
         G.mission = null;
-        clearObjective();
         clearCheckpoint();
-        G.mode = 'play';
+        G.lastFailReason = '';
+        detachVehicle();
+        // 放弃后黄圈要重新立起来，否则这一单再也接不到（软锁）
+        if (CHAPTERS[G.chapterIndex]) startChapter(G.chapterIndex);
+        else { clearObjective(); G.mode = 'play'; }
         break;
-      case 'closemap': UI.mapview.classList.add('hidden'); break;
+      case 'closemap': setMapOpen(false); break;
       case 'toTitle':
+        resetRunState();
         G.mode = 'title';
-        UI.ending.classList.add('hidden');
-        UI.hud.classList.add('hidden');
         UI.title.classList.remove('hidden');
+        UI.hud.classList.add('hidden');
+        UI.hud.setAttribute('aria-hidden', 'true');
         break;
       case 'freeRoam':
         UI.ending.classList.add('hidden');
         UI.hud.classList.remove('hidden');
+        UI.hud.setAttribute('aria-hidden', 'false');
         G.mode = 'play';
         G.mission = null;
+        G.currentObjective = null;
         G.markers = [];
-        Audio?.startRadio(G.radioIndex);
+        G.gpsTarget = null;
+        if (player.inVehicle) Audio?.startRadio(G.radioIndex);
+        else Audio?.stopRadio();
         break;
     }
+    if (G.mode === 'play') requestGameLock();
   });
 
   /* 暂停面板：画质 / 灵敏度 / Y 轴反转 / 镜头预设 */
@@ -1706,43 +2080,48 @@ function bindUI() {
       // 首次点击锁鼠标：吃掉这一次点击边沿，防止误出拳/误开枪
       Input.mouse.down = false;
       Input.mouse.clicked = false;
-      try {
-        const res = canvas.requestPointerLock?.();
-        if (res && typeof res.catch === 'function') res.catch(() => {});
-      } catch { /* 后台或受限上下文忽略 */ }
+      requestGameLock();
     }
     if (e.button === 2) mouseLook = true;
   });
   addEventListener('mouseup', (e) => { if (e.button === 2) mouseLook = false; });
+  // 失焦时右键拖拽的 mouseup 会丢：不清掉的话相机会跟着鼠标乱转
+  addEventListener('blur', () => { mouseLook = false; });
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
-  /* 全图点选：把点击位置吸附到最近路面，设为 GPS 路点（雷达上画金色菱形） */
-  UI.bigmap?.addEventListener('click', (e) => {
-    const r = UI.bigmap.getBoundingClientRect();
-    if (!r.width || !r.height) return;
-    const px = ((e.clientX - r.left) / r.width) * UI.bigmap.width;
-    const py = ((e.clientY - r.top) / r.height) * UI.bigmap.height;
-    // 大地图铺满整张地图：像素 → 世界坐标
-    const wx = (px / UI.bigmap.width) * (MAP_W * CELL) - (MAP_W * CELL) / 2;
-    const wz = (py / UI.bigmap.height) * (MAP_H * CELL) - (MAP_H * CELL) / 2;
-    const cell = worldToCell(wx, wz);
-    if (!isDrivable(cell.cx, cell.cy)) { showToast('那里是水', '点路面'); return; }
-    G.waypoint = { x: wx, z: wz };
-    drawBigMap(UI.bigmap);
-    Audio?.sfx('ui');
-    showToast('已设路点', `${Math.round(Math.hypot(wx - player.x, wz - player.z))}m`);
-  });
-  UI.bigmap?.addEventListener('contextmenu', (e) => {
-    // 右键清掉自定路点
-    e.preventDefault();
-    if (!G.waypoint) return;
-    G.waypoint = null;
-    drawBigMap(UI.bigmap);
-    Audio?.sfx('ui');
-    showToast('路点已清除', '');
+  /* 全图交互：滚轮缩放 / 拖动平移 / 双击复位 / 单击设路点 / 右键清除
+     视图状态由 minimap.js 自己维护，它会在变化后回调 redraw()。 */
+  if (UI.bigmap) {
+    attachMapControls(UI.bigmap, {
+      redraw: renderBigMap,
+      onToast: (title, sub) => showToast(title, sub || ''),
+      onWaypoint: (w) => {
+        if (!w) {
+          G.waypoint = null;
+          Audio?.sfx('ui');
+          showToast('路点已清除', '');
+          return;
+        }
+        const hit = G.roadnet?.nearestLane(w.x, w.z);
+        if (!hit || hit.dist > 45) { showToast('那里没有路', '点街区里的路面'); return; }
+        const lane = hit.lane;
+        const wx = lane.ax + (lane.bx - lane.ax) * hit.t;
+        const wz = lane.az + (lane.bz - lane.az) * hit.t;
+        G.waypoint = { x: wx, z: wz };
+        Audio?.sfx('ui');
+        showToast('已设路点', `${Math.round(Math.hypot(wx - player.x, wz - player.z))}m`);
+      },
+    });
+  }
+
+  addEventListener('resize', () => {
+    if (!UI.mapview.classList.contains('hidden')) renderBigMap();
   });
 
   addEventListener('keydown', (e) => {
+    // 按住键的自动重复只该影响「持续输入」；F/E/Q/H/M/V 这些一次性动作
+    // 若吃重复事件会反复上下车、反复接活、连开地图。
+    if (e.repeat) return;
     if (G.mode === 'wasted' && G.wasted && G.wasted.t > 0.7 && (e.code === 'Space' || e.code === 'Enter')) {
       G.wasted.t = G.wasted.dur;
       e.preventDefault();
@@ -1755,7 +2134,8 @@ function bindUI() {
     if (e.code === 'Escape') {
       if (G.mode === 'shop') { closeShop(); e.preventDefault(); return; }
       if (!UI.controls.classList.contains('hidden')) { UI.controls.classList.add('hidden'); return; }
-      if (!UI.mapview.classList.contains('hidden')) { UI.mapview.classList.add('hidden'); return; }
+      if (!UI.mapview.classList.contains('hidden')) { setMapOpen(false); return; }
+      if (G.mode === 'brief' || G.mode === 'interlude') { cancelBriefing(); e.preventDefault(); return; }
       if (G.mode === 'play' || G.mode === 'paused') togglePause();
     }
 
@@ -1767,9 +2147,7 @@ function bindUI() {
     }
 
     if (e.code === 'KeyM' && (G.mode === 'play' || G.mode === 'paused')) {
-      const open = UI.mapview.classList.contains('hidden');
-      UI.mapview.classList.toggle('hidden', !open);
-      if (open) drawBigMap(UI.bigmap);
+      setMapOpen(UI.mapview.classList.contains('hidden'));
     }
 
     if (e.code === 'KeyF' && G.mode === 'play') {
@@ -1812,7 +2190,7 @@ function bindUI() {
           player.vx = player.vz = 0;
         }
         player.obj.visible = true;
-        player.y = terrainHeightAt(player.x, player.z);
+        player.y = surfaceHeightAt(player.x, player.z);
         player.grounded = true;
         Audio?.stopRadio();
         Audio?.sfx('ui');
@@ -1842,6 +2220,12 @@ function bindUI() {
     }
 
     if (e.code === 'KeyE' && G.mode === 'play') {
+      // 长按式剧情交互（拉闸 / 推流）自己消费 E：不能被枪店 / 副业抢走
+      const io = G.currentObjective;
+      if (io && io.obj?.type === 'interact') {
+        const d = Math.hypot(player.x - io.world.x, player.z - io.world.z);
+        if (d < Math.max(4, io.radiusWorld)) return;
+      }
       // 枪店 / 产业：门口按 E 优先（买枪、买店、收钱）
       if (tryEconomyInteract()) return;
       // 副业：按 E 接活 / 收工
@@ -1901,10 +2285,11 @@ const MAX_STEPS = 5;        // 单帧最多补 5 步（≈12 fps 以下才开始
 
 let acc = 0;
 
-/** 清掉“按下那一下”的边沿输入（pressed / mouse.clicked）。 */
+/** 清掉“按下那一下”的边沿输入（pressed / mouse.clicked / wheel）。 */
 function consumeFrameEdges() {
   Input.pressed.clear();
   Input.mouse.clicked = false;
+  Input.wheel = 0;      // 滚轮是边沿：一帧多步时只切一次枪
 }
 
 let lastDispatchWanted = 0;
@@ -1959,116 +2344,124 @@ function stepInner(dt) {
     return;
   }
 
-  G.time += dt;
-
   // 过场推进改的是 G.mode / 对白游标，属于世界状态，留在模拟里
   tickCutscene(dt);
 
-  if (G.mode === 'play' || G.mode === 'cutscene' || G.mode === 'brief') {
-    G.timeOfDay = (G.timeOfDay + dt / 1440) % 24;
-    city?.setBlackout?.(!!G.blackout);
-    city?.update(dt, G.timeOfDay);
-    atmosAcc += dt;
-    if (atmosAcc >= ATMOS_PERIOD) { updateAtmosphere(atmosAcc, G.timeOfDay); atmosAcc = 0; }
+  /* 世界只在「街上有事发生」的模式里推进：暂停 / 商店 / 地图（paused）/
+     简报卡 / 任务结算 / 选择 / 通关 / 标题 一律冻结（含 G.time 与昼夜时钟） */
+  const worldLive = G.mode === 'play' || G.mode === 'cutscene' || G.mode === 'brief';
+  if (!worldLive) return;
+
+  G.time += dt;
+  G.timeOfDay = (G.timeOfDay + dt / 1440) % 24;
+  city?.setBlackout?.(!!G.blackout);
+  city?.update(dt, G.timeOfDay);
+  G.roadWetness = city?.wetness?.()?.k ?? 0;
+  atmosAcc += dt;
+  if (atmosAcc >= ATMOS_PERIOD) { updateAtmosphere(atmosAcc, G.timeOfDay); atmosAcc = 0; }
+
+  if (G.mode !== 'play') return;
+
+  updatePlayer(player, dt, Input, camera, canvas, combatCtx);
+  // 玩家可能在 updatePlayer 里被打死 → 本步不再继续推进世界
+  if (G.mode !== 'play') return;
+
+  if (player.inVehicle) {
+    const v = player.inVehicle;
+    const throttle = (Input.down('KeyW', 'ArrowUp') ? 1 : 0) - (Input.down('KeyS', 'ArrowDown') ? 1 : 0);
+    const steer = (Input.down('KeyD', 'ArrowRight') ? 1 : 0) - (Input.down('KeyA', 'ArrowLeft') ? 1 : 0);
+    const boost = Input.down('ShiftLeft', 'ShiftRight');
+    updateVehicle(v, dt, { controls: { throttle, steer, brake: 0, handbrake: Input.down('Space'), boost } });
+    player.x = v.x; player.z = v.z; player.angle = v.angle; player.y = v.y;
+    updateDriveBy(player, Input, camera, canvas, combatCtx);
   }
 
-  if (G.mode === 'play') {
-    updatePlayer(player, dt, Input, camera, canvas, combatCtx);
+  updateBullets(dt);
+  updateEffects(dt);
+  updatePeds(dt);
+  despawnFarPeds();
+  pedAcc += dt;
+  if (pedAcc >= PED_PERIOD) {
+    // GTA 式人口：通缉等级越高，街上越空；0 星最热闹
+    maintainPedDensity(G.wanted >= 5 ? 10 : G.wanted >= 4 ? 14 : G.wanted >= 2 ? 24 : 42);
+    pedAcc = 0;
+  }
+  updatePickups(dt);
 
-    if (player.inVehicle) {
-      const v = player.inVehicle;
-      const throttle = (Input.down('KeyW', 'ArrowUp') ? 1 : 0) - (Input.down('KeyS', 'ArrowDown') ? 1 : 0);
-      const steer = (Input.down('KeyD', 'ArrowRight') ? 1 : 0) - (Input.down('KeyA', 'ArrowLeft') ? 1 : 0);
-      updateVehicle(v, dt, { controls: { throttle, steer, brake: 0, handbrake: Input.down('Space') } });
-      player.x = v.x; player.z = v.z; player.angle = v.angle; player.y = v.y;
-      updateDriveBy(player, Input, camera, canvas, combatCtx);
-    }
+  // 交通：星级越高，民用车辆越少（GTA 的 5★ 封锁感）；深夜车流减少到 60%
+  let trafficWant = G.wanted >= 5 ? 8 : G.wanted >= 4 ? 12 : G.wanted >= 2 ? 20 : 28;
+  if (G.timeOfDay >= 22 || G.timeOfDay < 6) trafficWant = Math.round(trafficWant * 0.6);
+  trafficAcc += dt;
+  if (trafficAcc >= TRAFFIC_PERIOD) { spawnTraffic(trafficWant); trafficAcc = 0; }
+  for (const v of G.vehicles) {
+    if (v === player.inVehicle) continue;
+    /* 残骸也要继续走 updateVehicle：burnTimer 才会推进到 expired，
+       再由 despawnFarVehicles 回收。只跳过已经烧完（撤过网格）的，
+       否则残骸会永远停在被毁那一帧占着数组。 */
+    if (v.destroyed && v.expired) continue;
+    updateVehicle(v, dt, null);
+  }
+  resolveVehicleCollisions();
+  despawnFarVehicles();
+  updatePolice(dt);
+  // 中弹倒地可能发生在警察这一环 → 后面的任务/逮捕判定不能再跑
+  if (G.mode !== 'play') return;
 
-    updateBullets(dt);
-    updateEffects(dt);
-    updatePeds(dt);
-    despawnFarPeds();
-    pedAcc += dt;
-    if (pedAcc >= PED_PERIOD) {
-      // GTA 式人口：通缉等级越高，街上越空；0 星最热闹
-      maintainPedDensity(G.wanted >= 5 ? 10 : G.wanted >= 4 ? 14 : G.wanted >= 2 ? 24 : 42);
-      pedAcc = 0;
-    }
-    updatePickups(dt);
+  updateStreetMarkers();
+  updateStreetCash(dt);
+  paintAcc += dt;
+  if (paintAcc >= PAINT_PERIOD) { updatePaint(paintAcc); paintAcc = 0; }  // 喷漆店：3 个固定点距离测试，10 Hz 足够
+  checkPedImpacts();
+  updateWanted(dt);
+  if (G.wanted > lastDispatchWanted) {
+    const dispatch = {
+      1: '巡逻组注意，渝中区域报告治安纠纷，核查嫌疑人。',
+      2: '各单位注意，嫌疑人持械逃逸，就近巡逻车前往拦截！',
+      3: '重案频段接入，正在调派多车封锁桥面与滨江路出口！',
+      4: '升级四级警戒！防暴组立即支援并包抄目标车辆！',
+      5: '全城最高警戒！特警与路障单位全面合围，准许强行逼停！',
+    };
+    if (dispatch[G.wanted]) showComm('警务频道', dispatch[G.wanted], 4.2);
+  }
+  lastDispatchWanted = G.wanted;
+  updateJobs(dt);
+  updateMission(dt);
+  // 进入接活 / 完成 / 失败面板后，本步不再改世界
+  if (G.mode !== 'play') return;
 
-    // 交通：星级越高，民用车辆越少（GTA 的 5★ 封锁感）；深夜车流减少到 60%
-    let trafficWant = G.wanted >= 5 ? 8 : G.wanted >= 4 ? 12 : G.wanted >= 2 ? 20 : 28;
-    if (G.timeOfDay >= 22 || G.timeOfDay < 6) trafficWant = Math.round(trafficWant * 0.6);
-    trafficAcc += dt;
-    if (trafficAcc >= TRAFFIC_PERIOD) { spawnTraffic(trafficWant); trafficAcc = 0; }
+  /* ---- 逮捕机制（GTA：低星被警察贴身逼停 / 重伤被徒步警员围住） ---- */
+  const playerSpeed = player.inVehicle ? Math.abs(player.inVehicle.speed) : Math.hypot(player.vx, player.vz);
+
+  // 1★ 且站着不动：警察贴到 6 米内并停稳 → 直接被捕
+  if (G.wanted === 1 && playerSpeed < 1.2) {
     for (const v of G.vehicles) {
-      if (v === player.inVehicle) continue;
-      /* 残骸也要继续走 updateVehicle：burnTimer 才会推进到 expired，
-         再由 despawnFarVehicles 回收。只跳过已经烧完（撤过网格）的，
-         否则残骸会永远停在被毁那一帧占着数组。 */
-      if (v.destroyed && v.expired) continue;
-      updateVehicle(v, dt, null);
-    }
-    resolveVehicleCollisions();
-    despawnFarVehicles();
-    updatePolice(dt);
-
-    updateStreetMarkers();
-    updateStreetCash(dt);
-    paintAcc += dt;
-    if (paintAcc >= PAINT_PERIOD) { updatePaint(paintAcc); paintAcc = 0; }  // 喷漆店：3 个固定点距离测试，10 Hz 足够
-    checkPedImpacts();
-    updateWanted(dt);
-    if (G.wanted > lastDispatchWanted) {
-      const dispatch = {
-        1: '巡逻组注意，渝中区域报告治安纠纷，核查嫌疑人。',
-        2: '各单位注意，嫌疑人持械逃逸，就近巡逻车前往拦截！',
-        3: '重案频段接入，正在调派多车封锁桥面与滨江路出口！',
-        4: '升级四级警戒！防暴组立即支援并包抄目标车辆！',
-        5: '全城最高警戒！特警与路障单位全面合围，准许强行逼停！',
-      };
-      if (dispatch[G.wanted]) showComm('警务频道', dispatch[G.wanted], 4.2);
-    }
-    lastDispatchWanted = G.wanted;
-    updateJobs(dt);
-    updateJobToasts(dt);
-    updateMission(dt);
-    updateStreetHints(dt);
-
-    /* ---- 逮捕机制（GTA：低星被警察贴身逼停 / 重伤被徒步警员围住） ---- */
-    const playerSpeed = player.inVehicle ? Math.abs(player.inVehicle.speed) : Math.hypot(player.vx, player.vz);
-
-    // 1★ 且站着不动：警察贴到 6 米内并停稳 → 直接被捕
-    if (G.wanted === 1 && playerSpeed < 1.2) {
-      for (const v of G.vehicles) {
-        if (!v.isPolice || v.destroyed) continue;
-        if (Math.hypot(v.x - player.x, v.z - player.z) < 6 && Math.abs(v.speed) < 3) {
-          startWasted('busted', '被捕 · BUSTED', '他们拉开车门把你按在车盖上。');
-          return;
-        }
+      if (!v.isPolice || v.destroyed) continue;
+      if (Math.hypot(v.x - player.x, v.z - player.z) < 6 && Math.abs(v.speed) < 3) {
+        startWasted('busted', '被捕 · BUSTED', '他们拉开车门把你按在车盖上。');
+        return;
       }
     }
+  }
 
-    // 徒步 + 重伤：两名以上警员贴身 8 米超过 2 秒 → 被捕
-    if (!player.inVehicle && player.alive && player.health <= 25) {
-      let close = 0;
-      for (const n of G.npcs) {
-        if (!n.isCop || n.dead) continue;
-        if (Math.hypot(n.x - player.x, n.z - player.z) < 8) close++;
-      }
-      if (close >= 2) {
-        G.arrestTimer = (G.arrestTimer || 0) + dt;
-        if (G.arrestTimer >= 2) {
-          G.arrestTimer = 0;
-          startWasted('busted', '被捕 · BUSTED', '你流了太多血，几只枪口顶住了你的后颈。');
-          return;
-        }
-      } else {
+  // 徒步 + 重伤：两名以上警员贴身 8 米超过 2 秒 → 被捕
+  if (!player.inVehicle && player.alive && player.health <= 25) {
+    let close = 0;
+    for (const n of G.npcs) {
+      if (!n.isCop || n.dead) continue;
+      if (Math.hypot(n.x - player.x, n.z - player.z) < 8) close++;
+    }
+    if (close >= 2) {
+      G.arrestTimer = (G.arrestTimer || 0) + dt;
+      if (G.arrestTimer >= 2) {
         G.arrestTimer = 0;
+        startWasted('busted', '被捕 · BUSTED', '你流了太多血，几只枪口顶住了你的后颈。');
+        return;
       }
     } else {
       G.arrestTimer = 0;
     }
+  } else {
+    G.arrestTimer = 0;
   }
 }
 
@@ -2134,23 +2527,33 @@ function render(dtReal, simSteps) {
   if (simSteps === 0) G.renderAlpha = 1;
   // 引擎音是逐帧的参数斜坡（setTargetAtTime）：放渲染侧，
   // 一帧跑多个模拟步时不该把同一个值重复推给音频线程。
-  if (G.mode === 'play') {
-    const v = player?.inVehicle;
-    if (v) {
-      const throttle = (Input.down('KeyW', 'ArrowUp') ? 1 : 0) - (Input.down('KeyS', 'ArrowDown') ? 1 : 0);
-      Audio?.setEngine(true, Math.abs(v.speed) / Math.max(1, v.spec.maxSpeed), Math.max(0, throttle));
-    } else {
-      Audio?.setEngine(false);
-    }
+  if (G.mode === 'play' && player?.inVehicle) {
+    const v = player.inVehicle;
+    const throttle = (Input.down('KeyW', 'ArrowUp') ? 1 : 0) - (Input.down('KeyS', 'ArrowDown') ? 1 : 0);
+    const sr = clamp(Math.abs(v.speed) / Math.max(1, v.spec.maxSpeed), 0, 1);
+    const gearRev = 0.65 * sr + 0.35 * ((sr * 4.5) % 1) * clamp(sr * 4, 0, 1);
+    Audio?.setEngine(true, v.boosting ? Math.min(1, gearRev + 0.15) : gearRev, Math.max(0, throttle));
+  } else {
+    // 暂停 / 商店 / 地图 / 简报 / 过场 / 结算 / 死亡：持续音必须停，
+    // 否则引擎会在菜单后面空转（只有真正在开车时才允许出声）
+    Audio?.setEngine(false);
   }
+  // 警笛只在街上跑的时候更新；其他模式立即停（暂停菜单里不能继续呜咽）
+  if (G.mode === 'play') Audio?.updateSiren();
+  else Audio?.setSiren(false);
   // 警笛的空间化（距离/方位）与环境床的压低都是逐帧参数斜坡，同理只在渲染侧推。
-  Audio?.updateSiren();
   Audio?.updateAmbience(dtReal);
+
+  // UI 计时器按真实时间走：暂停/结算时 toast、提示也必须能自然消失
+  updateJobToasts(dtReal);
+  updateStreetHints(dtReal);
 
   updateDynamicLights(dtReal);
   updateOccupants();
   // 雨丝位置由 uTime 推进，必须逐渲染帧更新（雾层本体仍是 10 Hz）
-  updateAtmosphereRain();
+  if (G.mode === 'play' || G.mode === 'cutscene' || G.mode === 'brief' || G.mode === 'wasted') {
+    updateAtmosphereRain();
+  }
   // 调色颗粒需要时间；接地阴影跟着车/人走（每帧写实例缓冲，无分配）
   const gu = gradePass.uniforms.uTime;
   gu.value = (gu.value + dtReal) % 1000;
@@ -2165,21 +2568,20 @@ function render(dtReal, simSteps) {
   bloomToneAcc += dtReal;
   if (bloomToneAcc > 0.3) { bloomToneAcc = 0; syncBloomTone(); }
 
-  // 过场自己控制镜头，别被游戏相机覆盖
-  if (G.mode !== 'cutscene') updateCamera(dtReal);
+  // 过场自己控制镜头，别被游戏相机覆盖；暂停/面板里相机也保持不动
+  if (G.mode === 'play' || G.mode === 'wasted' || G.mode === 'title') updateCamera(dtReal);
   if (G.mode !== 'title' && G.mode !== 'ending') updateHUD(dtReal);
 
   composer.render();
 
   // 边沿输入已在第一步之后清掉；endFrame 顺手清视角增量。
-  // 本帧一步都没跑（>60 fps 的屏幕）时不能 endFrame，否则会把留给下一个
-  // 模拟步的按下/点击吃掉 —— 只清逐帧的视角增量与滚轮。
+  // 本帧一步都没跑（>60 fps 的屏幕）时不能清 pressed/clicked/wheel，
+  // 否则会把留给下一个模拟步的按键和滚轮吃掉 —— 只清逐帧的视角增量。
   if (simSteps > 0) {
     Input.endFrame();
   } else {
     Input.mouse.dx = 0;
     Input.mouse.dy = 0;
-    Input.wheel = 0;
   }
 }
 
@@ -2399,7 +2801,6 @@ window.NBGame = {
   teleport: (x, z) => {
     if (player.inVehicle) { player.inVehicle.x = x; player.inVehicle.z = z; }
     placePlayer(player, x, z);
-    player.y = terrainHeightAt(x, z);
   },
   cellToWorld,
   setTime: (h) => {
@@ -2455,6 +2856,7 @@ window.NBGame = {
 
     /** 从检查点 / 本单开头重来 */
     retry(kind) {
+      detachVehicle();
       if (kind === 'checkpoint') return restoreCheckpoint();
       startChapter(G.chapterIndex);
       return true;

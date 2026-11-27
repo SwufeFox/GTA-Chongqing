@@ -55,7 +55,7 @@ globalThis.localStorage = {
 };
 
 const assert = await import('node:assert/strict');
-const { buildMap, MAP_W, MAP_H, CELL, CELL_LAND } = await import('./mapdata.js');
+const { buildMap, MAP_W, MAP_H, CELL, CELL_LAND, WORLD_MIN_X, WORLD_MIN_Z } = await import('./mapdata.js');
 const state = await import('./state.js');
 const { G, terrainHeightAt, surfaceHeightAt, buildColliderIndex } = state;
 const { ASPHALT_LIFT } = await import('./world/streets.js');
@@ -83,8 +83,8 @@ for (let cy = 0; cy < MAP_H && !roadCell; cy++) {
   }
 }
 assert.ok(roadCell, '没有可用道路格');
-const rx = (roadCell.cx + 0.5) * CELL - halfW;
-const rz = (roadCell.cy + 0.5) * CELL - halfH;
+const rx = (roadCell.cx + 0.5) * CELL + WORLD_MIN_X;
+const rz = (roadCell.cy + 0.5) * CELL + WORLD_MIN_Z;
 const lift = surfaceHeightAt(rx, rz) - terrainHeightAt(rx, rz);
 check('路面抬升 == ASPHALT_LIFT', Math.abs(lift - ASPHALT_LIFT) < 1e-6,
   `${lift.toFixed(5)} vs ${ASPHALT_LIFT}`);
@@ -153,10 +153,10 @@ while (tried < 50) {
   const r = net.route(a, b);
   if (r === null) { failed++; continue; }
   maxSeg = Math.max(maxSeg, r.length);
-  if (r.length > 24) over24++;
+  if (r.length > 32) over24++;
 }
 check('50 次近距寻路全部成功', failed === 0, `失败 ${failed}`);
-check('寻路结果 ≤ 24 段', over24 === 0, `最长 ${maxSeg} 段`);
+check('寻路结果 ≤ 32 段', over24 === 0, `最长 ${maxSeg} 段`);
 check('信号灯函数可用', typeof net.isGreen === 'function' &&
   typeof net.isGreen(net.nodes[0], 'x', 0) === 'boolean');
 check('randomLane 可用', !!net.randomLane(rng));

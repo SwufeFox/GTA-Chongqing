@@ -200,6 +200,9 @@ function addInstanced(scene, geo, mat, items, castShadow = false) {
  */
 export function buildStreetProps(scene, map, existingColliders = []) {
   if (!map) return [];
+  // 真实地图的街道家具已由 world/realcity.js 按 OSM 道路 / 绿地 / POI 生成，
+  // 这里不再遍历 72 万格栅格（旧实现会把启动拖到几十秒）。
+  if (map.realMap) return [];
   const rng = makeRng(778899);
   const halfW = (MAP_W * CELL) / 2;
   const halfH = (MAP_H * CELL) / 2;

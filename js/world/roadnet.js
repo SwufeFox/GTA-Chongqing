@@ -1,277 +1,318 @@
 /* ============================================================
-   roadnet.js — 路网图（节点 / 路段 / 车道 / 寻路 / 信号灯）
-   节点 = 路口、拐角或断头（拓扑上的「非直行点」）；
-   路段 = 相邻节点之间的整段直路；
-   车道 = 路段的一侧，带横向偏移与行进方向，交通车只认车道。
-   交通 AI 与任务寻路都从这里取路，不再各自摸索网格。
+   roadnet.js — 真实路网图（OSM 节点 / 路段 / 车道 / 寻路 / 信号灯）
+   ------------------------------------------------------------
+   节点 = OSM 道路交点、断头或环线接点；
+   路段 = 两个节点之间沿真实道路中线的折线；
+   车道 = 路段的一侧（靠右行驶），带横向偏移与行进方向。
+   路网来自 map.roads 的矢量中心线，不再从 30 m 栅格反推。
    ============================================================ */
 
-import { MAP_W, MAP_H, CELL } from '../mapdata.js';
-import { LANE_OFFSET, ASPHALT_HALF } from './streets.js';
+import { MAP_W, MAP_H, CELL, WORLD_MIN_X, WORLD_MIN_Z } from '../mapdata.js';
+import { LANE_OFFSET } from './streets.js';
 
-/** 单个路口的红绿灯周期（秒）与绿灯时长 */
 const CYCLE_S = 14;
 const GREEN_S = 6;
-/** 寻路最多返回的路段数 */
-const MAX_ROUTE_SEGMENTS = 24;
-/** 最近节点空间哈希的格子边长（米） */
+const MAX_ROUTE_SEGMENTS = 32;
 const HASH_CELL = 60;
-/** 车道在路口端缩回的米数：正好让出半个路口，转弯弧才有切线空间 */
-const JUNCTION_CUT = ASPHALT_HALF;
-/** 连接段圆弧一段最多扫过的弧度（30°）：弦长 ≈ 1.8 m，跟车够平滑 */
-const ARC_STEP = Math.PI / 6;
-const TAU = Math.PI * 2;
 
-/**
- * 生成一条连接段的中线折线：从 link.ax/az（进口车道终点）到 link.bx/bz
- * （出口车道起点），两端分别与 `hIn` / `hOut` 相切。
- *
- * 做法：圆心取「过两端点且垂直端部切向」的两条直线的交点 —— 这样弧在两端
- * 都与车道中线相切，车按切线开进去就是顺的。两条切向近似平行时：
- *   · 同向 → 直行，直接用一条直线；
- *   · 反向 → 掉头，圆心取两端点中点，半径取半个弦长（= 车道间距的一半）。
- *
- * 结果写回 link：pts（折线）/ cum（累计弧长）/ length / radius / angle。
- */
-function buildLinkPath(link) {
-  const ax = link.ax, az = link.az, bx = link.bx, bz = link.bz;
-  const dx = bx - ax, dz = bz - az;
-  const gap = Math.hypot(dx, dz) || 1e-6;
-  const hIn = link.angle;
-  const hOut = link.next.angle;
-  const d0x = Math.cos(hIn), d0z = Math.sin(hIn);
-  const d1x = Math.cos(hOut), d1z = Math.sin(hOut);
-  const cross = d0x * d1z - d0z * d1x;
-  const dot = d0x * d1x + d0z * d1z;
+const DRIVABLE = new Set([
+  'motorway', 'motorway_link', 'trunk', 'trunk_link', 'primary', 'primary_link',
+  'secondary', 'secondary_link', 'tertiary', 'tertiary_link', 'unclassified',
+  'residential', 'living_street', 'service', 'road',
+]);
 
-  const setStraight = (h) => {
-    link.pts = new Float32Array([ax, az, bx, bz]);
-    link.cum = new Float32Array([0, gap]);
-    link.length = gap;
-    link.radius = Infinity;
-    link.angle = h;
-  };
+function hashKey(i, j) {
+  return `${i},${j}`;
+}
 
-  // 直行：两端切向一致，一条直线穿过路口
-  if (Math.abs(cross) < 1e-3 && dot > 0) { setStraight(hOut); return; }
+function tangent(points, index) {
+  const a = points[Math.max(0, index - 1)];
+  const b = points[Math.min(points.length - 1, index + 1)];
+  const dx = b[0] - a[0], dz = b[1] - a[1];
+  const len = Math.hypot(dx, dz) || 1;
+  return { x: dx / len, z: dz / len, angle: Math.atan2(dz, dx) };
+}
 
-  let cx, cz, r;
-  if (Math.abs(cross) < 1e-3) {
-    // 掉头：圆心在两端点中点，半径 = 半个弦长
-    cx = (ax + bx) * 0.5; cz = (az + bz) * 0.5;
-    r = gap * 0.5;
-  } else {
-    // 圆心 = 两条端部法线的交点（左转 / 右转取同一侧，符号由叉积定）
-    const side = cross > 0 ? 1 : -1;
-    const n0x = -d0z * side, n0z = d0x * side;
-    const n1x = -d1z * side, n1z = d1x * side;
-    const den = n0x * n1z - n0z * n1x;
-    if (Math.abs(den) < 1e-6) { setStraight(hOut); return; }
-    const s = ((bx - ax) * n1z - (bz - az) * n1x) / den;
-    cx = ax + n0x * s; cz = az + n0z * s;
-    r = Math.abs(s);
-    if (!(r > 0.5) || r > 60) { setStraight(hOut); return; }   // 退化几何：直弦兜底
+function offsetPolyline(points, offset) {
+  const out = [];
+  for (let i = 0; i < points.length; i++) {
+    const t = tangent(points, i);
+    const nx = -t.z, nz = t.x;
+    out.push([points[i][0] + nx * offset, points[i][1] + nz * offset]);
   }
+  return out;
+}
 
-  const a0 = Math.atan2(az - cz, ax - cx);
-  const a1 = Math.atan2(bz - cz, bx - cx);
-  /* 扫过方向取「起点切向正好等于 hIn」的那一侧：
-     逆时针切向 = (-sin a0, cos a0)，顺时针 = (sin a0, -cos a0)。 */
-  const ccw = -Math.sin(a0) * d0x + Math.cos(a0) * d0z >= 0;
-  let sweep = a1 - a0;
-  if (ccw) { while (sweep < 0) sweep += TAU; }
-  else { while (sweep > 0) sweep -= TAU; }
-
-  const n = Math.max(1, Math.ceil(Math.abs(sweep) / ARC_STEP));
-  const pts = new Float32Array((n + 1) * 2);
-  const cum = new Float32Array(n + 1);
-  pts[0] = ax; pts[1] = az;
+function cumulative(points) {
+  const cum = new Float32Array(points.length);
   let total = 0;
-  for (let i = 1; i <= n; i++) {
-    const th = a0 + sweep * (i / n);
-    // 末点钉在出口车道起点上，避免浮点误差留下几毫米的缝
-    const px = i === n ? bx : cx + Math.cos(th) * r;
-    const pz = i === n ? bz : cz + Math.sin(th) * r;
-    pts[i * 2] = px; pts[i * 2 + 1] = pz;
-    total += Math.hypot(px - pts[i * 2 - 2], pz - pts[i * 2 - 1]);
+  for (let i = 1; i < points.length; i++) {
+    total += Math.hypot(points[i][0] - points[i - 1][0], points[i][1] - points[i - 1][1]);
     cum[i] = total;
   }
-  link.pts = pts;
+  return { cum, length: total };
+}
+
+function flatten(points) {
+  const arr = new Float32Array(points.length * 2);
+  for (let i = 0; i < points.length; i++) {
+    arr[i * 2] = points[i][0];
+    arr[i * 2 + 1] = points[i][1];
+  }
+  return arr;
+}
+
+/** 三次贝塞尔连接段：进口车道终点 → 出口车道起点，两端切线连续。 */
+function buildLinkPath(link) {
+  const gap = Math.hypot(link.bx - link.ax, link.bz - link.az);
+  const d = Math.max(4, Math.min(18, gap * 0.55));
+  const p0 = [link.ax, link.az];
+  const p1 = [link.ax + Math.cos(link.inAngle) * d, link.az + Math.sin(link.inAngle) * d];
+  const p3 = [link.bx, link.bz];
+  const p2 = [link.bx - Math.cos(link.outAngle) * d, link.bz - Math.sin(link.outAngle) * d];
+  const steps = Math.max(2, Math.min(10, Math.ceil(gap / 2.5)));
+  const pts = [];
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps, u = 1 - t;
+    pts.push([
+      u * u * u * p0[0] + 3 * u * u * t * p1[0] + 3 * u * t * t * p2[0] + t * t * t * p3[0],
+      u * u * u * p0[1] + 3 * u * u * t * p1[1] + 3 * u * t * t * p2[1] + t * t * t * p3[1],
+    ]);
+  }
+  const { cum, length } = cumulative(pts);
+  link.pts = flatten(pts);
   link.cum = cum;
-  link.length = total;
-  link.radius = r;
-  link.angle = hIn;
+  link.length = length;
+  link.angle = Math.atan2(pts[1][1] - pts[0][1], pts[1][0] - pts[0][0]);
+  return link;
 }
 
 /**
  * 构建路网。
- * 节点取「非直行」的道路格：路口（3/4 度）、拐角、断头（1 度）。
- * 这样每条路段都是一段直路，且覆盖全部道路格 —— 不再有车辆开在图上不存在的路上。
- * @param {{road: Uint8Array, cells: Uint8Array}} map buildMap() 的结果
+ * @param {{roads: Array}} map mapdata.buildMap() 的结果
  */
 export function buildRoadNetwork(map) {
-  const road = (map && map.road) || new Uint8Array(MAP_W * MAP_H);
-  const roadAt = (cx, cy) => (
-    cx >= 0 && cy >= 0 && cx < MAP_W && cy < MAP_H && road[cy * MAP_W + cx] === 1
-  );
+  const roads = (map && Array.isArray(map.roads) ? map.roads : [])
+    .filter((road) => DRIVABLE.has(road.highway) && !road.tunnel)
+    .filter((road) => Array.isArray(road.centerline) && road.centerline.length >= 2);
 
-  /* ---------- 节点：非直行的道路格 ---------- */
-  const nodeAt = new Int32Array(MAP_W * MAP_H).fill(-1);
-  const nodes = [];
-  for (let cy = 0; cy < MAP_H; cy++) {
-    for (let cx = 0; cx < MAP_W; cx++) {
-      if (!roadAt(cx, cy)) continue;
-      const w = roadAt(cx - 1, cy), e = roadAt(cx + 1, cy);
-      const n = roadAt(cx, cy - 1), s = roadAt(cx, cy + 1);
-      const deg = (w ? 1 : 0) + (e ? 1 : 0) + (n ? 1 : 0) + (s ? 1 : 0);
-      // 直行格（恰好东西通或南北通）不是节点，路段会穿过它
-      const straight = deg === 2 && ((w && e && !n && !s) || (n && s && !w && !e));
-      if (straight || deg === 0) continue;
-      const i = nodes.length;
-      nodeAt[cy * MAP_W + cx] = i;
-      nodes.push({
-        id: i,
-        cx, cy,
-        x: (cx + 0.5) * CELL - (MAP_W * CELL) / 2,
-        z: (cy + 0.5) * CELL - (MAP_H * CELL) / 2,
-        deg,
-        signal: { cycle: CYCLE_S, green: GREEN_S, offset: (cx * 3.7 + cy * 1.9) % CYCLE_S },
-      });
+  /* ---------- 1. 统计每个 OSM 节点的使用次数 ---------- */
+  const keyOf = (road, i) => {
+    const p = road.centerline[i];
+    const layer = Number(road.layer) || 0;
+    return `c${Math.round(p[0] * 10)},${Math.round(p[1] * 10)}@${layer}`;
+  };
+  const usage = new Map();
+  for (const road of roads) {
+    for (let i = 0; i < road.centerline.length; i++) {
+      const key = keyOf(road, i);
+      usage.set(key, (usage.get(key) || 0) + 1);
     }
   }
 
-  /* ---------- 路段：沿四个方向走到下一个节点；正向只生成一次 ---------- */
+  /* ---------- 2. 节点：交点 / 端点 / 环线接点 ---------- */
+  const nodes = [];
+  const nodeByKey = new Map();
+  function nodeFor(road, i) {
+    const key = keyOf(road, i);
+    let node = nodeByKey.get(key);
+    if (node) return node;
+    const p = road.centerline[i];
+    node = {
+      id: nodes.length,
+      key,
+      x: p[0],
+      z: p[1],
+      cx: Math.floor((p[0] - WORLD_MIN_X) / CELL),
+      cy: Math.floor((p[1] - WORLD_MIN_Z) / CELL),
+      deg: 0,
+      signal: { cycle: CYCLE_S, green: GREEN_S, offset: (nodes.length * 3.7) % CYCLE_S },
+    };
+    nodes.push(node);
+    nodeByKey.set(key, node);
+    return node;
+  }
+
+  /* ---------- 3. 路段：相邻节点之间的折线 ---------- */
   const segments = [];
-  const adj = nodes.map(() => []);
-  const DIRS = [
-    { dx: 1, dy: 0, axis: 'x', sign: 1 },
-    { dx: 0, dy: 1, axis: 'z', sign: 1 },
-    { dx: -1, dy: 0, axis: 'x', sign: -1 },
-    { dx: 0, dy: -1, axis: 'z', sign: -1 },
-  ];
+  const adj = [];
+  const edgeSeen = new Set();
+  function addSegment(road, fromIndex, toIndex) {
+    const points = road.centerline.slice(fromIndex, toIndex + 1);
+    if (points.length < 2) return;
+    const from = nodeFor(road, fromIndex);
+    const to = nodeFor(road, toIndex);
+    if (from === to && points.length < 3) return;
+    const key = `${from.key}>${to.key}:${road.id}`;
+    if (edgeSeen.has(key)) return;
+    edgeSeen.add(key);
+    from.deg++;
+    to.deg++;
+    const { cum, length } = cumulative(points);
+    if (length < 0.5) return;
+    const seg = {
+      id: segments.length,
+      road,
+      from: from.id,
+      to: to.id,
+      oneway: road.oneway === true,
+      layer: road.layer || 0,
+      pts: flatten(points),
+      cum,
+      length,
+      axis: Math.abs(points[points.length - 1][0] - points[0][0])
+        >= Math.abs(points[points.length - 1][1] - points[0][1]) ? 'x' : 'z',
+      dirSign: 1,
+    };
+    segments.push(seg);
+    adj[from.id] = adj[from.id] || [];
+    adj[to.id] = adj[to.id] || [];
+    adj[from.id].push({ seg, dir: 1 });
+    adj[to.id].push({ seg, dir: -1 });
+  }
 
-  // 同一对节点之间只会有一条直路段（正交网格上不可能有第二条平行直线），
-  // 所以用「小 id → 大 id」的集合去重：四个方向都要走，才能覆盖断头与 T 口。
-  const segSeen = new Set();
+  for (const road of roads) {
+    let start = 0;
+    for (let i = 1; i < road.centerline.length; i++) {
+      const key = keyOf(road, i);
+      const junction = i === road.centerline.length - 1 || (usage.get(key) || 0) > 1;
+      if (!junction) continue;
+      addSegment(road, start, i);
+      start = i;
+    }
+  }
 
-  for (let n = 0; n < nodes.length; n++) {
-    const node = nodes[n];
-    for (const d of DIRS) {
-      let cx = node.cx, cy = node.cy;
-      let steps = 0;
-      while (true) {
-        cx += d.dx; cy += d.dy;
-        if (!roadAt(cx, cy)) break;
-        steps++;
-        const to = nodeAt[cy * MAP_W + cx];
-        if (to >= 0 && to !== n) {
-          const key = n < to ? n * nodes.length + to : to * nodes.length + n;
-          if (segSeen.has(key)) break;
-          segSeen.add(key);
-          const seg = {
-            id: segments.length,
-            axis: d.axis,
-            from: n,
-            to,
-            length: steps * CELL,
-            dirSign: d.sign,
-            laneOffset: LANE_OFFSET,
-            cx0: node.cx, cz0: node.cy,
-            cx1: cx, cz1: cy,
-            /* 车道：从 from 开向 to 时靠右（-90°）偏移；反向另一侧 */
-            lx: 0, lz: 0,
-          };
-          const a = nodes[n], b = nodes[to];
-          const dx = b.x - a.x, dz = b.z - a.z;
-          const len = Math.hypot(dx, dz) || 1;
-          seg.lx = -dz / len;            // 行进方向的右向量
-          seg.lz = dx / len;
-          segments.push(seg);
-          adj[n].push({ seg, dir: 1 });
-          adj[to].push({ seg, dir: -1 });
-          break;
+  /* ---------- 3b. 只保留最大连通路网：孤立服务路 / 封闭小区不参与寻路 ---------- */
+  {
+    const comp = new Int32Array(nodes.length).fill(-1);
+    const sizes = [];
+    const adjacency = nodes.map(() => []);
+    for (const seg of segments) {
+      adjacency[seg.from].push(seg);
+      adjacency[seg.to].push(seg);
+    }
+    const queue = [];
+    for (let n = 0; n < nodes.length; n++) {
+      if (comp[n] >= 0) continue;
+      const id = sizes.length;
+      let count = 0;
+      queue.length = 0;
+      queue.push(n);
+      comp[n] = id;
+      for (let qi = 0; qi < queue.length; qi++) {
+        const cur = queue[qi];
+        count++;
+        for (const seg of adjacency[cur]) {
+          const next = seg.from === cur ? seg.to : seg.from;
+          if (comp[next] < 0) { comp[next] = id; queue.push(next); }
         }
       }
+      sizes.push(count);
+    }
+    if (sizes.length > 1) {
+      let largest = 0;
+      for (let i = 1; i < sizes.length; i++) if (sizes[i] > sizes[largest]) largest = i;
+      const remap = new Int32Array(nodes.length).fill(-1);
+      const kept = [];
+      for (let n = 0; n < nodes.length; n++) {
+        if (comp[n] !== largest) continue;
+        remap[n] = kept.length;
+        nodes[n].id = kept.length;
+        kept.push(nodes[n]);
+      }
+      const keptSegments = segments.filter((seg) => comp[seg.from] === largest && comp[seg.to] === largest);
+      for (let i = 0; i < keptSegments.length; i++) {
+        const seg = keptSegments[i];
+        seg.id = i;
+        seg.from = remap[seg.from];
+        seg.to = remap[seg.to];
+      }
+      nodes.length = 0;
+      nodes.push(...kept);
+      segments.length = 0;
+      segments.push(...keptSegments);
+      for (const node of nodes) node.deg = 0;
+      for (const seg of segments) { nodes[seg.from].deg++; nodes[seg.to].deg++; }
     }
   }
 
-  /* ---------- 车道：每条路段两个方向，各自靠右 ---------- */
-  // lane = { seg, dir, ax, az, bx, bz, angle, length }
-  /* 两端各从节点中心缩回 JUNCTION_CUT（= 沥青半宽），也就是车道停在
-     「路口边线」上。缩回之前车道一直顶到节点中心，转弯的连接段只能是一条
-     横穿路口的斜线（90° 弯是与两条车道都成 45° 的弦），掉头更是和两条车道
-     都垂直的直线 —— 车必须原地转 90° 才上得去，实测被甩到 4~14 m 外。 */
+  for (let i = 0; i < nodes.length; i++) adj[i] = [];
+  for (const seg of segments) {
+    adj[seg.from].push({ seg, dir: 1 });
+    adj[seg.to].push({ seg, dir: -1 });
+  }
+
+  /* ---------- 4. 车道：每条路段按方向生成靠右偏移的折线 ---------- */
   const lanes = [];
   for (const seg of segments) {
-    for (const dir of [1, -1]) {
-      const a = nodes[dir > 0 ? seg.from : seg.to];
-      const b = nodes[dir > 0 ? seg.to : seg.from];
-      const ox = seg.lx * LANE_OFFSET * dir;
-      const oz = seg.lz * LANE_OFFSET * dir;
-      const ux = (b.x - a.x) / seg.length, uz = (b.z - a.z) / seg.length;
-      // 断头路（1 度节点）不缩：掉头弧要用满路端，缩了就没地方转了
-      const cutA = a.deg >= 2 ? JUNCTION_CUT : 0;
-      const cutB = b.deg >= 2 ? JUNCTION_CUT : 0;
-      const toNode = dir > 0 ? seg.to : seg.from;
+    const base = [];
+    for (let i = 0; i < seg.pts.length; i += 2) base.push([seg.pts[i], seg.pts[i + 1]]);
+    const directions = seg.oneway ? [1] : [1, -1];
+    for (const dir of directions) {
+      const ordered = dir > 0 ? base : base.slice().reverse();
+      const shifted = offsetPolyline(ordered, LANE_OFFSET);
+      const { cum, length } = cumulative(shifted);
+      const start = shifted[0], end = shifted[shifted.length - 1];
+      const angle = tangent(shifted, 0).angle;
       lanes.push({
         id: lanes.length,
-        seg, dir,
-        ax: a.x + ox + ux * cutA, az: a.z + oz + uz * cutA,
-        bx: b.x + ox - ux * cutB, bz: b.z + oz - uz * cutB,
-        angle: Math.atan2(b.z - a.z, b.x - a.x),
-        length: seg.length - cutA - cutB,
+        seg,
+        dir,
+        ax: start[0], az: start[1],
+        bx: end[0], bz: end[1],
+        angle,
+        length,
+        pts: flatten(shifted),
+        cum,
         from: dir > 0 ? seg.from : seg.to,
-        to: toNode,
-        /* 开进死胡同（1 度节点）的车道：尽头只能掉头，交通车不该往里开 */
-        spur: nodes[toNode].deg <= 1,
+        to: dir > 0 ? seg.to : seg.from,
+        spur: false,
+        noTraffic: false,
       });
     }
   }
+  for (const lane of lanes) lane.spur = nodes[lane.to]?.deg <= 1;
 
-  /* ---------- 路口连接段：把进口车道接到出口车道 ----------
-     每条「进口车道 × 可行出口」生成一条连接线，按两条端部切向做成圆弧：
-       直行 → 直线（长度 = 2×JUNCTION_CUT，正好穿过路口）；
-       90° 弯 → 半径 JUNCTION_CUT − LANE_OFFSET = 3.5 m 的四分之一圆；
-       掉头 → 半径 LANE_OFFSET = 2.5 m 的半圆，甩向断头那一侧。
-     圆弧按 ≤30° 一段采样成折线，每段都进 laneDistance() 的查询表 ——
-     车跟着折线开，「离车道多远」量到的就是它和自己那条线的距离，而不是
-     横穿路口的弦。 */
+  /* ---------- 5. 路口连接段 ---------- */
   const laneNext = lanes.map(() => []);
   const links = [];
-  {
-    const byFromNode = new Map();          // 节点 id → 从该节点出发的车道
-    for (const lane of lanes) {
-      let list = byFromNode.get(lane.from);
-      if (!list) { list = []; byFromNode.set(lane.from, list); }
-      list.push(lane);
-    }
-    for (const lane of lanes) {
-      const node = nodes[lane.to];
-      const outs = byFromNode.get(lane.to) || [];
+  const incoming = new Map();
+  const outgoing = new Map();
+  for (const lane of lanes) {
+    if (!incoming.has(lane.to)) incoming.set(lane.to, []);
+    incoming.get(lane.to).push(lane);
+    if (!outgoing.has(lane.from)) outgoing.set(lane.from, []);
+    outgoing.get(lane.from).push(lane);
+  }
+  for (const [nodeId, ins] of incoming) {
+    const outs = outgoing.get(nodeId) || [];
+    const node = nodes[nodeId];
+    for (const lane of ins) {
       for (const out of outs) {
-        /* 同一条路段的反方向 = 掉头：只在断头 / 端点路口才允许。 */
         const uTurn = out.seg === lane.seg;
         if (uTurn && node.deg > 1) continue;
         const link = {
           id: lanes.length + links.length,
           isLink: true,
-          seg: out.seg,                    // 信号灯按出口所在路段判
+          seg: out.seg,
           dir: out.dir,
           ax: lane.bx, az: lane.bz,
           bx: out.ax, bz: out.az,
+          inAngle: lane.angle,
+          outAngle: out.angle,
           angle: lane.angle,
           from: lane.to,
           to: out.to,
           node,
           gap: Math.hypot(out.ax - lane.bx, out.az - lane.bz),
           uTurn,
-          /* 掉头连接段只是几何兜底：交通车不该主动往里开（见 planTrip）。 */
           noTraffic: uTurn,
           next: out,
-          pts: null,                       // 折线（x0,z0,x1,z1,…）
-          cum: null,                       // 折线上每个折点的累计弧长
+          pts: null,
+          cum: null,
           length: 0,
           radius: Infinity,
+          road: out.seg.road,
         };
         buildLinkPath(link);
         links.push(link);
@@ -279,120 +320,87 @@ export function buildRoadNetwork(map) {
       }
     }
   }
+  const allLanes = lanes.concat(links);
 
-  /* ---------- 最近节点：60 m 空间哈希 ---------- */
-  const hash = new Map();
-  const hkey = (i, j) => (i + 4096) * 8192 + (j + 4096);
-  for (const node of nodes) {
-    const i = Math.floor(node.x / HASH_CELL);
-    const j = Math.floor(node.z / HASH_CELL);
-    const k = hkey(i, j);
-    let bucket = hash.get(k);
-    if (!bucket) { bucket = []; hash.set(k, bucket); }
-    bucket.push(node);
+  /* ---------- 6. 车道空间哈希（60 m 桶，查询只扫邻近桶） ---------- */
+  const laneHash = new Map();
+  const laneSegments = [];
+  function addLaneSegment(lane, ax, az, bx, bz, t0, t1) {
+    const item = { lane, ax, az, bx, bz, t0, t1, index: laneSegments.length };
+    laneSegments.push(item);
+    const cx0 = Math.floor(Math.min(ax, bx) / HASH_CELL);
+    const cx1 = Math.floor(Math.max(ax, bx) / HASH_CELL);
+    const cz0 = Math.floor(Math.min(az, bz) / HASH_CELL);
+    const cz1 = Math.floor(Math.max(az, bz) / HASH_CELL);
+    for (let cx = cx0; cx <= cx1; cx++) {
+      for (let cz = cz0; cz <= cz1; cz++) {
+        const key = hashKey(cx, cz);
+        let bucket = laneHash.get(key);
+        if (!bucket) laneHash.set(key, bucket = []);
+        bucket.push(item);
+      }
+    }
+  }
+  for (const lane of allLanes) {
+    const pts = lane.pts;
+    const cum = lane.cum;
+    for (let k = 0; k + 3 < pts.length; k += 2) {
+      const t0 = lane.length > 1e-6 ? cum[k >> 1] / lane.length : 0;
+      const t1 = lane.length > 1e-6 ? cum[(k >> 1) + 1] / lane.length : 1;
+      addLaneSegment(lane, pts[k], pts[k + 1], pts[k + 2], pts[k + 3], t0, t1);
+    }
   }
 
-  const halfW = (MAP_W * CELL) / 2;
-  const halfH = (MAP_H * CELL) / 2;
-
-  /** 找到离 (x,z) 最近的节点；r 为搜索半径（米） */
-  function nearestNode(x, z, r = HASH_CELL * 2) {
-    if (!nodes.length) return null;
-    if (!Number.isFinite(x) || !Number.isFinite(z)) return null;
-    if (!Number.isFinite(r) || r < 0) r = HASH_CELL * 2;
-    // 半径过大时哈希遍历会退化成全图扫描，直接夹到一个桶级上限
-    r = Math.min(r, halfW + halfH);
-    const i0 = Math.floor((x - r) / HASH_CELL);
-    const i1 = Math.floor((x + r) / HASH_CELL);
-    const j0 = Math.floor((z - r) / HASH_CELL);
-    const j1 = Math.floor((z + r) / HASH_CELL);
-    let best = null, bestD = Infinity;
-    for (let i = i0; i <= i1; i++) {
-      for (let j = j0; j <= j1; j++) {
-        const bucket = hash.get(hkey(i, j));
+  /* ---------- 7. 查询 ---------- */
+  function queryLaneSegments(x, z, radius, visit) {
+    const r = Math.max(1, Math.ceil(radius / HASH_CELL));
+    const cx = Math.floor(x / HASH_CELL), cz = Math.floor(z / HASH_CELL);
+    const seen = new Set();
+    for (let i = -r; i <= r; i++) {
+      for (let j = -r; j <= r; j++) {
+        const bucket = laneHash.get(hashKey(cx + i, cz + j));
         if (!bucket) continue;
-        for (const node of bucket) {
-          const d = (node.x - x) ** 2 + (node.z - z) ** 2;
-          if (d < bestD) { bestD = d; best = node; }
+        for (const item of bucket) {
+          if (seen.has(item.index)) continue;
+          seen.add(item.index);
+          visit(item);
         }
       }
     }
-    if (!best) {
-      // 半径内没有：退化为全量扫描（很少发生）
-      for (const node of nodes) {
-        const d = (node.x - x) ** 2 + (node.z - z) ** 2;
-        if (d < bestD) { bestD = d; best = node; }
-      }
-    }
-    return best;
   }
 
-  // 车道 + 路口连接段都在里面：车在路口里走的也是「车道」。
-  // 连接段是折线，按「小段」进查询表；segOwner 记每小段属于哪条车道，
-  // laneFor() 仍然只返回车道对象本身。
-  const allLanes = lanes.concat(links);
-  const LANE_STRIDE = 5;
-  let segCount = lanes.length;
-  for (const l of links) segCount += l.pts.length / 2 - 1;
-  const laneData = new Float32Array(segCount * LANE_STRIDE);
-  const segOwner = new Int32Array(segCount);
-  {
-    let i = 0;
-    for (const l of lanes) {
-      const o = i * LANE_STRIDE;
-      laneData[o] = l.ax; laneData[o + 1] = l.az;
-      laneData[o + 2] = l.bx; laneData[o + 3] = l.bz;
-      laneData[o + 4] = l.angle;
-      segOwner[i++] = l.id;
-    }
-    for (const l of links) {
-      const pts = l.pts;
-      for (let k = 0; k + 3 < pts.length; k += 2) {
-        const ax2 = pts[k], az2 = pts[k + 1];
-        const bx2 = pts[k + 2], bz2 = pts[k + 3];
-        const o = i * LANE_STRIDE;
-        laneData[o] = ax2; laneData[o + 1] = az2;
-        laneData[o + 2] = bx2; laneData[o + 3] = bz2;
-        laneData[o + 4] = Math.atan2(bz2 - az2, bx2 - ax2);
-        segOwner[i++] = l.id;
-      }
-    }
+  function projectToSegment(item, x, z) {
+    const dx = item.bx - item.ax, dz = item.bz - item.az;
+    const len2 = dx * dx + dz * dz;
+    let t = len2 > 1e-9 ? ((x - item.ax) * dx + (z - item.az) * dz) / len2 : 0;
+    t = t < 0 ? 0 : t > 1 ? 1 : t;
+    const px = item.ax + dx * t, pz = item.az + dz * t;
+    return { d2: (x - px) ** 2 + (z - pz) ** 2, t, px, pz };
   }
 
-  /** 点到最近车道中线的距离（米）。热路径专用：零分配。 */
+  /** 点到最近车道中线的距离（米）。热路径专用：只扫邻近桶。 */
   function laneDistance(x, z) {
     if (!Number.isFinite(x) || !Number.isFinite(z)) return Infinity;
     let best = Infinity;
-    for (let o = 0; o < laneData.length; o += LANE_STRIDE) {
-      const ax = laneData[o], az = laneData[o + 1];
-      const dx = laneData[o + 2] - ax, dz = laneData[o + 3] - az;
-      const l2 = dx * dx + dz * dz;
-      let t = l2 > 1e-9 ? ((x - ax) * dx + (z - az) * dz) / l2 : 0;
-      t = t < 0 ? 0 : t > 1 ? 1 : t;
-      const px = x - (ax + dx * t), pz = z - (az + dz * t);
-      const d = px * px + pz * pz;
-      if (d < best) best = d;
+    let radius = 90;
+    for (let pass = 0; pass < 2 && best === Infinity; pass++) {
+      queryLaneSegments(x, z, radius, (item) => {
+        const hit = projectToSegment(item, x, z);
+        if (hit.d2 < best) best = hit.d2;
+      });
+      radius *= 4;
     }
     return best === Infinity ? Infinity : Math.sqrt(best);
   }
 
-  /* laneProject() 的复用结果：车在车道上的投影（零分配） */
   const projHit = { t: 0, off: 0, x: 0, z: 0, ux: 1, uz: 0 };
-  /**
-   * 把 (x,z) 投到车道上。t = 沿线归一化弧长（0=入口，1=出口），
-   * off = 有符号横向偏移（右正左负），ux/uz = 所在那一小段的行进方向。
-   * 连接段是折线，逐段取最近；直车道就一段。
-   */
   function laneProject(lane, x, z) {
-    // 边界安全：没有车道 / 坐标非有限时不抛异常，也不把 NaN 交给车辆状态
     if (!lane || typeof lane !== 'object') {
-      projHit.t = 0; projHit.off = 0; projHit.x = 0; projHit.z = 0;
-      projHit.ux = 1; projHit.uz = 0;
+      projHit.t = 0; projHit.off = 0; projHit.x = 0; projHit.z = 0; projHit.ux = 1; projHit.uz = 0;
       return projHit;
     }
     if (!Number.isFinite(x) || !Number.isFinite(z)) {
-      projHit.t = 0;
-      projHit.off = 0;
+      projHit.t = 0; projHit.off = 0;
       projHit.x = Number.isFinite(lane.ax) ? lane.ax : 0;
       projHit.z = Number.isFinite(lane.az) ? lane.az : 0;
       projHit.ux = 1; projHit.uz = 0;
@@ -406,7 +414,7 @@ export function buildRoadNetwork(map) {
       const t = raw < 0 ? 0 : raw > 1 ? 1 : raw;
       const len = Math.sqrt(l2) || 1;
       projHit.ux = dx / len; projHit.uz = dz / len;
-      projHit.t = raw;                     // 不夹：越界要靠它判断（>1 已冲过出口）
+      projHit.t = raw;
       projHit.x = lane.ax + dx * t;
       projHit.z = lane.az + dz * t;
       projHit.off = -(x - lane.ax) * projHit.uz + (z - lane.az) * projHit.ux;
@@ -435,108 +443,90 @@ export function buildRoadNetwork(map) {
     return projHit;
   }
 
-  // laneFor() 的复用结果（避免每帧为采样分配对象）
   const laneHit = { lane: null, t: 0, dist: Infinity, x: 0, z: 0 };
-  /**
-   * 最近车道 + 投影参数；结果对象复用，调用方用完即可丢弃。
-   * heading 给出时只考虑「朝向差 < 90°」的车道：否则右侧被挤开的车会认领
-   * 反向车道，然后对着自己的路掉头（实测会甩到 6 m 外）。
-   * exclude 是车道 id：用于「别把车投回它刚开完的那条车道」。
-   */
   function laneFor(x, z, heading, exclude, lanesOnly) {
     if (!Number.isFinite(x) || !Number.isFinite(z)) {
-      laneHit.lane = null;
-      laneHit.t = 0;
-      laneHit.dist = Infinity;
-      laneHit.x = 0;
-      laneHit.z = 0;
+      laneHit.lane = null; laneHit.t = 0; laneHit.dist = Infinity; laneHit.x = 0; laneHit.z = 0;
       return laneHit;
     }
     const hasHeading = typeof heading === 'number' && Number.isFinite(heading);
     const hx = hasHeading ? Math.cos(heading) : 0;
     const hz = hasHeading ? Math.sin(heading) : 0;
-    let best = Infinity, bi = -1, bt = 0;
-    for (let i = 0, o = 0; o < laneData.length; i++, o += LANE_STRIDE) {
-      const ax = laneData[o], az = laneData[o + 1];
-      const dx = laneData[o + 2] - ax, dz = laneData[o + 3] - az;
-      const l2 = dx * dx + dz * dz;
-      let t = l2 > 1e-9 ? ((x - ax) * dx + (z - az) * dz) / l2 : 0;
-      t = t < 0 ? 0 : t > 1 ? 1 : t;
-      const px = x - (ax + dx * t), pz = z - (az + dz * t);
-      let d = px * px + pz * pz;
-      const owner = segOwner[i];
-      if (owner === exclude) d = Infinity;
-      // lanesOnly：只考虑真正的车道（不含路口连接段）。上车 / 重投用这个，
-      // 否则车会认领一条连接段，而连接段在 laneNext 里没有出口，直接卡死。
-      if (lanesOnly && owner >= lanes.length) d = Infinity;
+    let best = Infinity, bestItem = null, bestT = 0, bestPx = 0, bestPz = 0;
+    const visit = (item) => {
+      const lane = item.lane;
+      if (exclude != null && lane.id === exclude) return;
+      if (lanesOnly && lane.isLink) return;
+      const hit = projectToSegment(item, x, z);
+      let d = hit.d2;
       if (hasHeading) {
-        const len = Math.sqrt(l2) || 1;
-        if ((dx * hx + dz * hz) / len < 0.2) d *= 9;      // 反向车道：重罚而不是直接排除
+        const dx = item.bx - item.ax, dz = item.bz - item.az;
+        const len = Math.hypot(dx, dz) || 1;
+        if ((dx * hx + dz * hz) / len < 0.2) d *= 9;
       }
-      if (d < best) { best = d; bi = i; bt = t; }
-    }
-    if (bi < 0) {
+      if (d < best) {
+        best = d; bestItem = item; bestT = hit.t; bestPx = hit.px; bestPz = hit.pz;
+      }
+    };
+    queryLaneSegments(x, z, 120, visit);
+    if (!bestItem) {
       laneHit.lane = null; laneHit.t = 0; laneHit.dist = Infinity; laneHit.x = 0; laneHit.z = 0;
       return laneHit;
     }
-    const lane = allLanes[segOwner[bi]];
-    const o = bi * LANE_STRIDE;
+    const lane = bestItem.lane;
     laneHit.lane = lane;
-    laneHit.t = bt;
+    laneHit.t = bestItem.t0 + (bestItem.t1 - bestItem.t0) * bestT;
     laneHit.dist = Math.sqrt(best);
-    laneHit.x = laneData[o] + (laneData[o + 2] - laneData[o]) * bt;
-    laneHit.z = laneData[o + 1] + (laneData[o + 3] - laneData[o + 1]) * bt;
+    laneHit.x = bestPx;
+    laneHit.z = bestPz;
     return laneHit;
   }
 
-  /**
-   * 最近的车道：给「生成 / 卡住自救 / 上车道」用。
-   * 返回 { lane, t }，t 是车在车道上的投影参数 —— 由调用方决定从哪一段开始开。
-   */
   function nearestLane(x, z) {
-    if (!Number.isFinite(x) || !Number.isFinite(z)) return null;
-    let best = null, bestD = Infinity, bestT = 0;
-    for (const lane of allLanes) {
-      if (lane.pts) {
-        // 连接段是圆弧折线：按折线逐段投影，用弦会把 90° 弯的转角抹掉 1 m 以上
-        const pts = lane.pts, cum = lane.cum, total = lane.length || 1;
-        for (let k = 0; k + 3 < pts.length; k += 2) {
-          const ax = pts[k], az = pts[k + 1];
-          const dx = pts[k + 2] - ax, dz = pts[k + 3] - az;
-          const l2 = dx * dx + dz * dz;
-          if (l2 < 1e-9) continue;
-          let t = ((x - ax) * dx + (z - az) * dz) / l2;
-          t = t < 0 ? 0 : t > 1 ? 1 : t;
-          const px = ax + dx * t, pz = az + dz * t;
-          const d = (x - px) ** 2 + (z - pz) ** 2;
-          if (d < bestD) { bestD = d; best = lane; bestT = (cum[k >> 1] + Math.sqrt(l2) * t) / total; }
-        }
-        continue;
-      }
-      const dx = lane.bx - lane.ax, dz = lane.bz - lane.az;
-      const l2 = dx * dx + dz * dz;
-      if (l2 < 1e-6) continue;
-      let t = ((x - lane.ax) * dx + (z - lane.az) * dz) / l2;
-      t = t < 0 ? 0 : t > 1 ? 1 : t;
-      const px = lane.ax + dx * t, pz = lane.az + dz * t;
-      const d = (x - px) ** 2 + (z - pz) ** 2;
-      if (d < bestD) { bestD = d; best = lane; bestT = t; }
-    }
-    return best ? { lane: best, t: bestT, dist: Math.sqrt(bestD) } : null;
+    const hit = laneFor(x, z, null, null, true);
+    return hit.lane ? { lane: hit.lane, t: hit.t, dist: hit.dist } : null;
   }
 
-  /**
-   * BFS 寻路：返回 [{seg, dir}]。
-   * 最多 MAX_ROUTE_SEGMENTS 段；更长的路返回 null（调用方直接沿方向开）。
-   */
+  /* ---------- 8. 最近节点 ---------- */
+  const nodeHash = new Map();
+  for (const node of nodes) {
+    const key = hashKey(Math.floor(node.x / HASH_CELL), Math.floor(node.z / HASH_CELL));
+    let bucket = nodeHash.get(key);
+    if (!bucket) nodeHash.set(key, bucket = []);
+    bucket.push(node);
+  }
+  function nearestNode(x, z, r = HASH_CELL * 2) {
+    if (!nodes.length) return null;
+    if (!Number.isFinite(x) || !Number.isFinite(z)) return null;
+    if (!Number.isFinite(r) || r < 0) r = HASH_CELL * 2;
+    const i0 = Math.floor((x - r) / HASH_CELL), i1 = Math.floor((x + r) / HASH_CELL);
+    const j0 = Math.floor((z - r) / HASH_CELL), j1 = Math.floor((z + r) / HASH_CELL);
+    let best = null, bestD = Infinity;
+    for (let i = i0; i <= i1; i++) {
+      for (let j = j0; j <= j1; j++) {
+        const bucket = nodeHash.get(hashKey(i, j));
+        if (!bucket) continue;
+        for (const node of bucket) {
+          const d = (node.x - x) ** 2 + (node.z - z) ** 2;
+          if (d < bestD) { bestD = d; best = node; }
+        }
+      }
+    }
+    if (!best) {
+      for (const node of nodes) {
+        const d = (node.x - x) ** 2 + (node.z - z) ** 2;
+        if (d < bestD) { bestD = d; best = node; }
+      }
+    }
+    return best;
+  }
+
+  /* ---------- 9. 寻路 ---------- */
   function route(fromNode, toNode) {
     const fromId = fromNode && typeof fromNode === 'object' ? fromNode.id : fromNode;
     const toId = toNode && typeof toNode === 'object' ? toNode.id : toNode;
-    /* 必须是合法整数下标：NaN / 1.5 以前能绕过 <0 和 >=length 两道检查，
-       进到 BFS 里 adj[NaN] 是 undefined，for...of 直接抛异常。 */
     if (!Number.isInteger(fromId) || !Number.isInteger(toId)) return null;
-    if (fromId < 0 || toId < 0) return null;
-    if (fromId >= nodes.length || toId >= nodes.length) return null;
+    if (fromId < 0 || toId < 0 || fromId >= nodes.length || toId >= nodes.length) return null;
     if (fromId === toId) return [];
     const prev = new Int32Array(nodes.length).fill(-1);
     const prevSeg = new Array(nodes.length).fill(null);
@@ -544,7 +534,6 @@ export function buildRoadNetwork(map) {
     const queue = [fromId];
     prev[fromId] = fromId;
     depth[fromId] = 0;
-
     for (let qi = 0; qi < queue.length; qi++) {
       const n = queue[qi];
       if (depth[n] >= MAX_ROUTE_SEGMENTS) continue;
@@ -566,51 +555,41 @@ export function buildRoadNetwork(map) {
     return null;
   }
 
-  /**
-   * 从某个节点出发、随机走 3–6 段的一条路线（交通车的目的地）。
-   * 返回 [{seg, dir}]；找不到就返回 null。
-   */
   function randomTrip(fromNode, rngFn, minSeg = 3, maxSeg = 6) {
     const start = fromNode && typeof fromNode === 'object' ? fromNode.id : fromNode;
     if (start == null || start < 0 || start >= nodes.length) return null;
-    const wantRoll = rngFn();
-    if (!Number.isFinite(wantRoll)) return null;
-    const want = minSeg + Math.floor(Math.min(1, Math.max(0, wantRoll)) * (maxSeg - minSeg + 1));
+    const roll = rngFn();
+    if (!Number.isFinite(roll)) return null;
+    const want = minSeg + Math.floor(Math.min(1, Math.max(0, roll)) * (maxSeg - minSeg + 1));
     const out = [];
     let cur = start;
     for (let k = 0; k < want; k++) {
       const options = adj[cur];
       if (!options || !options.length) break;
-      // 不立刻掉头（最后一步除外，否则断头路会卡死）
       const viable = options.length > 1 && out.length
         ? options.filter((o) => (o.dir > 0 ? o.seg.to : o.seg.from) !== (out[out.length - 1].dir > 0
           ? out[out.length - 1].seg.from : out[out.length - 1].seg.to))
         : options;
       const pickFrom = viable.length ? viable : options;
-      const roll = rngFn();
-      if (!Number.isFinite(roll)) return null;
-      const edge = pickFrom[Math.min(pickFrom.length - 1, Math.max(0, Math.floor(roll * pickFrom.length)))];
+      const r = rngFn();
+      if (!Number.isFinite(r)) return null;
+      const edge = pickFrom[Math.min(pickFrom.length - 1, Math.max(0, Math.floor(r * pickFrom.length)))];
       out.push(edge);
       cur = edge.dir > 0 ? edge.seg.to : edge.seg.from;
     }
     return out.length >= 2 ? out : null;
   }
 
-  /** 随机取一条路段的某个方向（交通车生成用） */
   function randomLane(rngFn) {
-    if (!segments.length) return null;
-    const a = rngFn();
-    const b = rngFn();
+    if (!lanes.length) return null;
+    const a = rngFn(), b = rngFn();
     if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
-    const k = Math.min(segments.length - 1, Math.max(0, Math.floor(a * segments.length)));
-    return { seg: segments[k], dir: b < 0.5 ? 1 : -1 };
+    const k = Math.min(lanes.length - 1, Math.max(0, Math.floor(a * lanes.length)));
+    return { seg: lanes[k].seg, dir: lanes[k].dir, lane: lanes[k] };
   }
 
-  /** 该节点在该轴向上此刻是否绿灯 */
   function isGreen(node, axis, t) {
     if (!node || !node.signal) return true;
-    /* 没有可信时钟就放行：NaN 会让 local 变成 NaN，比较恒为 false，
-       整城车辆会一起「永久红灯」。 */
     if (!Number.isFinite(t)) return true;
     const cycle = node.signal.cycle;
     if (!(cycle > 0)) return true;
@@ -619,14 +598,12 @@ export function buildRoadNetwork(map) {
     return local < node.signal.green;
   }
 
-  /* ---------- 车道查询：扁平 Float32Array，无逐帧分配 ---------- */
-  // 车道中线（连接段按折线拆成小段）都烘进一个 Float32Array（每段 5 个数：
-  // ax, az, bx, bz, angle）。laneDistance() 只读它；laneFor() / laneProject()
-  // 额外写回模块级结果对象。
   return {
     nodes, segments, lanes, links, laneNext, adj,
     nearestNode, nearestLane, laneFor, laneDistance, laneProject,
     route, randomTrip, randomLane, isGreen,
-    halfW, halfH,
+    halfW: MAP_W * CELL / 2,
+    halfH: MAP_H * CELL / 2,
+    source: 'osm',
   };
 }

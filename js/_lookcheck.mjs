@@ -57,7 +57,7 @@ globalThis.localStorage = {
 };
 
 const THREE = await import('../vendor/three.module.js');
-const { buildMap, cellToWorld } = await import('./mapdata.js');
+const { buildMap, cellToWorld, START_WORLD } = await import('./mapdata.js');
 const { G, buildColliderIndex } = await import('./state.js');
 const { buildCity, facadeAO } = await import('./city.js');
 const { QUALITY_PRESETS, fxPreset } = await import('./quality.js');
@@ -130,7 +130,7 @@ G.colliders = buildColliderIndex(city.colliders);
 
 const cs = createContactShadows(scene, { tier: 'high' });
 {
-  const c = cellToWorld(57, 58);
+  const c = { x: START_WORLD.x, z: START_WORLD.z };
   const vehicles = [];
   const npcs = [];
   for (let i = 0; i < 70; i++) {
@@ -202,7 +202,7 @@ const cs = createContactShadows(scene, { tier: 'high' });
   sunModel(23, sun);
   ok(sun.elev < 0, '假投影太阳模型：夜间太阳落到地平线以下');
 
-  const c = cellToWorld(57, 58);
+  const c = { x: START_WORLD.x, z: START_WORLD.z };
   G.renderer = { shadowMap: { enabled: false } };   // 低画质：真实阴影关闭
   G.weather = { kind: 'clear', since: 0, mix: 0 };
   G.timeOfDay = 9;
@@ -295,7 +295,7 @@ const cs = createContactShadows(scene, { tier: 'high' });
 
 /* ---------------- 5. 路灯光池（夜间） ---------------- */
 {
-  const c = cellToWorld(57, 58);
+  const c = city.lampSpots[0] || { x: START_WORLD.x, z: START_WORLD.z };
   const px = c.x + 6, pz = c.z + 2;
   // 范围内灯头数（纯几何，不依赖渲染）
   let near = 0;

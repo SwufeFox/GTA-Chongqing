@@ -13,7 +13,7 @@ import {
   isDrivable, terrainHeightAt, surfaceHeightAt, lineOfSight,
 } from './state.js';
 import { Input, clamp, damp, dampAngle, formatMoney, makeRng } from './core.js';
-import { START_CELL, LANDMARKS, RADIO_STATIONS, DISTRICTS, MAP_W, MAP_H, CELL } from './mapdata.js';
+import { START_CELL, START_WORLD, LANDMARKS, RADIO_STATIONS, DISTRICTS, MAP_W, MAP_H, CELL } from './mapdata.js';
 import { buildCity } from './city.js';
 import { createPlayer, placePlayer, updatePlayer, updateDriveBy, damagePlayer, revivePlayer, setWeapon, WEAPONS, startRoll } from './player.js';
 import { createVehicle, spawnTraffic, updateVehicle, despawnFarVehicles, resolveVehicleCollisions, removeVehicle } from './vehicles.js';
@@ -571,8 +571,8 @@ function buildWorld() {
   initEconomy(saveGame);
   scene.add(player.obj);
 
-  // 出生点：渝中母城平坦街道 (57,58) 人行道旁（面朝北向主干道，身旁停着可抢跑车）
-  const startRoad = cellToWorld(START_CELL.cx - 1, START_CELL.cy);
+  // 出生点：十八梯街口（OSM 真实锚点，道路旁）
+  const startRoad = { x: START_WORLD.x, z: START_WORLD.z };
   const clear = (px, pz, r = 1.6) => {
     const list = G.colliders.query(px, pz, r);
     for (const b of list) {
@@ -609,10 +609,10 @@ function buildWorld() {
   const carX = startRoad.x + 4.8, carZ = startRoad.z - 1.5;
   parkSpot('sports', carX, carZ, -Math.PI * 0.5, { headlights: true });
   parkSpot('moto', startRoad.x + 12.2, startRoad.z - 2.2, -Math.PI * 0.5, { headlights: true });
-  const musW = cellToWorld(59, 55);
-  parkSpot('muscle', musW.x + 4.5, musW.z, 0);
-  const suvW = cellToWorld(84, 71);
-  parkSpot('suv', suvW.x - 4.0, suvW.z, Math.PI * 0.5);
+  const musLm = LANDMARKS.find((l) => l.id === 'club');
+  const suvLm = LANDMARKS.find((l) => l.id === 'studio');
+  if (musLm) parkSpot('muscle', musLm.x + 4.5, musLm.z, 0);
+  if (suvLm) parkSpot('suv', suvLm.x - 4.0, suvLm.z, Math.PI * 0.5);
   const hosp = LANDMARKS.find((l) => l.id === 'hospital');
   if (hosp) {
     const hw = cellToWorld(hosp.cx, hosp.cy);
@@ -943,7 +943,7 @@ function respawnAfter(title, line, kind, fee, placeKind) {
     detachVehicle();          // 残骸 / 旧车不能继续挂着 driver==='player'
     G.arrestTimer = 0;
     const lm = LANDMARKS.find((l) => l.kind === placeKind);
-    const w = lm ? cellToWorld(lm.cx, lm.cy) : cellToWorld(60, 58);
+    const w = lm ? { x: lm.x, z: lm.z } : { x: START_WORLD.x, z: START_WORLD.z };
     revivePlayer(player, w.x + 4, w.z + 4);
     G.mode = 'play';
     saveGame();
@@ -2641,7 +2641,7 @@ async function boot() {
   Input.attach(canvas);
   bindUI();
 
-  const s = cellToWorld(START_CELL.cx - 1, START_CELL.cy);
+  const s = { x: START_WORLD.x, z: START_WORLD.z };
   camYaw = 0.25;
   camPitch = 0.20;
   camDistance = 4.6;
@@ -2656,7 +2656,7 @@ async function boot() {
   console.log('[雾层九重] 城市已生成:', {
     建筑碰撞体: city.colliders.length,
     地标: Object.keys(city.landmarks).length,
-    路网节点: city.roadNetwork.nodes.length,
+    路网节点: (G.roadnet?.nodes.length ?? city.roadNetwork?.nodes.length ?? 0),
   });
 }
 

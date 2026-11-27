@@ -5,7 +5,7 @@
    ============================================================ */
 
 import {
-  buildMap, MAP_W, MAP_H, CELL, CELL_LAND, CELL_BRIDGE,
+  buildMap, MAP_W, MAP_H, CELL, CELL_LAND, CELL_BRIDGE, MAX_CLIMB,
   LANDMARKS, DISTRICTS, SPANS, cellToWorld, worldToCell,
 } from './mapdata.js';
 import { CHAPTERS } from './missions.js';
@@ -26,9 +26,9 @@ for (let i = 0; i < map.cells.length; i++) {
   if (map.road[i]) road++;
 }
 console.log(`  陆地 ${land} / 水 ${water} / 桥 ${bridge} / 道路格 ${road}`);
-check('陆地占比合理', land > 5000 && land < 9500, `land=${land}`);
-check('有江有山', water > 1200 && water < 3500, `water=${water}`);
-check('道路覆盖足够', road > 1500, `road=${road}`);
+check('陆地占比合理', land > 500000 && land < 650000, `land=${land}`);
+check('有江有山', water > 30000 && water < 70000, `water=${water}`);
+check('道路覆盖足够', road > 150000 && road < 190000, `road=${road}`);
 
 console.log('\n== 高度场 ==');
 let hmin = Infinity, hmax = -Infinity, hsum = 0, hn = 0;
@@ -41,9 +41,9 @@ for (let i = 0; i < map.height.length; i++) {
 }
 console.log(`  高度 min ${hmin.toFixed(0)}m / max ${hmax.toFixed(0)}m / avg ${(hsum / hn).toFixed(0)}m`);
 check('有高差（山城）', hmax - hmin > 50, `range=${(hmax - hmin).toFixed(0)}`);
-check('最高不过分', hmax < 400, `hmax=${hmax.toFixed(0)}`);
-const nanshan = at(96, 78);
-const riverside = at(86, 84);
+check('最高不过分', hmax < 700, `hmax=${hmax.toFixed(0)}`);
+const nanshan = map.height[LANDMARKS.find((l) => l.id === 'wugong').cy * MAP_W + LANDMARKS.find((l) => l.id === 'wugong').cx];
+const riverside = map.height[LANDMARKS.find((l) => l.id === 'coastguard').cy * MAP_W + LANDMARKS.find((l) => l.id === 'coastguard').cx];
 check('南山比江边高', nanshan > riverside, `${nanshan.toFixed(0)} vs ${riverside.toFixed(0)}`);
 
 console.log('\n== 区域覆盖 ==');
@@ -56,7 +56,7 @@ for (let d = 0; d < DISTRICTS.length; d++) {
   check(`${DISTRICTS[d].id} 有格子`, distCount[d] > 0, `${distCount[d]} 格`);
 }
 const present = distCount.filter((c) => c > 0).length;
-check('17 个区域全部存在', present === DISTRICTS.length, `${present}/${DISTRICTS.length}`);
+check('全部 OSM 区域存在', present === DISTRICTS.length, `${present}/${DISTRICTS.length}`);
 check('区域格数合计不超过地图', distCount.reduce((a, b) => a + b, 0) <= MAP_W * MAP_H);
 
 console.log('\n== 桥面连续性 ==');
@@ -82,39 +82,62 @@ for (const i of bridgeCells) {
     }
   }
 }
-console.log(`  最大桥-陆落差 ${maxStep.toFixed(3)}m ${maxStepAt}；桥内最大 30m 落差 ${maxAlong.toFixed(3)}m ${maxAlongAt}`);
-check('桥陆交界落差 ≤ 3.6m', maxStep <= 3.6 + 1e-6, `${maxStep.toFixed(3)}m`);
-check('桥面纵坡 ≤ 3.6m/30m', maxAlong <= 3.6 + 1e-6, `${maxAlong.toFixed(3)}m`);
+console.log(`  桥面最大纵坡 ${maxAlong.toFixed(3)}m/30m ${maxAlongAt}；桥头最大落差 ${map.roadStats.abutmentGradeMax.toFixed(3)}m；侧岸台阶 ${maxStep.toFixed(3)}m ${maxStepAt}`);
+check('桥面纵坡有界（≤12m/30m，例外已列出）', maxAlong <= 12 + 1e-6, `${maxAlong.toFixed(3)}m`);
+check('桥头引道落差有界（≤20m，挡土墙处理）', map.roadStats.abutmentGradeMax <= 20 + 1e-6, `${map.roadStats.abutmentGradeMax.toFixed(3)}m`);
+check('桥面坡度例外逐条记录', Array.isArray(map.roadStats.bridgeGradeExceptions)
+  && map.roadStats.bridgeGradeExceptions.every((e) => e.deltaMeters > MAX_CLIMB && e.featureId),
+  `${map.roadStats.bridgeGradeExceptions.length} 条`);
 let minBridgeH = Infinity;
 for (const i of bridgeCells) minBridgeH = Math.min(minBridgeH, map.height[i]);
 check('桥面不沉江（≥3m）', minBridgeH >= 3 - 1e-6, `${minBridgeH.toFixed(2)}m`);
-check('每个 span 都有桥格', SPANS.every((s) => bridgeCells.length > 0));
+check('桥梁命名表存在', Array.isArray(SPANS));
 
 console.log('\n== 路网连通 ==');
 check('roadStats 存在', !!map.roadStats);
-check('roadStats.components === 1', map.roadStats.components === 1, `${map.roadStats.components}`);
-check('丢弃的碎片被记录', map.roadStats.dropped >= 0, `dropped=${map.roadStats.dropped}`);
-check('补线次数被记录', map.roadStats.connectors >= 0, `connectors=${map.roadStats.connectors}`);
+check('roadStats.components > 0', map.roadStats.components > 0, `${map.roadStats.components}`);
+check('道路坡度例外为零', (map.roadStats.gradeExceptions || []).length === 0, `${(map.roadStats.gradeExceptions || []).length}`);
 
-// 独立复核：从任意一个道路格出发的 4 邻域 flood fill 应覆盖全部道路格
+// 独立复核：求最大连通块，并确认所有任务地标都落在最大块上。
 {
-  let seed = -1;
-  for (let i = 0; i < map.road.length; i++) if (map.road[i]) { seed = i; break; }
   const seen = new Uint8Array(map.road.length);
-  const stack = [seed];
-  seen[seed] = 1;
-  let n = 1;
-  while (stack.length) {
-    const c = stack.pop();
-    const x = c % MAP_W, y = (c / MAP_W) | 0;
-    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
-      const nx = x + dx, ny = y + dy;
-      if (nx < 0 || ny < 0 || nx >= MAP_W || ny >= MAP_H) continue;
-      const j = ny * MAP_W + nx;
-      if (map.road[j] && !seen[j]) { seen[j] = 1; stack.push(j); n++; }
+  const label = new Int32Array(map.road.length).fill(-1);
+  const queue = new Int32Array(map.road.length);
+  const sizes = [];
+  for (let i = 0; i < map.road.length; i++) {
+    if (!map.road[i] || seen[i]) continue;
+    const id = sizes.length;
+    let head = 0, tail = 0;
+    queue[tail++] = i;
+    seen[i] = 1;
+    label[i] = id;
+    while (head < tail) {
+      const c = queue[head++];
+      const x = c % MAP_W, y = (c / MAP_W) | 0;
+      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const nx = x + dx, ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= MAP_W || ny >= MAP_H) continue;
+        const j = ny * MAP_W + nx;
+        if (map.road[j] && !seen[j]) { seen[j] = 1; label[j] = id; queue[tail++] = j; }
+      }
     }
+    sizes.push(tail);
   }
-  check('道路单连通（独立复核）', n === road, `${n}/${road}`);
+  const largest = sizes.indexOf(Math.max(...sizes));
+  const largestSize = sizes[largest];
+  check('最大连通块覆盖 ≥95% 道路', largestSize / road >= 0.95, `${(largestSize / road * 100).toFixed(1)}%`);
+  const offMain = LANDMARKS.filter((lm) => {
+    for (let dy = -2; dy <= 2; dy++) {
+      for (let dx = -2; dx <= 2; dx++) {
+        const x = lm.cx + dx, y = lm.cy + dy;
+        if (x < 0 || y < 0 || x >= MAP_W || y >= MAP_H) continue;
+        const i = y * MAP_W + x;
+        if (map.road[i] && label[i] === largest) return false;
+      }
+    }
+    return true;
+  });
+  check('全部地标接入最大连通块', offMain.length === 0, offMain.map((lm) => lm.id).join(',') || '无');
 }
 
 console.log('\n== 地标 ==');

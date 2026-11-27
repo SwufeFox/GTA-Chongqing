@@ -269,3 +269,24 @@ export function boardVehicle(player, best, opts = {}) {
 - `silent` **只**跳过报案与浮标，不要跳过 `driver='player'`、`G.inVehicle`、
   `player.obj.visible=false`、`startRadio` —— 恢复后的状态必须和正常上车完全一致。
 - 该参数同样适用于将来「读档把玩家放回车里」的调用点；普通 `F` 抢车 / `tryStealVehicle` 不传。
+
+---
+
+## 2026-11-27 — 真实重庆地图（OSM ODbL + USGS SRTM）
+
+ART 文件已在 `node tools/lock.mjs` 的 `gemini` 锁下批量修改并释放：
+
+- `js/city.js`：`buildCity()` 检测 `map.realMap`，转到 `js/world/realcity.js`。
+  旧合成地图构建器保留为回退路径。
+- `js/world/realcity.js`（新）：900 m 分块地形 / 道路 / 建筑 / 水系；
+  建筑按 OSM 足迹与 `building:levels` / `height` 挤出；桥面独立高程与护栏；
+  路边切填方 > 6 m 生成挡土面；路灯 / 树按道路与绿地放置。
+- `js/props.js`：真实地图直接返回 `[]`。街道家具已由 `realcity.js` 生成，
+  不再遍历 72 万格栅格。
+- `assets/maps/chongqing-central.js`（新，生成物）：OSM + SRTM 离线快照；
+  源数据、哈希、再生成方式见 `data/geodata/README.md`。
+
+验证：`npm test` 全部通过（含 `_nodetest` 292 网格 < 308、`_terraincheck`
+0 误差、`_trafficcheck` 24 车、`_perfcheck` 3.8 ms/步、`_npccheck`）。
+开放事项：桥面坡度例外逐条记录在 `MAP_DATA.roadStats.bridgeGradeExceptions`，
+画面侧仍需在真实 GPU 上复核夜景与远景空气透视。

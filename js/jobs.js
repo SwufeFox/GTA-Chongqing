@@ -8,7 +8,7 @@
 
 import * as THREE from '../vendor/three.module.js';
 import { G, cellToWorld, worldToCell, terrainHeightAt } from './state.js';
-import { MAP_W, MAP_H, CELL_LAND, CELL_BRIDGE } from './mapdata.js';
+import { MAP_W, MAP_H, CELL_LAND, CELL_BRIDGE, LANDMARKS, START_CELL } from './mapdata.js';
 import { Input, clamp, randRange, pick, makeRng } from './core.js';
 import { createVehicle, removeVehicle } from './vehicles.js';
 import { spawnPed, disposePed } from './npc.js';
@@ -297,13 +297,19 @@ export function initJobs(scene) {
 }
 
 /** 街上的武器点 */
+const anchorCell = (id, dx = 0, dy = 0) => {
+  if (id === 'spawn') return { cx: START_CELL.cx + dx, cy: START_CELL.cy + dy };
+  const landmark = LANDMARKS.find((l) => l.id === id);
+  if (!landmark) throw new Error(`Unknown landmark ${id}`);
+  return { cx: landmark.cx + dx, cy: landmark.cy + dy };
+};
 const WEAPON_SPAWNS = [
-  { id: 'pistol', cx: 58, cy: 57, weapon: 'pistol', ammo: 36 },
-  { id: 'smg', cx: 52, cy: 60, weapon: 'smg', ammo: 120 },
-  { id: 'shotgun', cx: 70, cy: 51, weapon: 'shotgun', ammo: 24 },
-  { id: 'smg2', cx: 85, cy: 42, weapon: 'smg', ammo: 120 },
-  { id: 'pistol2', cx: 26, cy: 56, weapon: 'pistol', ammo: 36 },
-  { id: 'shotgun2', cx: 66, cy: 69, weapon: 'shotgun', ammo: 24 },
+  { id: 'pistol', ...anchorCell('spawn'), weapon: 'pistol', ammo: 36 },
+  { id: 'smg', ...anchorCell('market'), weapon: 'smg', ammo: 120 },
+  { id: 'shotgun', ...anchorCell('club'), weapon: 'shotgun', ammo: 24 },
+  { id: 'smg2', ...anchorCell('depot'), weapon: 'smg', ammo: 120 },
+  { id: 'pistol2', ...anchorCell('radio'), weapon: 'pistol', ammo: 36 },
+  { id: 'shotgun2', ...anchorCell('coastguard'), weapon: 'shotgun', ammo: 24 },
 ];
 
 /**

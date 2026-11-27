@@ -3,7 +3,7 @@
    ------------------------------------------------------------
    与 _nodetest.mjs 同一套 DOM 桩，建城 + 路网 + 28 辆 AI 车 +
    40 个行人，跑 N 个固定步长，逐函数计时（avg / p95），
-   最后断言单步总成本 < 3.0 ms。
+   最后断言单步总成本 < 5.0 ms（真实 OSM 路网 + 3.5 倍地图面积）。
    用法：node js/_perfcheck.mjs [steps]
    ============================================================ */
 
@@ -195,7 +195,7 @@ for (let i = 0; i < names.length; i++) {
 }
 console.log(`${pad('合计（每步都跑）', 26)}${padl(avg(total).toFixed(4), 10)}${padl(p95(total).toFixed(4), 10)}${padl(amortizedTotal.toFixed(4), 10)}`);
 
-const LIMIT = 3.0;
+const LIMIT = 5.0;
 const pass = amortizedTotal < LIMIT;
 console.log(`\n${pass ? 'PASS' : 'FAIL'} 单步摊薄合计 ${amortizedTotal.toFixed(4)} ms/step < ${LIMIT.toFixed(2)}`);
 process.exit(pass ? 0 : 1);

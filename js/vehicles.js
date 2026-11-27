@@ -45,7 +45,7 @@ export const VEHICLE_TYPES = {
    常量
    ------------------------------------------------------------ */
 const LANE_OFFSET = 2.5;      // 靠右行驶的车道偏移（单位：米）
-const MAX_TRAFFIC = 28;       // 交通车总数上限（与 main.js 的 civilian 上限一致）
+const MAX_TRAFFIC = 24;       // 交通车总数上限（真实路网 + 大图，20 辆仍够热闹）
 const FAR_LOD = 80;           // 超过该距离的 AI 车降频更新
 const WHEEL_R = 0.42;                 // 兜底半径：没有登记的车型才用
 /* 轮距贴合的车身半宽参考高度：沿用旧轮轴高度，轮径变小不要连带把轮距收窄 */
@@ -2542,9 +2542,23 @@ function laneBlocked(lane) {
   lane._blk = false;
   if (!G.colliders || lane.isLink) return lane._blk;
   const n = Math.max(2, Math.ceil(lane.length / 4));
+  const pts = lane.pts;
+  const cum = lane.cum;
   for (let i = 0; i <= n; i++) {
-    const x = lane.ax + (lane.bx - lane.ax) * (i / n);
-    const z = lane.az + (lane.bz - lane.az) * (i / n);
+    let x, z;
+    if (pts && cum) {
+      const s = (i / n) * lane.length;
+      let k = 1;
+      while (k < cum.length - 1 && cum[k] < s) k++;
+      const segLen = cum[k] - cum[k - 1] || 1;
+      const t = clamp((s - cum[k - 1]) / segLen, 0, 1);
+      const o = (k - 1) * 2;
+      x = pts[o] + (pts[o + 2] - pts[o]) * t;
+      z = pts[o + 1] + (pts[o + 3] - pts[o + 1]) * t;
+    } else {
+      x = lane.ax + (lane.bx - lane.ax) * (i / n);
+      z = lane.az + (lane.bz - lane.az) * (i / n);
+    }
     for (const b of G.colliders.query(x, z, 0.3)) {
       if (x > b.x - b.hw && x < b.x + b.hw && z > b.z - b.hd && z < b.z + b.hd) {
         lane._blk = true;
@@ -2878,7 +2892,7 @@ function aiControl(v, dt, ctx) {
   const want = aimAngle + angleDiff(Math.atan2(uz, ux), aimAngle) * headingMix;
   const diff = angleDiff(want, v.angle);
   const crossTrack = Math.abs(proj.off) < 0.15 ? 0 : proj.off;
-  const correction = clamp(-crossTrack * 0.09, -0.45, 0.45);
+  const correction = clamp(-crossTrack * 0.16, -0.6, 0.6);
   /* 倒车时物理侧会把转向取反（dirSign = -1），所以 AI 也要跟着取反，
      否则它会朝错误的方向修正，一路打着方向盘原地画圈。 */
   const steerSign = v.speed < -0.15 ? -1 : 1;
@@ -3195,13 +3209,27 @@ export function spawnTraffic(count = 10) {
 
   /* 只在玩家附近的车道上生成，否则生成的车玩家看不到，还会被立刻回收。
      死胡同车道不生成：那种车道尽头只能掉头（半径 2.5 m，车长 4.4 m 转不过来）。 */
-  const NEAR = 95;
+  const NEAR = 280;
   const near = [];
   for (const lane of net.lanes) {
     if (lane.spur || laneBlocked(lane)) continue;
     if (!p) { near.push(lane); continue; }
     const mx = (lane.ax + lane.bx) * 0.5, mz = (lane.az + lane.bz) * 0.5;
     if (Math.hypot(mx - p.x, mz - p.z) < NEAR) near.push(lane);
+  }
+  if (!near.length) {
+    // 真实建筑足迹很密，AABB 碰撞盒偶尔会压到路缘，laneBlocked 把附近
+    // 所有车道都判死。这里退一步：先放宽碰撞过滤，再不行就全局取车道；
+    // 车生成后由 resolveVehicleWalls 推出来，总比一辆车都没有强。
+    for (const lane of net.lanes) {
+      if (lane.spur) continue;
+      if (!p) { near.push(lane); continue; }
+      const mx = (lane.ax + lane.bx) * 0.5, mz = (lane.az + lane.bz) * 0.5;
+      if (Math.hypot(mx - p.x, mz - p.z) < NEAR * 2) near.push(lane);
+    }
+  }
+  if (!near.length) {
+    for (const lane of net.lanes) if (!lane.spur) near.push(lane);
   }
   if (!near.length) return;
 
@@ -3211,24 +3239,28 @@ export function spawnTraffic(count = 10) {
     const lane = near[randInt(rng, 0, near.length - 1)];
     // 车道两端各留出 12 m，免得一生成就在路口里
     const t = randRange(rng, 0.15, 0.85);
-    const x = lerp(lane.ax, lane.bx, t), z = lerp(lane.az, lane.bz, t);
-    if (p && Math.hypot(x - p.x, z - p.z) < 20) continue;   // 别生在玩家脸上
+    const s = lane.length * t;
+    const aim = lanePointAt(lane, s);
+    const x = aim.x, z = aim.z;
+    const ahead = lanePointAt(lane, Math.min(lane.length, s + 2));
+    const angle = Math.atan2(ahead.z - z, ahead.x - x);
+    if (p && Math.hypot(x - p.x, z - p.z) < 12) continue;   // 别生在玩家脸上
     // 别叠在别的车上
     let crowded = false;
     for (const o of G.vehicles) {
       if (o.destroyed) continue;
-      if (Math.hypot(o.x - x, o.z - z) < 7) { crowded = true; break; }
+      if (Math.hypot(o.x - x, o.z - z) < 5.5) { crowded = true; break; }
     }
     if (crowded) continue;
 
-    const v = createVehicle(pick(rng, TRAFFIC_TYPES), x, z, lane.angle, { driver: 'ai' });
+    const v = createVehicle(pick(rng, TRAFFIC_TYPES), x, z, angle, { driver: 'ai' });
     G.vehicles.push(v);
     v.lane = lane;
     v.laneT = t;
     v.trip = null;
     v.speed = v.spec.maxSpeed * 0.45;
-    v.vx = Math.cos(lane.angle) * v.speed;
-    v.vz = Math.sin(lane.angle) * v.speed;
+    v.vx = Math.cos(angle) * v.speed;
+    v.vz = Math.sin(angle) * v.speed;
     planTrip(v, net);
     spawned++;
   }

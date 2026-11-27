@@ -1,0 +1,42 @@
+{
+  "crs": "EPSG:32648",
+  "coveragePaddingMeters": 1500,
+  "origin": {
+    "lat": 29.5601078,
+    "lon": 106.5733671,
+    "osmRef": "node/12076308918",
+    "name": "Jiefangbei"
+  },
+  "coverageAnchors": [
+    { "name": "Jiefangbei", "lat": 29.5601078, "lon": 106.5733671, "osmRef": "node/12076308918" },
+    { "name": "Liziba", "lat": 29.5556616, "lon": 106.5339223, "osmRef": "node/9351362643" },
+    { "name": "Guanyinqiao", "lat": 29.5761428, "lon": 106.5289422, "osmRef": "node/1856754755" },
+    { "name": "Shapingba", "lat": 29.5591765, "lon": 106.4564501, "osmRef": "node/6494407274" },
+    { "name": "Yangjiaping", "lat": 29.5110515, "lon": 106.5116720, "osmRef": "node/11193733883" },
+    { "name": "Nanping", "lat": 29.5290704, "lon": 106.5659720, "osmRef": "node/1855168787" },
+    { "name": "Nanshan", "lat": 29.5620786, "lon": 106.6339531, "osmRef": "relation/17803400" },
+    { "name": "Chaotianmen", "lat": 29.5672895, "lon": 106.5825137, "osmRef": "node/9159661016" },
+    { "name": "Jiangbei Airport", "lat": 29.7267284, "lon": 106.6520253, "osmRef": "way/103282476" }
+  ],
+  "anchors": [
+    { "id": "spawn", "name": "十八梯街口", "kind": "spawn", "district": "yuzhong", "lat": 29.5519570, "lon": 106.5688862, "reference": "node/13363084411", "note": "十八梯 OSM place node; player start on the nearest land road frontage." },
+    { "id": "market", "name": "十八梯夜市", "kind": "market", "district": "yuzhong", "lat": 29.5537636, "lon": 106.5691566, "reference": "node/13594241033", "note": "Near the mapped 十八梯豆花馆 POI; fictional market uses the nearest suitable road parcel." },
+    { "id": "press", "name": "梯坎印刷所", "kind": "press", "district": "yuzhong", "lat": 29.5523500, "lon": 106.5702000, "reference": "node/13363084411", "note": "About 130 m east of the 十八梯 place node; snapped to a nearby road parcel." },
+    { "id": "wugong", "name": "南山矿井", "kind": "wugong", "district": "nanshan", "lat": 29.5620786, "lon": 106.6339531, "reference": "relation/17803400", "note": "Fictional site placed by the mapped Nanshan reference; snapped to the nearest reachable road parcel." },
+    { "id": "transmitter", "name": "老君洞塔", "kind": "transmitter", "district": "nanshan", "lat": 29.5633000, "lon": 106.6350000, "reference": "relation/17803400", "note": "About 150 m northeast of the Nanshan reference; fictional tower on a nearby road parcel." },
+    { "id": "gates", "name": "南山闸口", "kind": "gates", "district": "nanshan", "lat": 29.5609000, "lon": 106.6325000, "reference": "relation/17803400", "note": "About 150 m southwest of the Nanshan reference; fictional gate on a nearby road parcel." },
+    { "id": "ropeway", "name": "江北索道站", "kind": "ropeway", "district": "guanyinqiao", "lat": 29.5761428, "lon": 106.5289422, "reference": "node/1856754755", "note": "Guanyinqiao reference; fictional station at the nearest suitable road parcel." },
+    { "id": "depot", "name": "江北机修厂", "kind": "depot", "district": "guanyinqiao", "lat": 29.5772000, "lon": 106.5305000, "reference": "node/1856754755", "note": "About 170 m southeast of the Guanyinqiao reference; fictional depot on a nearby road parcel." },
+    { "id": "radio", "name": "雾都电台", "kind": "radio", "district": "shapingba", "lat": 29.5591765, "lon": 106.4564501, "reference": "node/6494407274", "note": "Shapingba reference; placed at a nearby reachable road parcel." },
+    { "id": "hq", "name": "潮汐集团总部", "kind": "hq", "district": "yuzhong", "lat": 29.5601078, "lon": 106.5733671, "reference": "node/12076308918", "note": "Jiefangbei reference; fictional tower on a nearby suitable parcel." },
+    { "id": "club", "name": "雾港俱乐部", "kind": "club", "district": "yuzhong", "lat": 29.5596000, "lon": 106.5747000, "reference": "node/12076308918", "note": "About 150 m southeast of the Jiefangbei reference; fictional storefront on a nearby road parcel." },
+    { "id": "apartment", "name": "临江高层", "kind": "apartment", "district": "yuzhong", "lat": 29.5609000, "lon": 106.5741000, "reference": "node/12076308918", "note": "About 100 m northeast of the Jiefangbei reference; fictional residence on a nearby parcel." },
+    { "id": "studio", "name": "南岸货场", "kind": "studio", "district": "nanping", "lat": 29.5290704, "lon": 106.5659720, "reference": "node/1855168787", "note": "Nanping reference; fictional site on the nearest reachable road parcel." },
+    { "id": "police", "name": "雾都公安分局", "kind": "police", "district": "yuzhong", "lat": 29.5589000, "lon": 106.5720000, "reference": "node/12076308918", "note": "About 150 m southwest of the Jiefangbei reference; fictional station on a nearby road parcel." },
+    { "id": "hospital", "name": "江城医院", "kind": "hospital", "district": "yuzhong", "lat": 29.5657514, "lon": 106.5730836, "reference": "node/7756353749", "note": "Near the mapped Hongyadong ferry terminal; fictional hospital on a nearby road parcel." },
+    { "id": "safehouse", "name": "码头吊脚楼", "kind": "safehouse", "district": "yuzhong", "lat": 29.5652000, "lon": 106.5771000, "reference": "node/13907529241", "note": "Near the mapped Hongyadong POI; fictional safehouse on a nearby land parcel." },
+    { "id": "hangar", "name": "两江机库", "kind": "hangar", "district": "lianglu", "lat": 29.7267284, "lon": 106.6520253, "reference": "way/103282476", "note": "Jiangbei Airport reference in Lianglu Subdistrict; fictional hangar on a nearby airport road parcel." },
+    { "id": "archive", "name": "集团档案库", "kind": "archive", "district": "lianglu", "lat": 29.7260000, "lon": 106.6540000, "reference": "way/103282476", "note": "About 200 m east of the Jiangbei Airport reference in Lianglu Subdistrict; fictional archive on a nearby airport parcel." },
+    { "id": "coastguard", "name": "航务塔", "kind": "coastguard", "district": "yuzhong", "lat": 29.5672895, "lon": 106.5825137, "reference": "node/9159661016", "note": "Chaotianmen reference; fictional river authority site on the nearest suitable road parcel." }
+  ]
+}

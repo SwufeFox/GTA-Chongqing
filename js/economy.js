@@ -8,7 +8,7 @@
    ============================================================ */
 
 import { G } from './state.js';
-import { cellToWorld } from './mapdata.js';
+import { cellToWorld, LANDMARKS } from './mapdata.js';
 import { setWeapon, WEAPONS } from './player.js';
 import { formatMoney } from './core.js';
 
@@ -68,16 +68,22 @@ export function priceOf(key, qty) {
    ============================================================ */
 
 /** 两家枪店：与 jobs.js / minimap.js 共用同一份坐标 */
+const anchorCell = (id, dx = 0, dy = 0) => {
+  const landmark = LANDMARKS.find((l) => l.id === id);
+  if (!landmark) throw new Error(`Unknown landmark ${id}`);
+  return { cx: landmark.cx + dx, cy: landmark.cy + dy };
+};
+
 export const SHOP_POINTS = Object.freeze([
-  { id: 'shop-yuzhong', cx: 62, cy: 58 },
-  { id: 'shop-jiangbei', cx: 84, cy: 40 },
+  { id: 'shop-yuzhong', ...anchorCell('market', 1, 0) },
+  { id: 'shop-jiangbei', ...anchorCell('depot', 1, 0) },
 ]);
 
 /** 三处产业：unlock 为解锁所需的 chapterIndex 门槛，unlockLabel 是对应的章节数 */
 export const PROPERTIES = Object.freeze([
-  { id: 'radio', name: '雾都电台时段', price: 6000, daily: 400, cx: 26, cy: 60, unlock: 2, unlockLabel: '二' },
-  { id: 'garage', name: '十八梯修车铺', price: 9000, daily: 600, cx: 58, cy: 61, unlock: 3, unlockLabel: '三' },
-  { id: 'club', name: '雾港俱乐部', price: 12000, daily: 900, cx: 62, cy: 48, unlock: 5, unlockLabel: '五' },
+  { id: 'radio', name: '雾都电台时段', price: 6000, daily: 400, ...anchorCell('radio'), unlock: 2, unlockLabel: '二' },
+  { id: 'garage', name: '十八梯修车铺', price: 9000, daily: 600, ...anchorCell('market', -1, 0), unlock: 3, unlockLabel: '三' },
+  { id: 'club', name: '雾港俱乐部', price: 12000, daily: 900, ...anchorCell('club'), unlock: 5, unlockLabel: '五' },
 ]);
 
 /** 世界坐标（模块加载时算一次；cellToWorld 只做算术，不依赖 initMap） */

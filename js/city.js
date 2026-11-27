@@ -14,6 +14,7 @@ import { ROAD_W, WALK_W, CURB_H, ASPHALT_HALF, ASPHALT_LIFT, WALK_LIFT } from '.
 import { fxPreset, QUALITY_PRESETS } from './quality.js';
 import { G } from './state.js';
 import { texture } from './assets.js';
+import { buildRealCity } from './world/realcity.js';
 
 // 静态网格按世界格分块，兼顾视锥裁剪和绘制次数。
 const CHUNK_CELLS = 30;
@@ -2527,6 +2528,7 @@ function buildLandmarkShape(kind, lm, colliders, extra) {
  * @param {object} opts { seed, quality, player, playerPos }
  */
 export function buildCity(scene, map, opts = {}) {
+    if (map && map.realMap) return buildRealCity(scene, map, opts);
     const rng = makeRng(opts.seed === undefined ? 20251121 : opts.seed);
     const cells = map.cells;
     const roadMask = map.road || map.isRoad;

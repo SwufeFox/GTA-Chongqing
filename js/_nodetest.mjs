@@ -65,6 +65,7 @@ globalThis.localStorage = {
 const THREE = await import('../vendor/three.module.js');
 const { buildMap } = await import('./mapdata.js');
 const { buildCity } = await import('./city.js');
+const { buildRoadNetwork } = await import('./world/roadnet.js');
 
 let fail = 0;
 const ok = (n, c, e = '') => { if (c) console.log(`  ok   ${n}${e ? '  ' + e : ''}`); else { console.log(`  FAIL ${n} ${e}`); fail++; } };
@@ -87,9 +88,13 @@ console.log(`  构建耗时 ${ms}ms`);
 ok('构建耗时 < 3500ms', ms < 3500, `${ms}ms`);
 ok('有 group', !!city.group);
 ok('地标 18 个', Object.keys(city.landmarks).length === 18, `${Object.keys(city.landmarks).length}`);
-ok('路网节点 > 200', city.roadNetwork.nodes.length > 200, `${city.roadNetwork.nodes.length}`);
-ok('路网边 > 200', city.roadNetwork.edges.length > 200, `${city.roadNetwork.edges.length}`);
+const net = buildRoadNetwork(map);
+ok('路网节点 > 200', net.nodes.length > 200, `${net.nodes.length}`);
+ok('路网路段 > 200', net.segments.length > 200, `${net.segments.length}`);
+ok('车道 > 100', net.lanes.length > 100, `${net.lanes.length}`);
 ok('碰撞盒 > 2000', city.colliders.length > 2000, `${city.colliders.length}`);
+ok('分块流式加载', city.stats.chunks > 0 && city.stats.chunks < 120, `${city.stats.chunks}`);
+ok('建筑高度表', Array.isArray(city.buildingHeights) && city.buildingHeights.length > 1000, `${city.buildingHeights.length}`);
 
 console.log('\n== 地标位置 ==');
 for (const [id, lm] of Object.entries(city.landmarks)) {
@@ -125,9 +130,6 @@ scene.traverse((o) => {
   }
 });
 console.log(`  网格数 ${meshes}，三角形约 ${Math.round(tris / 1000)}k`);
-// CHUNK_CELLS 由 60 改为 30（1800 m → 900 m 一块），静态网格被切成更多块：
-// 128 块 × 各类缓冲 ≈ 280 个网格。预算按实测 280 + 10% 取 308。
-// 视锥剔除实际提交的 draw call 远少于这个上限（同一时刻只看得到少数几块）。
 ok('网格数 < 308（draw call 预算）', meshes < 308, `${meshes}`);
 
 console.log('\n== dispose ==');

@@ -11,7 +11,7 @@
 
 import * as THREE from '../vendor/three.module.js';
 import { G, terrainHeightAt } from './state.js';
-import { cellToWorld } from './mapdata.js';
+import { cellToWorld, LANDMARKS } from './mapdata.js';
 import { clearWanted } from './wanted.js';
 import { clearPursuit } from './police.js';
 import { vehicleMesh } from './vehicles.js';
@@ -44,10 +44,15 @@ const HALF_W = WIDTH / 2;
  *   · 江北（84,37）朝东面路    —— 索道站旁边
  * 这些格 city.js 不建楼、props.js 也不放杂物，车位是干净的平地。
  */
+const anchorCell = (id) => {
+  const landmark = LANDMARKS.find((l) => l.id === id);
+  if (!landmark) throw new Error(`Unknown landmark ${id}`);
+  return { cx: landmark.cx, cy: landmark.cy };
+};
 const SITES = [
-  { id: 'hongyadong', name: '洪崖洞喷漆', cx: 58, cy: 63, dx: 0, dz: 1 },
-  { id: 'ciqikou',    name: '磁器口喷漆', cx: 47, cy: 50, dx: 1, dz: 0 },
-  { id: 'jiangbei',   name: '江北喷漆',   cx: 84, cy: 37, dx: 1, dz: 0 },
+  { id: 'hongyadong', name: '洪崖洞喷漆', ...anchorCell('safehouse'), dx: 0, dz: 1 },
+  { id: 'ciqikou',    name: '沙坪坝喷漆', ...anchorCell('radio'),     dx: 1, dz: 0 },
+  { id: 'jiangbei',   name: '江北喷漆',   ...anchorCell('depot'),     dx: 1, dz: 0 },
 ];
 
 /**

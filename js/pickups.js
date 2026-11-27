@@ -4,6 +4,7 @@
 
 import * as THREE from '../vendor/three.module.js';
 import { G, isDrivable, cellToWorld, surfaceHeightAt } from './state.js';
+import { START_WORLD } from './mapdata.js';
 import { makeRng, randRange } from './core.js';
 import { AMMO_CEIL } from './economy.js';
 
@@ -19,7 +20,7 @@ export function initPickups(scene, map) {
   G.pickups = [];
 
   // 阁楼附近：手枪弹药 + 现金 + 护甲 + 急救包
-  const start = G.player ? { x: G.player.x, z: G.player.z } : cellToWorld(58, 58);
+  const start = G.player ? { x: G.player.x, z: G.player.z } : { x: START_WORLD.x, z: START_WORLD.z };
   addPickup(start.x + 3, start.z + 2, 'ammo');
   addPickup(start.x - 4, start.z + 5, 'cash', 150);
   addPickup(start.x + 6, start.z - 6, 'armor');

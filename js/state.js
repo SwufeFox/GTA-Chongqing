@@ -5,9 +5,10 @@
 
 import {
   MAP_W, MAP_H, CELL, CELL_WATER, CELL_LAND, CELL_BRIDGE,
+  WORLD_MIN_X, WORLD_MIN_Z,
   buildMap, cellToWorld, worldToCell,
 } from './mapdata.js';
-import { ASPHALT_HALF, ASPHALT_LIFT, WALK_LIFT } from './world/streets.js';
+import { ASPHALT_LIFT } from './world/streets.js';
 
 export const G = {
   /* 渲染 */
@@ -218,8 +219,8 @@ function bilinearCell(cx, cz, u, v) {
  */
 export function terrainHeightAt(x, z) {
   if (!G.map) return 0;
-  const fx = x / CELL + MAP_W / 2;
-  const fz = z / CELL + MAP_H / 2;
+  const fx = (x - WORLD_MIN_X) / CELL;
+  const fz = (z - WORLD_MIN_Z) / CELL;
   const [cx, cz] = owningCell(fx, fz);
   // 共享边被归到西/南侧的桥格时，fx-cx 略大于 1，夹回 1，避免 u=0 算进水格。
   const u = Math.min(1, Math.max(0, fx - cx));
@@ -254,36 +255,23 @@ export function terrainHeightAt(x, z) {
 export function surfaceHeightAt(x, z) {
   const base = terrainHeightAt(x, z);
   if (!G.map) return base;
-  const fx = x / CELL + MAP_W / 2;
-  const fz = z / CELL + MAP_H / 2;
+  const fx = (x - WORLD_MIN_X) / CELL;
+  const fz = (z - WORLD_MIN_Z) / CELL;
   const cx = Math.floor(fx), cz = Math.floor(fz);
   if (cx < 0 || cz < 0 || cx >= MAP_W || cz >= MAP_H) return base;
   const i = cz * MAP_W + cx;
   if (G.map.cells[i] === CELL_BRIDGE) return base + ASPHALT_LIFT;
-  if (G.map.road[i] !== 1) return base;
-
-  const xc = (cx + 0.5) * CELL - (MAP_W * CELL) / 2;
-  const zc = (cz + 0.5) * CELL - (MAP_H * CELL) / 2;
-  const dx = Math.abs(x - xc), dz = Math.abs(z - zc);
-  const onAsphaltX = dx <= ASPHALT_HALF;
-  const onAsphaltZ = dz <= ASPHALT_HALF;
-
-  // 路网朝向：是否有南北向 / 东西向的相邻道路格
-  const ns = isRoad(cx, cz - 1) || isRoad(cx, cz + 1);
-  const ew = isRoad(cx - 1, cz) || isRoad(cx + 1, cz);
-
-  let onAsphalt;
-  if (ns && ew) {
-    // 路口：两个方向都铺满沥青
-    onAsphalt = onAsphaltX || onAsphaltZ;
-  } else if (ew) {
-    onAsphalt = onAsphaltZ;      // 东西向路：沥青沿 z 方向的窄带
-  } else if (ns) {
-    onAsphalt = onAsphaltX;      // 南北向路：沥青沿 x 方向的窄带
-  } else {
-    onAsphalt = onAsphaltX || onAsphaltZ;
+  // 30 m 栅格边缘：任一 3×3 邻格是道路就按沥青抬升，避免车轮四角跨在
+  // 沥青/人行道两侧时被 8 cm 高差掀起。
+  let nearRoad = false;
+  for (let dy = -1; dy <= 1 && !nearRoad; dy++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      const nx = cx + dx, ny = cz + dy;
+      if (nx < 0 || ny < 0 || nx >= MAP_W || ny >= MAP_H) continue;
+      if (G.map.road[ny * MAP_W + nx] === 1) { nearRoad = true; break; }
+    }
   }
-  return base + (onAsphalt ? ASPHALT_LIFT : WALK_LIFT);
+  return nearRoad ? base + ASPHALT_LIFT : base;
 }
 
 /**

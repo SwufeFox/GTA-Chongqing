@@ -332,14 +332,18 @@ export function buildRealCity(scene, map, opts = {}) {
 
   const sun = new THREE.DirectionalLight(0xffffff, 2.0);
   sun.castShadow = quality !== 'low';
+  /* 阴影相机：160 m 见方 / 1024² ≈ 每纹素 16 cm，墙体自阴影条纹（shadow acne）
+     在这个尺度下会大块出现。加 normalBias 沿法线推一点再采样，
+     比单纯放大 bias 更稳（bias 大会让接触阴影脱开）。 */
   sun.shadow.mapSize.set(1024, 1024);
-  sun.shadow.camera.left = -80;
-  sun.shadow.camera.right = 80;
-  sun.shadow.camera.top = 80;
-  sun.shadow.camera.bottom = -80;
+  sun.shadow.camera.left = -90;
+  sun.shadow.camera.right = 90;
+  sun.shadow.camera.top = 90;
+  sun.shadow.camera.bottom = -90;
   sun.shadow.camera.near = 1;
-  sun.shadow.camera.far = 500;
-  sun.shadow.bias = -0.0006;
+  sun.shadow.camera.far = 420;
+  sun.shadow.bias = -0.0009;
+  sun.shadow.normalBias = 0.9;
   sun.shadow.autoUpdate = false;
   group.add(sun);
   group.add(sun.target);
@@ -351,6 +355,11 @@ export function buildRealCity(scene, map, opts = {}) {
   bounce.castShadow = false;
   group.add(bounce);
   group.add(bounce.target);
+  /* 环境补光：半球光对**垂直**立面几乎不起作用（它按法线 y 分量插值），
+     所以背光的整面墙会连窗框一起沉成纯黑。一盏弱环境光均匀提亮所有朝向，
+     幅度很小（0.18）只用来把黑面拉回可读，不破坏太阳方向的明暗关系。 */
+  const ambient = new THREE.AmbientLight(0xa8bfd8, 0.18);
+  group.add(ambient);
 
   if (!scene.fog || !scene.fog.isFogExp2) scene.fog = new THREE.FogExp2(0x1b2436, 0.0018);
   const fog = scene.fog;
@@ -845,7 +854,10 @@ export function buildRealCity(scene, map, opts = {}) {
         // 坡度压暗：与太阳角度无关的「结构阴影」。
         // 7° 的缓坡在正午几乎同亮度，按坡度给 0.72–1.0 的乘数后，
         // 谷/脊/台地的分界立刻读得出来。
-        const slopeK = clamp(1 - Math.hypot(nxv, nzv) * 2.6, 0.72, 1.0);
+        /* 低频色斑：整片地面同一种灰时，7° 的坡在屏幕上完全读不出体积。
+           sin 组合（非随机）保证确定性，幅度 ±6%。 */
+        const patch = Math.sin(x * 0.0127 + z * 0.0091) * Math.sin(z * 0.0173 - x * 0.0061);
+        const slopeK = clamp(1 - Math.hypot(nxv, nzv) * 2.6, 0.72, 1.0) * (1 + patch * 0.06);
         const tElev = clamp(h / 260, 0, 1);
         let elevR, elevG, elevB;
         if (tElev < 0.35) {
@@ -1115,6 +1127,15 @@ export function buildRealCity(scene, map, opts = {}) {
 
   function addPerimeterBand(builder, ring, y0, y1, offset, hex) {
     if (!(y1 > y0)) return;
+    /* 只给「像样」的环做饰带：3–4 点的退化环（贴边小地块、被裁切的足迹）
+       沿法线外扩后各边会互相交叉，生成从地面窜到屋顶的斜插板。
+       要求至少 5 个点（含闭合点）且周长 > 12 m。 */
+    if (ring.length < 5) return;
+    let perimeter = 0;
+    for (let i = 1; i < ring.length; i++) {
+      perimeter += Math.hypot(ring[i][0] - ring[i - 1][0], ring[i][1] - ring[i - 1][1]);
+    }
+    if (perimeter < 12) return;
     const color = hexToLinear(hex);
     for (let i = 1; i < ring.length; i++) {
       const [ax, az] = ring[i - 1], [bx, bz] = ring[i];
@@ -1247,9 +1268,10 @@ export function buildRealCity(scene, map, opts = {}) {
       const len = Math.hypot(dx, dz);
       if (len < 0.3) continue;
       const nx = -dz / len, nz = dx / len;
-      // 墙脚落到这条边下面最低的地表：坡地上既不悬空，也不会像包围盒基座那样
-      // 在街角铺出一整块高出人行道的灰板。
-      const y0 = Math.min(base, terrainHeightAt(ax, az), terrainHeightAt(bx, bz));
+      /* 墙脚埋进地面：取「整圈最低地表 − 2 m」。
+         以前按每条边两端的地表取 min，坡上的长边会在中间悬空，
+         俯视就是一片楼浮在草地上；统一埋深 2 m 后任何坡向都不会露缝。 */
+      const y0 = Math.min(base, minY) - 2;
       const y1 = base + height;
       const b = buildingBuilder.count;
       buildingBuilder.vertex(ax, y0, az, nx, 0, nz, uv / 12.8, 0, wallLow);
@@ -1267,7 +1289,11 @@ export function buildRealCity(scene, map, opts = {}) {
     // 女儿墙：与立面同色系、只比墙身略深，不要做成一条亮白描边（远处会读成白色冠顶）。
     addPerimeterBand(propBuilder, ring, base + height - 0.05, base + height + 0.45, 0.08, '#7c7a76');
     // 屋顶进 prop 缓冲：不采立面窗格贴图，避免出现「棕色浮板」。
-    const roofColor = hexToLinear('#5e6165');
+    /* 屋顶明度按建筑 id 散开 ±20%：整片同一种灰会读成「纸盒」。
+       基准取同一个中性深灰，再整体乘系数——分别给 RGB 取不同底色会偏色（上一版屋顶发绿）。 */
+    const roofTone = 0.78 + ((idHash >>> 5) % 100) / 100 * 0.44;
+    const roofBase = hexToLinear('#5a5d61');
+    const roofColor = [roofBase[0] * roofTone, roofBase[1] * roofTone, roofBase[2] * roofTone];
     // ring 是闭合环（末点 == 首点）：直接喂给 triangulateShape 会产生退化面，
     // 被下面的最长边检查全部丢掉 —— 屋顶就整片消失，只剩四面墙。
     const contour = ring.slice(0, -1).map(([x, z]) => new THREE.Vector2(x, -z));
@@ -1486,6 +1512,7 @@ export function buildRealCity(scene, map, opts = {}) {
     hemi.intensity = k.amb * (k.sun > 1.2 ? 1.55 : 1.0);
     // 峡谷补光：从地面方向打一盏极弱的冷色，模拟江面与街面的反射
     bounce.intensity = k.sun > 1.2 ? 0.42 : 0.15;
+    ambient.intensity = k.sun > 1.2 ? 0.18 : 0.32;
     const day = clamp((k.sun - 1.2) / 1.1, 0, 1);
     /* 太阳高度角封顶 ≈62°。原来的轨迹在正午到 90°（垂直照射），
        重庆主城的中位坡度只有 7.6°，垂直光下所有缓坡同亮度，
@@ -1503,8 +1530,13 @@ export function buildRealCity(scene, map, opts = {}) {
     bounce.target.position.set(shadowFocus.x, 40, shadowFocus.z);
     sun.intensity = k.sun * (1 - blackout * 0.9);
     sun.color.set(sky.sun);
-    matBuilding.emissiveIntensity = Math.min(k.neon, 0.55) * 0.55 * (1 - blackout);
-    // 白天（k.sun > 1.2）完全关掉窗灯自发光，否则整面墙被 #ffc48a 暖色提亮成棕色
+    /* 夜间窗灯：只让**贴图上的窗格**亮，不要整面墙一起发光。
+       matBuilding.emissive 是 #ffc48a，emissiveIntensity 一给就让整张立面（含墙身）
+       被染成橙色 —— 夜里远看是一堵橙色墙。这里只在贴图的窗格区域有足够的亮度差，
+       因此把强度压到 0.10 以内，墙身保持中性，窗格仍能透出暖光。 */
+    matBuilding.emissive.setHex(k.sun > 1.2 ? 0x000000 : 0x6a5a48);
+    matBuilding.emissiveIntensity = Math.min(k.neon, 0.55) * 0.22 * (1 - blackout);
+    // 白天（k.sun > 1.2）完全关掉窗灯自发光，否则整面墙被暖色提亮成棕色
     if (k.sun > 1.2) matBuilding.emissiveIntensity = 0;
     matWater.emissiveIntensity = 0.05 + k.neon * 0.06;
     // 湿路：更光滑 + 更强环境反射（干 0.85/0.4 → 湿 0.42/1.25）

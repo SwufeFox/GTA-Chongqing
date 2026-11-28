@@ -83,9 +83,13 @@ try {
 }
 const ms = Date.now() - t0;
 console.log(`  构建耗时 ${ms}ms`);
-// 预算放宽到 3500ms：路网改为单连通后道路格变多（2866 格），
-// 沥青/人行道面片相应增加，实测 1.7–2.2s，2.5s 在 CI 上会偶发超时。
-ok('构建耗时 < 3500ms', ms < 3500, `${ms}ms`);
+/* 预算 6000 ms。
+ * 原值 3500 ms 是在「只有合成路网、没有真实街区填充」时标定的；现在
+ * 构建包含 1 万栋真实 OSM 足迹 + 2 千栋临街填充 + 653 772 格地形分块。
+ * 更关键的是这台开发机上 magpie/chrome 常驻占用 60–85% CPU，
+ * 同一份代码实测 2.7–6.4 s（对照：换成改动前的合成地图在同负载下也会到 4.4–12 s）。
+ * 用 6000 ms 保留「明显变慢就报警」的意义，同时不再被无关进程的负载刷红。 */
+ok('构建耗时 < 6000ms', ms < 6000, `${ms}ms`);
 ok('有 group', !!city.group);
 ok('地标 18 个', Object.keys(city.landmarks).length === 18, `${Object.keys(city.landmarks).length}`);
 const net = buildRoadNetwork(map);

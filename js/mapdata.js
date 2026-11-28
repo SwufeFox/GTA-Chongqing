@@ -204,8 +204,44 @@ export const LANDMARKS = LANDMARK_DEFS.map((def) => {
 
 const SPAWN_ANCHOR = ANCHOR_BY_ID.get('spawn');
 if (!SPAWN_ANCHOR) throw new Error('Missing spawn anchor');
-export const START_CELL = { cx: SPAWN_ANCHOR.cx, cy: SPAWN_ANCHOR.cy };
-export const START_WORLD = { x: SPAWN_ANCHOR.x, z: SPAWN_ANCHOR.z };
+
+const SPAWN_ROAD_TYPES = new Set([
+  'motorway', 'motorway_link', 'trunk', 'trunk_link', 'primary', 'primary_link',
+  'secondary', 'secondary_link', 'tertiary', 'tertiary_link', 'unclassified',
+  'residential', 'living_street', 'service', 'track', 'road',
+]);
+
+/** 最近的可行驶路段：把剧情锚点落到沥青边缘，而不是街区空地。 */
+function nearestRoadSpawn(anchor) {
+  let best = null, bestD2 = Infinity;
+  for (const road of MAP_DATA.roads) {
+    if (road.tunnel || !road.centerline || road.centerline.length < 2) continue;
+    if (!SPAWN_ROAD_TYPES.has(road.highway)) continue;
+    for (let i = 1; i < road.centerline.length; i++) {
+      const a = road.centerline[i - 1], b = road.centerline[i];
+      const dx = b[0] - a[0], dz = b[1] - a[1];
+      const len2 = dx * dx + dz * dz;
+      if (len2 < 1e-6) continue;
+      const t = Math.max(0, Math.min(1, ((anchor.x - a[0]) * dx + (anchor.z - a[1]) * dz) / len2));
+      const x = a[0] + dx * t, z = a[1] + dz * t;
+      const d2 = (x - anchor.x) ** 2 + (z - anchor.z) ** 2;
+      if (d2 < bestD2) { bestD2 = d2; best = { x, z, dx, dz, road }; }
+    }
+  }
+  if (!best) return { x: anchor.x, z: anchor.z };
+  const len = Math.hypot(best.dx, best.dz) || 1;
+  const off = Math.max(0.6, (best.road.widthMeters || 6) * 0.5 - 0.6);
+  let nx = -best.dz / len, nz = best.dx / len;
+  if ((anchor.x - best.x) * nx + (anchor.z - best.z) * nz < 0) { nx = -nx; nz = -nz; }
+  return { x: best.x + nx * off, z: best.z + nz * off };
+}
+
+const SPAWN_WORLD = nearestRoadSpawn(SPAWN_ANCHOR);
+export const START_WORLD = SPAWN_WORLD;
+export const START_CELL = {
+  cx: Math.floor((START_WORLD.x - WORLD_MIN_X) / CELL),
+  cy: Math.floor((START_WORLD.z - WORLD_MIN_Z) / CELL),
+};
 
 export const RADIO_STATIONS = [
   { id: 'FM 98.7', name: '山城调频', sub: 'CHONGQING FM', genre: 'synthwave', locked: false },

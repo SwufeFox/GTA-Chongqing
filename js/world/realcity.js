@@ -31,9 +31,15 @@ const WALK_LIFT_LOCAL = WALK_LIFT;
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 const lerp = (a, b, t) => a + (b - a) * t;
 
+const LINEAR_COLORS = new Map();
 function hexToLinear(hex) {
-  const c = new THREE.Color(hex);
-  return [c.r, c.g, c.b];
+  let c = LINEAR_COLORS.get(hex);
+  if (!c) {
+    const color = new THREE.Color(hex);
+    c = [color.r, color.g, color.b];
+    LINEAR_COLORS.set(hex, c);
+  }
+  return c;
 }
 
 function chunkIndex(cx, cy) {
@@ -340,6 +346,7 @@ export function buildRealCity(scene, map, opts = {}) {
 
   /* ---------------- 水系（整张合并网格） ---------------- */
   const waterBuilder = new GeoBuilder();
+  const waterColor = hexToLinear('#1d3d5c');
   for (const feature of map.water) {
     for (const polygon of feature.polygons || []) {
       const ring = polygon.outer;
@@ -347,10 +354,9 @@ export function buildRealCity(scene, map, opts = {}) {
       const contour = ring.slice(0, -1).map(([x, z]) => new THREE.Vector2(x, -z));
       let faces = [];
       try { faces = THREE.ShapeUtils.triangulateShape(contour, []); } catch { faces = []; }
-      const color = hexToLinear('#1d3d5c');
       const base = waterBuilder.count;
       for (const p of contour) {
-        waterBuilder.vertex(p.x, 0.12, -p.y, 0, 1, 0, p.x * 0.01, p.y * 0.01, color);
+        waterBuilder.vertex(p.x, 0.12, -p.y, 0, 1, 0, p.x * 0.01, p.y * 0.01, waterColor);
       }
       for (const face of faces) waterBuilder.triangle(base + face[0], base + face[2], base + face[1]);
     }
@@ -415,6 +421,10 @@ export function buildRealCity(scene, map, opts = {}) {
   /* ---------------- 块几何 ---------------- */
   const chunkMaterials = { ground: matGround, road: matRoad, building: matBuilding, prop: matProp };
 
+  const urbanLinear = hexToLinear('#6a6f75');
+  const greenLinear = hexToLinear('#4f6f4a');
+  const tintCache = new Map();
+
   function addTerrainChunk(builder, cx0, cy0, cx1, cy1) {
     const nx = CHUNK_CELLS * TERRAIN_SUBDIV + 1;
     const nz = CHUNK_CELLS * TERRAIN_SUBDIV + 1;
@@ -446,14 +456,19 @@ export function buildRealCity(scene, map, opts = {}) {
         const d = districtOf(map.dist, cellX, cellY);
         const h = heights[j * nx + i];
         let color;
-        if (map.green[cellY * MAP_W + cellX]) color = hexToLinear('#4f6f4a');
+        if (map.green[cellY * MAP_W + cellX]) color = greenLinear;
         else {
-          const urban = hexToLinear('#6a6f75');
-          const tint = d ? hexToLinear(d.fill) : hexToLinear('#4a5058');
-          color = urban.map((c, k) => c * 0.82 + tint[k] * 0.18);
+          color = tintCache.get(d);
+          if (!color) {
+            const tint = d ? hexToLinear(d.fill) : hexToLinear('#4a5058');
+            color = [urbanLinear[0] * 0.82 + tint[0] * 0.18,
+              urbanLinear[1] * 0.82 + tint[1] * 0.18,
+              urbanLinear[2] * 0.82 + tint[2] * 0.18];
+            tintCache.set(d, color);
+          }
         }
         const shade = clamp(0.82 + h / 1200, 0.78, 1.18);
-        color = color.map((c) => c * shade);
+        color = [color[0] * shade, color[1] * shade, color[2] * shade];
         ids[j * nx + i] = builder.vertex(x, h, z, nxv / len, 1 / len, nzv / len,
           x * 0.02, z * 0.02, color);
       }
@@ -462,13 +477,12 @@ export function buildRealCity(scene, map, opts = {}) {
       for (let i = 0; i < nx - 1; i++) {
         const a = ids[j * nx + i], b = ids[j * nx + i + 1];
         const c = ids[(j + 1) * nx + i], d = ids[(j + 1) * nx + i + 1];
-        builder.quad(a, c, d, b);
+        // 对角线必须是 a–d：terrainHeightAt 也按 (a,c,b)/(b,c,d) 切分，
+        // 换一条对角线会让渲染坡面比查询高度高出几十厘米，沥青直接被地形盖住。
+        builder.triangle(a, c, b);
+        builder.triangle(b, c, d);
       }
     }
-  }
-
-  function roadY(x, z, road) {
-    return terrainHeightAt(x, z) + ROAD_LIFT + (road.bridge ? 0.06 : 0);
   }
 
   function addRoadRibbon(builder, a, b, width, colorHex, lift, road) {
@@ -501,6 +515,58 @@ export function buildRealCity(scene, map, opts = {}) {
     }
   }
 
+  function addSidewalkRibbons(builder, a, b, roadWidth, walkWidth, colorHex, road) {
+    const dx = b[0] - a[0], dz = b[1] - a[1];
+    const len = Math.hypot(dx, dz);
+    if (len < 0.5) return;
+    const nx = -dz / len, nz = dx / len;
+    const inner = roadWidth / 2, outer = inner + walkWidth;
+    const color = hexToLinear(colorHex);
+    const curb = hexToLinear('#b9bcc0');
+    for (const side of [1, -1]) {
+      const ax = a[0] + nx * inner * side, az = a[1] + nz * inner * side;
+      const bx = b[0] + nx * inner * side, bz = b[1] + nz * inner * side;
+      const ox = a[0] + nx * outer * side, oz = a[1] + nz * outer * side;
+      const px = b[0] + nx * outer * side, pz = b[1] + nz * outer * side;
+      const ay = terrainHeightAt(a[0], a[1]) + WALK_LIFT_LOCAL;
+      const by = terrainHeightAt(b[0], b[1]) + WALK_LIFT_LOCAL;
+      const base = builder.count;
+      builder.vertex(ax, ay, az, 0, 1, 0, 0, 0, color);
+      builder.vertex(ox, ay, oz, 0, 1, 0, 0, 1, color);
+      builder.vertex(px, by, pz, 0, 1, 0, 1, 1, color);
+      builder.vertex(bx, by, bz, 0, 1, 0, 1, 0, color);
+      if (side > 0) builder.quad(base, base + 1, base + 2, base + 3);
+      else builder.quad(base, base + 3, base + 2, base + 1);
+      // 路缘石：从沥青面抬到人行道面，正面朝车道。
+      const r0 = builder.count;
+      const roadAy = terrainHeightAt(a[0], a[1]) + ROAD_LIFT;
+      const roadBy = terrainHeightAt(b[0], b[1]) + ROAD_LIFT;
+      builder.vertex(ax, roadAy, az, -nx * side, 0, -nz * side, 0, 0, curb);
+      builder.vertex(bx, roadBy, bz, -nx * side, 0, -nz * side, 1, 0, curb);
+      builder.vertex(bx, by, bz, -nx * side, 0, -nz * side, 1, 1, curb);
+      builder.vertex(ax, ay, az, -nx * side, 0, -nz * side, 0, 1, curb);
+      builder.quad(r0, r0 + 1, r0 + 2, r0 + 3);
+    }
+  }
+
+  function addCenterLine(builder, a, b, road) {
+    if (road.bridge || road.tunnel || road.highway === 'service' || road.highway === 'footway') return;
+    const dx = b[0] - a[0], dz = b[1] - a[1];
+    const len = Math.hypot(dx, dz);
+    if (len < 12) return;
+    const nx = -dz / len, nz = dx / len;
+    const half = 0.09;
+    const color = hexToLinear('#e8d28a');
+    const ay = terrainHeightAt(a[0], a[1]) + ROAD_LIFT + 0.035;
+    const by = terrainHeightAt(b[0], b[1]) + ROAD_LIFT + 0.035;
+    const p = builder.count;
+    builder.vertex(a[0] + nx * half, ay, a[1] + nz * half, 0, 1, 0, 0, 0, color);
+    builder.vertex(a[0] - nx * half, ay, a[1] - nz * half, 0, 1, 0, 0, 1, color);
+    builder.vertex(b[0] - nx * half, by, b[1] - nz * half, 0, 1, 0, 1, 1, color);
+    builder.vertex(b[0] + nx * half, by, b[1] + nz * half, 0, 1, 0, 1, 0, color);
+    builder.quad(p, p + 3, p + 2, p + 1);
+  }
+
   function addRetainingWall(builder, a, b, width, road) {
     if (road.bridge || road.tunnel || road.highway === 'footway' || road.highway === 'steps') return;
     const dx = b[0] - a[0], dz = b[1] - a[1];
@@ -515,16 +581,29 @@ export function buildRealCity(scene, map, opts = {}) {
       const rA = terrainHeightAt(a[0], a[1]) + ROAD_LIFT;
       const rB = terrainHeightAt(b[0], b[1]) + ROAD_LIFT;
       const lowA = Math.min(gA, rA), lowB = Math.min(gB, rB);
-      const highA = Math.max(gA, rA), highB = Math.max(gB, rB);
-      if (highA - lowA < 6 && highB - lowB < 6) continue;
-      const col = hexToLinear('#55565e');
+      const rawHighA = Math.max(gA, rA), rawHighB = Math.max(gB, rB);
+      if (rawHighA - lowA < 6 && rawHighB - lowB < 6) continue;
+      // 每级挡土面最多 8 m；更高的切坡交给多级台地，避免出现几十米高的黑色三角墙。
+      const highA = Math.min(rawHighA, lowA + 8);
+      const highB = Math.min(rawHighB, lowB + 8);
+      const col = hexToLinear('#d0d2d6');
       const p = builder.count;
       builder.vertex(ax, lowA, az, -nx * side, 0, -nz * side, 0, 0, col);
       builder.vertex(bx, lowB, bz, -nx * side, 0, -nz * side, 1, 0, col);
       builder.vertex(bx, highB, bz, -nx * side, 0, -nz * side, 1, 1, col);
       builder.vertex(ax, highA, az, -nx * side, 0, -nz * side, 0, 1, col);
       builder.quad(p, p + 1, p + 2, p + 3);
-      builder.quad(p + 3, p + 2, p + 1, p);
+      // 压顶：一条横挑到坡侧的浅色带，让挡土墙有厚度。
+      const capW = 0.9 * side;
+      const c0 = builder.count;
+      const capCol = hexToLinear('#e2e4e8');
+      builder.vertex(ax, highA, az, 0, 1, 0, 0, 0, capCol);
+      builder.vertex(bx, highB, bz, 0, 1, 0, 1, 0, capCol);
+      builder.vertex(bx + nx * capW, highB, bz + nz * capW, 0, 1, 0, 1, 1, capCol);
+      builder.vertex(ax + nx * capW, highA, az + nz * capW, 0, 1, 0, 0, 1, capCol);
+      const capCrossY = (bx - ax) * (az + nz * capW - az) - (bz - az) * (ax + nx * capW - ax);
+      if (capCrossY > 0) builder.quad(c0, c0 + 3, c0 + 2, c0 + 1);
+      else builder.quad(c0, c0 + 1, c0 + 2, c0 + 3);
     }
   }
 
@@ -538,8 +617,52 @@ export function buildRealCity(scene, map, opts = {}) {
     return area > 0 ? ring.slice().reverse() : ring;
   }
 
-  function addBuilding(builder, building) {
-    const ring = ensureOuterRing(building.outline);
+  function addPerimeterBand(builder, ring, y0, y1, offset, hex) {
+    if (!(y1 > y0)) return;
+    const color = hexToLinear(hex);
+    for (let i = 1; i < ring.length; i++) {
+      const [ax, az] = ring[i - 1], [bx, bz] = ring[i];
+      const dx = bx - ax, dz = bz - az;
+      const len = Math.hypot(dx, dz);
+      if (len < 0.3) continue;
+      const nx = -dz / len, nz = dx / len;
+      const p = builder.count;
+      builder.vertex(ax + nx * offset, y0, az + nz * offset, nx, 0, nz, 0, 0, color);
+      builder.vertex(bx + nx * offset, y0, bz + nz * offset, nx, 0, nz, 1, 0, color);
+      builder.vertex(bx + nx * offset, y1, bz + nz * offset, nx, 0, nz, 1, 1, color);
+      builder.vertex(ax + nx * offset, y1, az + nz * offset, nx, 0, nz, 0, 1, color);
+      builder.quad(p, p + 1, p + 2, p + 3);
+    }
+  }
+
+  function ringArea(ring) {
+    let area = 0;
+    for (let i = 1; i < ring.length; i++) {
+      area += ring[i - 1][0] * ring[i][1] - ring[i][0] * ring[i - 1][1];
+    }
+    return Math.abs(area) / 2;
+  }
+
+  /** 去掉重复点；拒绝点数不足或面积接近零的退化足迹。 */
+  function cleanRing(ring) {
+    const out = [];
+    for (const [x, z] of ring) {
+      if (!Number.isFinite(x) || !Number.isFinite(z)) return null;
+      const last = out[out.length - 1];
+      if (last && Math.hypot(x - last[0], z - last[1]) < 0.25) continue;
+      out.push([x, z]);
+    }
+    if (out.length < 4) return null;
+    const first = out[0], last = out[out.length - 1];
+    if (Math.hypot(first[0] - last[0], first[1] - last[1]) < 0.25) out.pop();
+    if (out.length < 3) return null;
+    return ringArea(out) < 4 ? null : out;
+  }
+
+  function addBuilding(buildingBuilder, propBuilder, building) {
+    const cleaned = cleanRing(building.outline);
+    if (!cleaned) return;
+    const ring = ensureOuterRing(cleaned);
     if (!ring || ring.length < 4) return;
     let minY = Infinity;
     let maxY = -Infinity;
@@ -549,9 +672,15 @@ export function buildRealCity(scene, map, opts = {}) {
       maxY = Math.max(maxY, y);
     }
     const base = maxY;
-    const height = building.heightMeters;
-    const tall = (building.heightMeters || 0) > 60;
-    const color = hexToLinear(tall ? '#c8dce8' : '#e0ddd6');
+    const footprintArea = ringArea(ring);
+    const height = Math.max(Number(building.heightMeters) || 6, footprintArea > 300 ? 10 : 6);
+    const tall = height > 60;
+    let idHash = 2166136261;
+    for (const ch of String(building.id)) idHash = Math.imul(idHash ^ ch.charCodeAt(0), 16777619) >>> 0;
+    const palette = tall
+      ? ['#c8dce8', '#b8ccd8', '#d0dce4']
+      : ['#e0ddd6', '#d6c8b8', '#c8c8c4', '#b9c4cc', '#d8c8c0'];
+    const color = hexToLinear(palette[idHash % palette.length]);
     const wallColor = color.map((c) => c * (0.86 + (Number(building.levels) % 5) * 0.03));
     const wallLow = wallColor.map((c) => c * 0.72);
     let uv = 0;
@@ -563,38 +692,52 @@ export function buildRealCity(scene, map, opts = {}) {
       const nx = -dz / len, nz = dx / len;
       const y0 = base;
       const y1 = base + height;
-      const b = builder.count;
-      builder.vertex(ax, y0, az, nx, 0, nz, uv / 12.8, 0, wallLow);
-      builder.vertex(bx, y0, bz, nx, 0, nz, (uv + len) / 12.8, 0, wallLow);
-      builder.vertex(bx, y1, bz, nx, 0, nz, (uv + len) / 12.8, height / 12.8, wallColor);
-      builder.vertex(ax, y1, az, nx, 0, nz, uv / 12.8, height / 12.8, wallColor);
-      builder.quad(b, b + 1, b + 2, b + 3);
+      const b = buildingBuilder.count;
+      buildingBuilder.vertex(ax, y0, az, nx, 0, nz, uv / 12.8, 0, wallLow);
+      buildingBuilder.vertex(bx, y0, bz, nx, 0, nz, (uv + len) / 12.8, 0, wallLow);
+      buildingBuilder.vertex(bx, y1, bz, nx, 0, nz, (uv + len) / 12.8, height / 12.8, wallColor);
+      buildingBuilder.vertex(ax, y1, az, nx, 0, nz, uv / 12.8, height / 12.8, wallColor);
+      buildingBuilder.quad(b, b + 1, b + 2, b + 3);
       uv += len;
     }
-    const roofColor = hexToLinear('#4b4f57');
-    const contour = ring.slice(0, -1).map(([x, z]) => new THREE.Vector2(x, -z));
+    // 底层商铺带 / 屋顶女儿墙：把立面与屋顶收成有厚度的体块。
+    if (height > 5.5) {
+      addPerimeterBand(propBuilder, ring, base + 0.04, base + Math.min(3.2, height * 0.45), 0.07, '#6a6e76');
+    }
+    addPerimeterBand(propBuilder, ring, base + height - 0.05, base + height + 0.55, 0.12, '#a8acb2');
+    // 屋顶进 prop 缓冲：不采立面窗格贴图，避免出现「棕色浮板」。
+    const roofColor = hexToLinear('#8e9298');
+    const contour = ring.map(([x, z]) => new THREE.Vector2(x, -z));
     let faces = [];
     try { faces = THREE.ShapeUtils.triangulateShape(contour, []); } catch { faces = []; }
-    const rb = builder.count;
-    for (const p of contour) builder.vertex(p.x, base + height, -p.y, 0, 1, 0, 0, 0, roofColor);
+    const rb = propBuilder.count;
+    for (const p of contour) propBuilder.vertex(p.x, base + height, -p.y, 0, 1, 0, 0, 0, roofColor);
+    const maxFace = Math.max(4, footprintArea * 1.6);
     for (const face of faces) {
       const ia = rb + face[0], ib = rb + face[1], ic = rb + face[2];
-      const ax = builder.pos[ia * 3], az = builder.pos[ia * 3 + 2];
-      const bx = builder.pos[ib * 3], bz = builder.pos[ib * 3 + 2];
-      const cx = builder.pos[ic * 3], cz = builder.pos[ic * 3 + 2];
+      const ax = propBuilder.pos[ia * 3], az = propBuilder.pos[ia * 3 + 2];
+      const bx = propBuilder.pos[ib * 3], bz = propBuilder.pos[ib * 3 + 2];
+      const cx = propBuilder.pos[ic * 3], cz = propBuilder.pos[ic * 3 + 2];
+      const faceArea = Math.abs((bx - ax) * (cz - az) - (bz - az) * (cx - ax)) / 2;
+      if (faceArea > maxFace) continue;
       const crossY = (bx - ax) * (cz - az) - (bz - az) * (cx - ax);
-      if (crossY < 0) builder.triangle(ia, ic, ib);
-      else builder.triangle(ia, ib, ic);
+      if (crossY > 0) propBuilder.triangle(ia, ic, ib);
+      else propBuilder.triangle(ia, ib, ic);
     }
-    // 基座填补坡地缺口
+    // 基座填补坡地缺口（同样不进立面贴图）。细长 / 分叉足迹的包围盒可能盖住整条街，
+    // 只给「包围盒不比足迹大太多」的紧凑体块补基座。
     if (base - minY > 0.4) {
       let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
       for (const [x, z] of ring) {
         minX = Math.min(minX, x); maxX = Math.max(maxX, x);
         minZ = Math.min(minZ, z); maxZ = Math.max(maxZ, z);
       }
-      addBox(builder, (minX + maxX) / 2, minY, (minZ + maxZ) / 2,
-        Math.max(0.5, maxX - minX), base - minY, Math.max(0.5, maxZ - minZ), '#5a5c60');
+      const bboxW = Math.max(0.5, maxX - minX);
+      const bboxD = Math.max(0.5, maxZ - minZ);
+      if (bboxW * bboxD <= Math.max(1, footprintArea) * 4) {
+        addBox(propBuilder, (minX + maxX) / 2, minY, (minZ + maxZ) / 2,
+          bboxW, base - minY, bboxD, '#9a9da2');
+      }
     }
   }
 
@@ -636,21 +779,23 @@ export function buildRealCity(scene, map, opts = {}) {
     const roads = roadsByChunk.get(key) || [];
     for (const { road, a, b } of roads) {
       const width = Math.max(2.2, road.widthMeters);
-      const walk = width + 7.0;
-      addRoadRibbon(builders.road, a, b, walk, '#6e7175', WALK_LIFT_LOCAL, road);
-      addRoadRibbon(builders.road, a, b, width, road.bridge ? '#3b4048' : '#30343b', ROAD_LIFT, road);
-      addRetainingWall(builders.prop, a, b, width, road);
-      if (road.highway === 'primary' || road.highway === 'secondary' || road.highway === 'trunk' || road.highway === 'motorway') {
-        const mx = (a[0] + b[0]) / 2, mz = (a[1] + b[1]) / 2;
-        const y = roadY(mx, mz, road) + 0.03;
-        const dx = b[0] - a[0], dz = b[1] - a[1];
-        const len = Math.hypot(dx, dz) || 1;
-        const nx = -dz / len, nz = dx / len;
-        addBox(builders.road, mx, y, mz, 0.22, 0.02, len, '#b9a45a');
+      const hasWalk = !['footway', 'steps', 'path', 'cycleway', 'pedestrian', 'corridor', 'elevator', 'ladder', 'track', 'service'].includes(road.highway);
+      // 一条 OSM 线段可能长过几百米：按 24 m 折点切开，路面/人行道才能贴住分级后的地形，
+      // 否则单块四边形会用两端高程插值，在坡上翘成浮板。
+      const segLen = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      const steps = road.bridge || road.tunnel ? 1 : Math.max(1, Math.ceil(segLen / 24));
+      for (let k = 0; k < steps; k++) {
+        const t0 = k / steps, t1 = (k + 1) / steps;
+        const pa = [a[0] + (b[0] - a[0]) * t0, a[1] + (b[1] - a[1]) * t0];
+        const pb = [a[0] + (b[0] - a[0]) * t1, a[1] + (b[1] - a[1]) * t1];
+        if (hasWalk) addSidewalkRibbons(builders.road, pa, pb, width, 3.2, '#8d9094', road);
+        addRoadRibbon(builders.road, pa, pb, width, road.bridge ? '#b0b4b8' : '#c8c8c8', ROAD_LIFT, road);
+        addCenterLine(builders.prop, pa, pb, road);
+        addRetainingWall(builders.prop, pa, pb, width, road);
       }
     }
     for (const building of buildingsByChunk.get(key) || []) {
-      addBuilding(builders.building, building);
+      addBuilding(builders.building, builders.prop, building);
       // roof builder is covered by building builder's roof triangles; keep separate empty
     }
     addTreesAndLamps(builders.prop, cx0, cy0, cx1, cy1);
@@ -766,7 +911,7 @@ export function buildRealCity(scene, map, opts = {}) {
     const day = clamp((k.sun - 1.2) / 1.1, 0, 1);
     const angle = ((time - 6) / 24) * Math.PI * 2;
     _sunDir.set(Math.cos(angle), Math.max(-0.2, Math.sin(angle)), 0.35).normalize();
-    sun.position.set(_sunDir.x * 260, _sunDir.y * 260, _sunDir.z * 260);
+    sun.position.set(shadowFocus.x + _sunDir.x * 260, _sunDir.y * 260, shadowFocus.z + _sunDir.z * 260);
     sun.intensity = k.sun * (1 - blackout * 0.9);
     sun.color.set(sky.sun);
     matBuilding.emissiveIntensity = Math.min(k.neon, 0.55) * 0.55 * (1 - blackout);
@@ -793,7 +938,9 @@ export function buildRealCity(scene, map, opts = {}) {
   }
 
   /* ---------------- 初始化 ---------------- */
+  sun.target.position.set(playerPos.x, 0, playerPos.z);
   applyDaylight(curTime);
+  sun.shadow.needsUpdate = true;
   refreshChunks(true);
 
   function update(dt, timeOfDay) {

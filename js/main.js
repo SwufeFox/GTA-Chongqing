@@ -581,7 +581,7 @@ function buildWorld() {
     }
     return true;
   };
-  let px = startRoad.x + 8.5, pz = startRoad.z + 3.0;
+  let px = startRoad.x, pz = startRoad.z;
   if (!clear(px, pz, 1.4)) {
     outer:
     for (let r = 2; r <= 24; r += 2) {

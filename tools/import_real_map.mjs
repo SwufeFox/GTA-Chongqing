@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import { sculptTerrain } from './terrain-sculpt.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const INPUT_DIR = join(ROOT, 'data/geodata');
@@ -818,6 +819,23 @@ for (const i of shortBridgeCells) {
 }
 assertFiniteHeights('causeway');
 
+/* ------------------------------------------------------------
+   山城地形雕刻（见 tools/terrain-sculpt.mjs）
+   SRTM 只给「圆缓山包」，重庆的可读性来自江岸崖壁 / 台地 / 梯坎 / 陡脊。
+   在道路分级之前做，这样随后那一步会把道路格重新抹平到两侧地面。
+   ------------------------------------------------------------ */
+const sculptStats = sculptTerrain({
+  heights,
+  cells,
+  road,
+  width,
+  height,
+  cell: CELL,
+  seed: 0x5c1b7f,
+  districtIdOf: (i) => (district[i] >= 0 ? districts[district[i]].id : null),
+});
+assertFiniteHeights('sculpt');
+
 const bridgeCells = [];
 for (let i = 0; i < count; i++) if (cells[i] === 2) bridgeCells.push(i);
 const bridgeAbutment = new Uint8Array(count);
@@ -909,7 +927,7 @@ for (let pass = 0; pass < 300; pass++) {
 assertFiniteHeights('bridge deck');
 
 let gradePasses = 0;
-for (; gradePasses < 1200; gradePasses++) {
+for (; gradePasses < 2600; gradePasses++) {
   let changed = 0;
   for (let i = 0; i < count; i++) {
     if (!road[i] || cells[i] !== 1 || roadBridge[i] || roadTunnel[i] || roadLayer[i] === 127) continue;
@@ -1302,7 +1320,7 @@ const moduleText = [
   `  raster: { cells: U8('${b64(cells)}'), road: U8('${b64(road)}'), green: U8('${b64(green)}'), district: I16('${b64(district)}'), roadLayer: I8('${b64(roadLayer)}'), roadBridge: U8('${b64(roadBridge)}'), roadTunnel: U8('${b64(roadTunnel)}') },`,
   '  districts, roads, buildings, water, landcover, pois,',
   `  storyAnchors: ${JSON.stringify(storyAnchors)},`,
-  `  roadStats: ${JSON.stringify({ ...roadStats, gradePasses, gradeExceptions, bridgeGradeMax, abutmentGradeMax, bridgeGradeExceptions })},`,
+  `  roadStats: ${JSON.stringify({ ...roadStats, gradePasses, gradeExceptions, bridgeGradeMax, abutmentGradeMax, bridgeGradeExceptions, sculpt: sculptStats })},`,
   `  diagnostics: ${JSON.stringify({ rawElevationMinMeters: rawMin, rawElevationMaxMeters: rawMax, elevationMinMeters: heightsMin, elevationMaxMeters: heightsMax, utmControlEastingMeters: control.easting, utmControlNorthingMeters: control.northing })},`,
   '};',
   '',
@@ -1313,5 +1331,6 @@ console.log(`Wrote ${OUTPUT}`);
 console.log(`Grid ${width}x${height} (${count} cells), bounds ${minE},${minN}..${maxE},${maxN} m`);
 console.log(`OSM features: ${roads.length} roads, ${buildings.length} buildings, ${water.length} water, ${landcover.length} landcover, ${districts.length} districts, ${pois.length} POIs`);
 console.log(`Road raster: ${roadStats.cells} cells, ${roadStats.components} components; grade passes ${gradePasses}; exceptions ${gradeExceptions.length}`);
+console.log(`Terrain sculpt: cliffs ${sculptStats.cliffs}, terraces ${sculptStats.terraces}, benches ${sculptStats.benches}, ridges ${sculptStats.ridges}`);
 console.log(`Story anchors: ${storyAnchors.length}; SRTM voids filled ${voidCount}; datum ${datumMeters.toFixed(2)} m`);
 console.log(`UTM origin: ${control.easting.toFixed(3)} E, ${control.northing.toFixed(3)} N; output SHA-256 ${sha256(Buffer.from(moduleText))}`);

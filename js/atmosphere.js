@@ -468,7 +468,11 @@ export function updateAtmosphere(dt, timeOfDay) {
     const ud = fogObj.userData || (fogObj.userData = {});
     if (fogObj.density !== ud.writtenDensity) ud.baseDensity = fogObj.density;
     const base = ud.baseDensity;
-    const altFactor = Math.max(0.4, 1 - (p.y / 150) * 0.6);
+    /* 「雾都」的正确读法是：江谷浓、山脊清。
+       原来的 altFactor 在 150 m 就到 0.4 的下限，200–500 m 的山脊与江面同浓度，
+       从江边看过去是一堵白墙（山城没有轮廓）。改成按指数衰减到更高海拔：
+       0 m → 1.0，150 m → 0.62，300 m → 0.38，480 m → 0.22。 */
+    const altFactor = Math.min(1, Math.max(0.18, Math.exp(-Math.max(0, p.y) / 260)));
     fogObj.density = base * (0.55 + density * 0.8) * altFactor * wet;
     ud.writtenDensity = fogObj.density;
   }
@@ -490,9 +494,12 @@ export function updateAtmosphere(dt, timeOfDay) {
 
     if (fogCol) layer.mat.color.lerp(fogCol, Math.min(1, dt * 2));
 
+    /* 玩家在高处时，雾层方片会正好铺满整个视野变成一道白墙。
+       除「层与玩家同高」的近距离淡出外，再按绝对海拔衰减：
+       爬到 150 m 以上时江面雾只留象征性的薄纱，山脊才看得见。 */
     const near = layerNearFactor(layer.level - p.y);
-    const altThin = Math.max(0.25, 1 - (p.y / 150) * 0.75);
-    layer.mat.opacity = density * layer.weight * near * 0.12 * altThin * wet;
+    const altThin = Math.exp(-Math.max(0, p.y - layer.level) / 120);
+    layer.mat.opacity = density * layer.weight * near * 0.12 * (0.25 + altThin * 0.75) * wet;
   }
 
   updateClouds(dt, h);

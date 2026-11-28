@@ -562,8 +562,11 @@ function poseTest() {
 
   /* 扫全图所有道路格（两个朝向），按「四角展开」和「纯横/纯纵坡」分类取点 */
   const cands = [];
-  for (let cy = 1; cy < MAP_H - 1; cy++) {
-    for (let cx = 1; cx < MAP_W - 1; cx++) {
+  /* 只扫地图内侧：最外一圈是地图边界，那里的坡面是裁切边缘，
+     不代表任何实际街道（实测被选中的 (58,1) 就在北边缘 z=-20 km）。 */
+  const EDGE = 4;
+  for (let cy = EDGE; cy < MAP_H - EDGE; cy++) {
+    for (let cx = EDGE; cx < MAP_W - EDGE; cx++) {
       if (G.map.road[cy * MAP_W + cx] !== 1) continue;
       const x = (cx + 0.5) * CELL + WORLD_MIN_X;
       const z = (cy + 0.5) * CELL + WORLD_MIN_Z;

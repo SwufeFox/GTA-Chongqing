@@ -19,12 +19,17 @@ import { G, terrainHeightAt as terrainHeightAtRaw } from '../state.js';
 
 /* 构建期的地面高程缓存：同一 30 m 格内重复查询在街区几何里非常密集
    （每栋楼的墙脚、每段路面、每个路灯都要问几次），
-   纯函数结果按 (cx, cz) 缓存可以省掉 60% 以上的 cornerH 调用。
-   只在 buildRealCity 期间有效，落成网格后清空。 */
-const _hCell = new Map();
+   纯函数结果按 3 m 格缓存可以省掉大部分 cornerH 调用。
+   缓存按地图对象失效——重新导入地图后高度全变了，旧的键值会返回过期高程。 */
+let _hCell = new Map();
+let _hCellSource = null;
 const H_SNAP = 1 / 3;          // 3 m 对齐：街面/墙脚级精度的重复查询足够命中
 function terrainHeightAt(x, z) {
   if (!Number.isFinite(x) || !Number.isFinite(z)) return 0;
+  if (_hCellSource !== G.map) {
+    _hCell = new Map();
+    _hCellSource = G.map;
+  }
   const sx = Math.round(x * H_SNAP);
   const sz = Math.round(z * H_SNAP);
   const key = sx * 1000003 + sz;
@@ -193,14 +198,34 @@ function canvasTexture(kind) {
       ctx.beginPath(); ctx.moveTo(0, i); ctx.lineTo(128, i); ctx.stroke();
     }
   } else if (kind === 'ground') {
-    // 只做颗粒噪声，不画格子：这张图同时铺满整片地形，网格会变成一眼可见的
-    // 广场地砖（人行道另有 sidewalk 贴图与更亮的顶点色区分）。
+    /* 地形贴图：只有颗粒时，整片山城在正午光下读成一张均匀的灰纸。
+       这里叠三层可平铺的细节：
+         · 细砂砾（高频）
+         · 土色斑块（低频，打破均匀感）
+         · 低矮植被团块（暗绿，给坡面质感）
+       不用网格线：那是广场地砖，整片铺开会一眼看穿。 */
     ctx.fillStyle = '#7e8083';
     ctx.fillRect(0, 0, 128, 128);
-    for (let i = 0; i < 2600; i++) {
-      const g = 100 + Math.floor(Math.random() * 44);
-      ctx.fillStyle = `rgba(${g},${g + 1},${g + 3},0.5)`;
-      const s = 1 + Math.random() * 3;
+    for (let i = 0; i < 40; i++) {
+      const r = 6 + Math.random() * 16;
+      const g = 108 + Math.floor(Math.random() * 34);
+      ctx.fillStyle = `rgba(${g - 4},${g},${g - 8},0.30)`;
+      ctx.beginPath();
+      ctx.arc(Math.random() * 128, Math.random() * 128, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    for (let i = 0; i < 70; i++) {
+      const r = 2 + Math.random() * 5;
+      const g = 74 + Math.floor(Math.random() * 26);
+      ctx.fillStyle = `rgba(${g - 14},${g + 6},${g - 18},0.42)`;
+      ctx.beginPath();
+      ctx.arc(Math.random() * 128, Math.random() * 128, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    for (let i = 0; i < 3400; i++) {
+      const g = 96 + Math.floor(Math.random() * 56);
+      ctx.fillStyle = `rgba(${g},${g + 1},${g + 3},0.45)`;
+      const s = 1 + Math.random() * 2.2;
       ctx.fillRect(Math.random() * 128, Math.random() * 128, s, s);
     }
   } else {
@@ -320,6 +345,12 @@ export function buildRealCity(scene, map, opts = {}) {
   group.add(sun.target);
   const hemi = new THREE.HemisphereLight(0x9fc4e8, 0x4a463f, 1.0);
   group.add(hemi);
+  /* 江面/街面反射：一盏从下往上的弱冷光。重庆的背光立面之所以不是黑块，
+     很大程度靠这两条江的地面反光；没有它，朝北的墙与窗洞会一起沉进黑里。 */
+  const bounce = new THREE.DirectionalLight(0x9fb6cf, 0.3);
+  bounce.castShadow = false;
+  group.add(bounce);
+  group.add(bounce.target);
 
   if (!scene.fog || !scene.fog.isFogExp2) scene.fog = new THREE.FogExp2(0x1b2436, 0.0018);
   const fog = scene.fog;
@@ -546,7 +577,7 @@ export function buildRealCity(scene, map, opts = {}) {
           for (const side of [1, -1]) {
             // 临街一侧几乎不做抽稀：真实重庆的街墙是连续的，
             // 抽稀会留下整段空地，远处看就是「路网 + 草坪」。
-            if (rng() > Math.min(1, density * 1.45)) continue;
+            if (rng() > Math.min(1, density * 1.25)) continue;
             const depth = 12 + rng() * 8;
             const halfLen = 4.6 + rng() * 2.2;   // 约 9–14 m：与 11 m 间距配合，相邻体量相接成街墙
             const setback = roadEdge + depth / 2 + 0.5;
@@ -663,6 +694,11 @@ export function buildRealCity(scene, map, opts = {}) {
     }
   }
 
+  /* 只给真正「能走进去的绿」上色：公园 / 花园 / 草地 / 林地。
+     landuse:residential / commercial / industrial 也是 landcover，
+     但它们是街区而不是草坪，刷绿会让整片城区变成草地（滨江那条宽绿带就是这个来的）。 */
+  const GREEN_KINDS = /leisure:(park|garden|playground|nature_reserve)|landuse:(grass|meadow|forest|orchard|vineyard|cemetery|recreation_ground|village_green)/;
+
   const greenByChunk = new Map();
   for (const feature of map.landcover) {
     let sx = 0, sz = 0;
@@ -752,7 +788,8 @@ export function buildRealCity(scene, map, opts = {}) {
   const chunkMaterials = { ground: matGround, road: matRoad, building: matBuilding, prop: matProp };
 
   const urbanLinear = hexToLinear('#767b7e');
-  const greenLinear = hexToLinear('#5c6e4f');
+  /* 绿地色：压暗去饱和，避免正午下变成一条发光的荧光草皮。 */
+  const greenLinear = hexToLinear('#4e5c44');
   const riverBedLinear = hexToLinear('#1d3d5c');
   const tintCache = new Map();
 
@@ -805,7 +842,11 @@ export function buildRealCity(scene, map, opts = {}) {
         /* 高程分层：江谷冷、山腰暖、山顶偏雾。
            只有 ±10% 的明度抖动时，整片地形读起来是一张平板；
            按 0–300 m 分三段上色（体量参考：河口 0 m、台地 116 m、山顶 267 m）。 */
-        const tElev = clamp(h / 300, 0, 1);
+        // 坡度压暗：与太阳角度无关的「结构阴影」。
+        // 7° 的缓坡在正午几乎同亮度，按坡度给 0.72–1.0 的乘数后，
+        // 谷/脊/台地的分界立刻读得出来。
+        const slopeK = clamp(1 - Math.hypot(nxv, nzv) * 2.6, 0.72, 1.0);
+        const tElev = clamp(h / 260, 0, 1);
         let elevR, elevG, elevB;
         if (tElev < 0.35) {
           const k = tElev / 0.35;                 // 江谷：偏冷灰绿
@@ -825,7 +866,7 @@ export function buildRealCity(scene, map, opts = {}) {
         }
         // 必须新建数组：color 可能是 tintCache / hexToLinear 缓存的同一个对象，
         // 原地相乘会把缓存本身改掉，之后的格子全部继承第一次的高程色调。
-        color = [color[0] * elevR, color[1] * elevG, color[2] * elevB];
+        color = [color[0] * elevR * slopeK, color[1] * elevG * slopeK, color[2] * elevB * slopeK];
         ids[j * nx + i] = builder.vertex(x, h, z, nxv / len, 1 / len, nzv / len,
           x / 9, z / 9, color);
       }
@@ -1147,6 +1188,8 @@ export function buildRealCity(scene, map, opts = {}) {
     return simplified.length >= 3 && ringArea(simplified) >= 4 ? simplified : ring;
   }
 
+  const buildRejects = { clean: 0, ring: 0, ok: 0 };
+
   function addBuilding(buildingBuilder, propBuilder, building) {
     // 填充体量是我们自己生成的 5 点矩形：跳过清洗/抽稀/定向的完整流程。
     let ring;
@@ -1154,10 +1197,11 @@ export function buildRealCity(scene, map, opts = {}) {
       ring = building.outline;
     } else {
       const cleaned = cleanRing(building.outline);
-      if (!cleaned) return;
+      if (!cleaned) { buildRejects.clean++; return; }
       ring = ensureOuterRing(cleaned);
     }
-    if (!ring || ring.length < 4) return;
+    if (!ring || ring.length < 4) { buildRejects.ring++; return; }
+    buildRejects.ok++;
     let minY = Infinity;
     let maxY = -Infinity;
     for (const [x, z] of ring) {
@@ -1188,9 +1232,11 @@ export function buildRealCity(scene, map, opts = {}) {
     for (const ch of String(building.id)) idHash = Math.imul(idHash ^ ch.charCodeAt(0), 16777619) >>> 0;
     /* 立面贴图已是中性灰的反照率（均值 ≈126/130/128），顶点色只当乘数用。
        之前给的是 #e0ddd6 一类的暖米色，乘上贴图就成了棕色板楼。 */
+    /* 贴图是中性灰 albedo，顶点色当乘数；但纯白会让整片城市在远景雾里糊成一团。
+       保留 0.82–1.0 的明度带 + 轻微冷暖差异，楼群才有层次。 */
     const palette = tall
-      ? ['#f2f6fa', '#e8eef4', '#f6f8fb']
-      : ['#f4f2ee', '#efe7dc', '#eceae6', '#e4ebf0', '#f0e8e2'];
+      ? ['#d8e2ec', '#c9d6e2', '#e2e9f0', '#cfd9e0']
+      : ['#ded9d1', '#d2c7b8', '#d5d5d0', '#c6d1d9', '#e0d6ce', '#c9c4bc'];
     const color = hexToLinear(palette[idHash % palette.length]);
     const wallColor = color.map((c) => c * (0.86 + (Number(building.levels) % 5) * 0.03));
     const wallLow = wallColor.map((c) => c * 0.72);
@@ -1222,7 +1268,9 @@ export function buildRealCity(scene, map, opts = {}) {
     addPerimeterBand(propBuilder, ring, base + height - 0.05, base + height + 0.45, 0.08, '#7c7a76');
     // 屋顶进 prop 缓冲：不采立面窗格贴图，避免出现「棕色浮板」。
     const roofColor = hexToLinear('#5e6165');
-    const contour = ring.map(([x, z]) => new THREE.Vector2(x, -z));
+    // ring 是闭合环（末点 == 首点）：直接喂给 triangulateShape 会产生退化面，
+    // 被下面的最长边检查全部丢掉 —— 屋顶就整片消失，只剩四面墙。
+    const contour = ring.slice(0, -1).map(([x, z]) => new THREE.Vector2(x, -z));
     let faces = [];
     try { faces = THREE.ShapeUtils.triangulateShape(contour, []); } catch { faces = []; }
     const rb = propBuilder.count;
@@ -1255,7 +1303,7 @@ export function buildRealCity(scene, map, opts = {}) {
     const x0 = WORLD_MIN_X + cx0 * CELL, x1 = WORLD_MIN_X + (cx1 + 1) * CELL;
     const z0 = WORLD_MIN_Z + cy0 * CELL, z1 = WORLD_MIN_Z + (cy1 + 1) * CELL;
     for (const feature of map.landcover) {
-      if (!/park|garden|forest|grass|meadow|wood/.test(feature.kind)) continue;
+      if (!GREEN_KINDS.test(feature.kind)) continue;
       if (feature.outline[0][0] < x0 - 200 || feature.outline[0][0] > x1 + 200
         || feature.outline[0][1] < z0 - 200 || feature.outline[0][1] > z1 + 200) continue;
       let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
@@ -1432,12 +1480,27 @@ export function buildRealCity(scene, map, opts = {}) {
     fog.density = sky.fogD;
     hemi.color.set(sky.hemiSky);
     hemi.groundColor.set(sky.hemiGnd);
-    // 白天半球光 +18%（背光立面几乎只吃半球光），夜里按 amb 直接给足。
-    hemi.intensity = k.amb * (k.sun > 1.2 ? 1.18 : 1.0);
+    /* 白天半球光 +18%（背光立面几乎只吃半球光），夜里按 amb 直接给足。
+       重庆的峡谷里，背光立面靠天光与对岸反射还能看清窗洞；
+       只给 0.18 的半球光会让整面墙连同窗格一起变黑（近看是蜂窝）。 */
+    hemi.intensity = k.amb * (k.sun > 1.2 ? 1.55 : 1.0);
+    // 峡谷补光：从地面方向打一盏极弱的冷色，模拟江面与街面的反射
+    bounce.intensity = k.sun > 1.2 ? 0.42 : 0.15;
     const day = clamp((k.sun - 1.2) / 1.1, 0, 1);
+    /* 太阳高度角封顶 ≈62°。原来的轨迹在正午到 90°（垂直照射），
+       重庆主城的中位坡度只有 7.6°，垂直光下所有缓坡同亮度，
+       整座山城在屏幕上被压成一张平板 —— 地形起伏「看不见」的根因在这里，
+       而不是几何。压顶后坡面才有朝光/背光的分化。 */
     const angle = ((time - 6) / 24) * Math.PI * 2;
-    _sunDir.set(Math.cos(angle), Math.max(-0.2, Math.sin(angle)), 0.35).normalize();
+    const elevRaw = Math.sin(angle);
+    const elev = Math.max(-0.2, Math.min(0.88, elevRaw));
+    // 方位随时间转过约 ±60°，让同一片坡在上午/下午得到不同的明暗
+    const az = Math.cos(angle) * 0.75;
+    _sunDir.set(az, elev, Math.sqrt(Math.max(0.04, 1 - elev * elev - az * az))).normalize();
     sun.position.set(shadowFocus.x + _sunDir.x * 260, _sunDir.y * 260, shadowFocus.z + _sunDir.z * 260);
+    // 补光从相反方位、低于地平线打上来
+    bounce.position.set(shadowFocus.x - _sunDir.x * 200, -60, shadowFocus.z - _sunDir.z * 200);
+    bounce.target.position.set(shadowFocus.x, 40, shadowFocus.z);
     sun.intensity = k.sun * (1 - blackout * 0.9);
     sun.color.set(sky.sun);
     matBuilding.emissiveIntensity = Math.min(k.neon, 0.55) * 0.55 * (1 - blackout);
@@ -1551,6 +1614,7 @@ export function buildRealCity(scene, map, opts = {}) {
     setBlackout: (on) => { blackoutTarget = on ? 1 : 0; },
     lampSpots,
     infillRejects,
+    buildRejects,
     lampLevel: () => clamp(1 - sampleDay(curTime).sun / 2.4, 0, 1),
     setWetness,
     wetness: () => wetState,

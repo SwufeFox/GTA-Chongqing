@@ -758,6 +758,157 @@ export function buildRealCity(scene, map, opts = {}) {
 
   /* 铁路 / 单轨 / 地铁：按块索引。地面线铺设轨道，高架线生成桥梁 + 支柱，
      地下线只在站体附近露出（这里先跳过，避免在街面上画出看不见的隧道）。 */
+  /* ---------------- 路口索引 ----------------
+     斑马线必须画在真实岔口上。OSM 把路口两侧的 way 拆开，共享节点即路口；
+     一个 2.5 m 量化格里出现 ≥3 条不同 way，说明这里确实是个岔口。
+     每条 way 在该格里记录「远离路口」的方向，用来把斑马线推到各自的进口道上。 */
+  const junctionByChunk = new Map();
+  {
+    const QUANT = 2.5;
+    const buckets = new Map();
+    for (const road of map.roads) {
+      if (road.tunnel || road.bridge) continue;
+      const hw = road.highway;
+      if (hw === 'footway' || hw === 'steps' || hw === 'path' || hw === 'cycleway'
+        || hw === 'track' || hw === 'corridor' || hw === 'elevator') continue;
+      const pts = road.centerline;
+      if (!pts || pts.length < 2) continue;
+      const width = Math.max(2.2, road.widthMeters || 4);
+      for (let i = 0; i < pts.length; i++) {
+        const x = pts[i][0], z = pts[i][1];
+        const key = Math.round(x / QUANT) * 300007 + Math.round(z / QUANT);
+        let b = buckets.get(key);
+        if (!b) buckets.set(key, b = { sx: 0, sz: 0, n: 0, ways: new Map() });
+        b.sx += x; b.sz += z; b.n++;
+        if (!b.ways.has(road.id)) b.ways.set(road.id, { pts, i, width, hw });
+      }
+    }
+    for (const b of buckets.values()) {
+      if (b.ways.size < 3 || b.n < 3) continue;
+      const jx = b.sx / b.n, jz = b.sz / b.n;
+      const legs = [];
+      for (const w of b.ways.values()) {
+        if (legs.length >= 4) break;
+        const pts = w.pts, i = w.i;
+        // 取离路口中心更远的那个相邻点，得到「从路口往外」的方向
+        let best = null, bestD = -1;
+        for (const k of [i - 1, i + 1]) {
+          const q = pts[k];
+          if (!q) continue;
+          const d = Math.hypot(q[0] - jx, q[1] - jz);
+          if (d > bestD) { bestD = d; best = q; }
+        }
+        if (!best || bestD < 0.5) continue;
+        const dx = (best[0] - jx) / bestD, dz = (best[1] - jz) / bestD;
+        legs.push({ dx, dz, width: w.width });
+      }
+      if (legs.length < 2) continue;
+      const key = chunkKeyAtWorld(jx, jz);
+      let list = junctionByChunk.get(key);
+      if (!list) junctionByChunk.set(key, list = []);
+      list.push({ x: jx, z: jz, legs });
+    }
+  }
+
+  /* ---------------- 架空线 ----------------
+     重庆老城的电线是街景的一部分：一根水泥杆 + 两根导线，
+     沿路每 26 m 一档。按 way 连续布点，避免每个 24 m 子段各自生成
+     一组杆子、在中缝处断线。 */
+  const polesByChunk = new Map();
+  {
+    const POLE_ROADS = new Set(['residential', 'service', 'tertiary', 'tertiary_link',
+      'unclassified', 'living_street', 'secondary', 'secondary_link']);
+    for (const road of map.roads) {
+      if (road.tunnel || road.bridge) continue;
+      if (!POLE_ROADS.has(road.highway)) continue;
+      const width = Math.max(2.2, road.widthMeters || 4);
+      if (width > 16) continue;
+      const pts = road.centerline;
+      if (!pts || pts.length < 2) continue;
+      let idHash = 2166136261;
+      for (const ch of String(road.id)) idHash = Math.imul(idHash ^ ch.charCodeAt(0), 16777619) >>> 0;
+      const side = (idHash & 1) ? 1 : -1;
+      const off = width / 2 + 1.3;
+      let prev = null;
+      let carry = 0;
+      for (let i = 1; i < pts.length; i++) {
+        const ax = pts[i - 1][0], az = pts[i - 1][1];
+        const bx = pts[i][0], bz = pts[i][1];
+        const segLen = Math.hypot(bx - ax, bz - az);
+        if (segLen < 1) continue;
+        const ux = (bx - ax) / segLen, uz = (bz - az) / segLen;
+        const lx = -uz * off * side, lz = ux * off * side;
+        let d = carry;
+        while (d <= segLen) {
+          const t = d / segLen;
+          const px = ax + (bx - ax) * t + lx;
+          const pz = az + (bz - az) * t + lz;
+          const gy = terrainHeightAt(px, pz);
+          const h = 8.0 + ((idHash >>> 3) % 5) * 0.22;
+          const key = chunkKeyAtWorld(px, pz);
+          let list = polesByChunk.get(key);
+          if (!list) polesByChunk.set(key, list = []);
+          list.push({ px, pz, gy, h, wireTo: prev });
+          prev = { x: px, z: pz, y: gy + h };
+          d += 26;
+        }
+        carry = d - segLen;
+      }
+    }
+  }
+
+  /* ---------------- 行道树 ----------------
+     OSM 在这一片几乎没有 leisure=park / landuse=grass 的多边形，
+     只按 landcover 种树的结果是「整座城没有一棵树」。
+     真实重庆的街树是密集的：沿车行道两侧 20 m 一棵。
+     这里按 way 连续布点，落在人行道外沿 1.8 m 处。 */
+  const streetTreesByChunk = new Map();
+  {
+    const TREE_ROADS = new Set(['residential', 'tertiary', 'tertiary_link', 'secondary',
+      'secondary_link', 'primary', 'primary_link', 'unclassified', 'living_street']);
+    for (const road of map.roads) {
+      if (road.tunnel || road.bridge || road.highway === 'steps') continue;
+      if (!TREE_ROADS.has(road.highway)) continue;
+      const width = Math.max(2.2, road.widthMeters || 4);
+      if (width < 4.5) continue;
+      const pts = road.centerline;
+      if (!pts || pts.length < 2) continue;
+      let idHash = 2166136261;
+      for (const ch of String(road.id)) idHash = Math.imul(idHash ^ ch.charCodeAt(0), 16777619) >>> 0;
+      const side = (idHash & 2) ? 1 : -1;
+      const off = width / 2 + 1.8;
+      let carry = 0;
+      for (let i = 1; i < pts.length; i++) {
+        const ax = pts[i - 1][0], az = pts[i - 1][1];
+        const bx = pts[i][0], bz = pts[i][1];
+        const segLen = Math.hypot(bx - ax, bz - az);
+        if (segLen < 1) continue;
+        const ux = (bx - ax) / segLen, uz = (bz - az) / segLen;
+        const lx = -uz * off * side, lz = ux * off * side;
+        let d = carry;
+        while (d <= segLen) {
+          const t = d / segLen;
+          const px = ax + (bx - ax) * t + lx;
+          const pz = az + (bz - az) * t + lz;
+          // 只种在人行道够宽、且地面不是水面的地方
+          const cx = Math.floor((px - WORLD_MIN_X) / CELL);
+          const cy = Math.floor((pz - WORLD_MIN_Z) / CELL);
+          if (cx < 0 || cy < 0 || cx >= MAP_W || cy >= MAP_H) { d += 28; continue; }
+          if (map.cells[cy * MAP_W + cx] === CELL_WATER) { d += 28; continue; }
+          const hkey = (idHash ^ Math.round(px * 7.3) ^ Math.round(pz * 3.1)) >>> 0;
+          if ((hkey & 3) !== 0) {
+            const key = chunkKeyAtWorld(px, pz);
+            let list = streetTreesByChunk.get(key);
+            if (!list) streetTreesByChunk.set(key, list = []);
+            list.push({ x: px, z: pz, hash: hkey });
+          }
+          d += 28;
+        }
+        carry = d - segLen;
+      }
+    }
+  }
+
   const railByChunk = new Map();
   for (const line of map.railways || []) {
     if (line.tunnel || line.layer < 0) continue;
@@ -927,7 +1078,13 @@ export function buildRealCity(scene, map, opts = {}) {
         /* 低频色斑：整片地面同一种灰时，7° 的坡在屏幕上完全读不出体积。
            sin 组合（非随机）保证确定性，幅度 ±6%。 */
         const patch = Math.sin(x * 0.0127 + z * 0.0091) * Math.sin(z * 0.0173 - x * 0.0061);
-        const slopeK = clamp(1 - Math.hypot(nxv, nzv) * 2.6, 0.72, 1.0) * (1 + patch * 0.06);
+        /* 铺装斑驳：平地（slopeK 恒为 1）上原本只有 ±6% 的极低频起伏，
+           在 55 m 的俯视角里就是一整块灰色纸板。叠两组 20–90 m 周期的
+           sin 组合（确定性），把「混凝土地坪 / 磨损补丁 / 泥土」的层次读出来。 */
+        const mottle = Math.sin(x * 0.031 + z * 0.019) * Math.sin(z * 0.043 - x * 0.023) * 0.62
+          + Math.sin(x * 0.0107 - z * 0.0089) * 0.38;
+        const slopeK = clamp(1 - Math.hypot(nxv, nzv) * 2.6, 0.72, 1.0)
+          * (1 + patch * 0.06) * (1 + mottle * 0.085);
         /* 高程分层只调**明度**，不调色相。
            上一版山腰给了 R/B ≈ 1.2 的暖偏，乘上本就很暖的地表底色后，
            整片街区内院被染成沙漠色（截图里那块卡其色地面就是这么来的）。
@@ -1139,6 +1296,92 @@ export function buildRealCity(scene, map, opts = {}) {
         }
       }
     }
+  }
+
+  /**
+   * 斑马线 + 停止线。
+   * 每条进口道各画一幅，位置在路口外沿 width/2 + 2 m 处，
+   * 条形垂直于行进方向。这是「这里是路口」最省三角形也最有效的信号。
+   */
+  function addCrosswalks(builder, j) {
+    const white = hexToLinear('#8f8d84');
+    const lift = ROAD_LIFT + 0.038;
+    for (const leg of j.legs) {
+      const dx = leg.dx, dz = leg.dz;
+      const px = -dz, pz = dx;                 // 横向单位向量
+      const span = Math.min(leg.width - 1.0, 13);
+      if (span < 3.2) continue;
+      const bars = Math.max(3, Math.min(11, Math.floor(span / 1.25)));
+      const gapM = span / bars;
+      const across = 2.6;                      // 沿行进方向的条带总宽
+      const dist = Math.max(4.2, leg.width * 0.5 + 2.0);
+      const cx = j.x + dx * dist, cz = j.z + dz * dist;
+      const bw = Math.min(0.55, gapM * 0.46);
+      for (let k = 0; k < bars; k++) {
+        const o = -span / 2 + gapM * (k + 0.5);
+        const c0x = cx + px * (o - bw) - dx * across * 0.5;
+        const c0z = cz + pz * (o - bw) - dz * across * 0.5;
+        const c1x = cx + px * (o + bw) - dx * across * 0.5;
+        const c1z = cz + pz * (o + bw) - dz * across * 0.5;
+        const c2x = cx + px * (o + bw) + dx * across * 0.5;
+        const c2z = cz + pz * (o + bw) + dz * across * 0.5;
+        const c3x = cx + px * (o - bw) + dx * across * 0.5;
+        const c3z = cz + pz * (o - bw) + dz * across * 0.5;
+        const b = builder.count;
+        builder.vertex(c0x, terrainHeightAt(c0x, c0z) + lift, c0z, 0, 1, 0, 0, 0, white);
+        builder.vertex(c1x, terrainHeightAt(c1x, c1z) + lift, c1z, 0, 1, 0, 1, 0, white);
+        builder.vertex(c2x, terrainHeightAt(c2x, c2z) + lift, c2z, 0, 1, 0, 1, 1, white);
+        builder.vertex(c3x, terrainHeightAt(c3x, c3z) + lift, c3z, 0, 1, 0, 0, 1, white);
+        builder.quad(b, b + 3, b + 2, b + 1);
+      }
+      // 停止线：贴斑马线靠路口一侧，占半幅（右侧通行）
+      const sx = cx - dx * (across * 0.5 + 0.55), sz = cz - dz * (across * 0.5 + 0.55);
+      const ln = leg.width * 0.5 - 0.9;
+      if (ln > 0.8) {
+        const r0x = sx + px * 0.35 - dx * 0.22, r0z = sz + pz * 0.35 - dz * 0.22;
+        const r1x = sx + px * ln - dx * 0.22, r1z = sz + pz * ln - dz * 0.22;
+        const r2x = sx + px * ln + dx * 0.22, r2z = sz + pz * ln + dz * 0.22;
+        const r3x = sx + px * 0.35 + dx * 0.22, r3z = sz + pz * 0.35 + dz * 0.22;
+        const b = builder.count;
+        builder.vertex(r0x, terrainHeightAt(r0x, r0z) + lift, r0z, 0, 1, 0, 0, 0, white);
+        builder.vertex(r1x, terrainHeightAt(r1x, r1z) + lift, r1z, 0, 1, 0, 1, 0, white);
+        builder.vertex(r2x, terrainHeightAt(r2x, r2z) + lift, r2z, 0, 1, 0, 1, 1, white);
+        builder.vertex(r3x, terrainHeightAt(r3x, r3z) + lift, r3z, 0, 1, 0, 0, 1, white);
+        builder.quad(b, b + 3, b + 2, b + 1);
+      }
+    }
+  }
+
+  /** 一根电线杆 + 到上一杆的两根导线（带垂度）。 */
+  function addPole(builder, p) {
+    const wireCol = hexToLinear('#3c3b38');
+    addCylinder(builder, p.px, p.gy - 0.6, p.pz, 0.13, p.h + 0.6, '#6d6b66', 5);
+    const top = p.gy + p.h;
+    if (!p.wireTo) return;
+    const ax = p.wireTo.x, az = p.wireTo.z, ay = p.wireTo.y;
+    const bx = p.px, bz = p.pz, by = top;
+    const dash = Math.hypot(bx - ax, bz - az);
+    if (dash < 1.5 || dash > 60) return;
+    const sag = Math.min(1.0, dash * 0.03);
+    const mx = (ax + bx) / 2, mz = (az + bz) / 2, my = (ay + by) / 2 - sag;
+    for (const off of [-0.32, 0.32]) {
+      const nx2 = -(bz - az) / dash * off, nz2 = (bx - ax) / dash * off;
+      addWireSeg(builder, ax + nx2, ay, az + nz2, mx + nx2, my, mz + nz2, wireCol);
+      addWireSeg(builder, mx + nx2, my, mz + nz2, bx + nx2, by, bz + nz2, wireCol);
+    }
+  }
+
+  function addWireSeg(builder, x0, y0, z0, x1, y1, z1, col) {
+    const dx = x1 - x0, dz = z1 - z0;
+    const L = Math.hypot(dx, dz) || 1;
+    const nx = -dz / L, nz = dx / L;
+    const t = 0.045;
+    const b = builder.count;
+    builder.vertex(x0, y0 - t, z0, nx, 0, nz, 0, 0, col);
+    builder.vertex(x1, y1 - t, z1, nx, 0, nz, 1, 0, col);
+    builder.vertex(x1, y1 + t, z1, nx, 0, nz, 1, 1, col);
+    builder.vertex(x0, y0 + t, z0, nx, 0, nz, 0, 1, col);
+    builder.quad(b, b + 1, b + 2, b + 3);
   }
 
   /* ------------------------------------------------------------
@@ -1363,6 +1606,20 @@ export function buildRealCity(scene, map, opts = {}) {
     return Math.abs(area) / 2;
   }
 
+  /* 点到多边形内测试（射线法）。屋顶设备要落在屋里，不能飘在院子上空。 */
+  function pointInRing(x, z, ring) {
+    let inside = false;
+    for (let i = 1; i < ring.length; i++) {
+      const x1 = ring[i - 1][0], z1 = ring[i - 1][1];
+      const x2 = ring[i][0], z2 = ring[i][1];
+      if ((z1 > z) !== (z2 > z)) {
+        const t = (z - z1) / (z2 - z1);
+        if (x < x1 + t * (x2 - x1)) inside = !inside;
+      }
+    }
+    return inside;
+  }
+
   /** 去掉重复点；拒绝点数不足或面积接近零的退化足迹。 */
   function cleanRing(ring) {
     const out = [];
@@ -1414,6 +1671,235 @@ export function buildRealCity(scene, map, opts = {}) {
 
   const buildRejects = { clean: 0, ring: 0, ok: 0 };
 
+  /* 临街判定：按 30 m 格缓存「该格及邻居是否有路面」。
+     十万次逐边查询直接扫栅格太贵，缓存后每个格子只算一次。 */
+  const _roadNearCache = new Map();
+  function roadNear(x, z, radiusM) {
+    const r = Math.max(1, Math.ceil(radiusM / CELL));
+    const cx = Math.floor((x - WORLD_MIN_X) / CELL);
+    const cy = Math.floor((z - WORLD_MIN_Z) / CELL);
+    const key = (cx + 4096) * 8192 + (cy + 4096) + r * 1e8;
+    const hit = _roadNearCache.get(key);
+    if (hit !== undefined) return hit;
+    let found = false;
+    for (let dy = -r; dy <= r && !found; dy++) {
+      for (let dx = -r; dx <= r; dx++) {
+        const ix = cx + dx, iy = cy + dy;
+        if (ix < 0 || iy < 0 || ix >= MAP_W || iy >= MAP_H) continue;
+        if (map.road[iy * MAP_W + ix]) { found = true; break; }
+      }
+    }
+    _roadNearCache.set(key, found);
+    return found;
+  }
+
+  /* 最近路面格的高程。铺面只应该出现在「楼底与街面基本同高」的边上：
+     高架步道上的楼、挡土墙顶上的楼，底层根本不临街——
+     给它们挂雨棚会得到一排悬在 8 m 高空的红蓝板子。 */
+  const _roadHeightCache = new Map();
+  function roadHeightNear(x, z, radiusM) {
+    const r = Math.max(1, Math.ceil(radiusM / CELL));
+    const cx = Math.floor((x - WORLD_MIN_X) / CELL);
+    const cy = Math.floor((z - WORLD_MIN_Z) / CELL);
+    const key = (cx + 4096) * 8192 + (cy + 4096) + r * 1e8;
+    if (_roadHeightCache.has(key)) return _roadHeightCache.get(key);
+    let bx = -1, by = -1, bestD = Infinity;
+    for (let dy = -r; dy <= r; dy++) {
+      for (let dx = -r; dx <= r; dx++) {
+        const ix = cx + dx, iy = cy + dy;
+        if (ix < 0 || iy < 0 || ix >= MAP_W || iy >= MAP_H) continue;
+        if (!map.road[iy * MAP_W + ix]) continue;
+        const d = dx * dx + dy * dy;
+        if (d < bestD) { bestD = d; bx = ix; by = iy; }
+      }
+    }
+    const h = bx < 0 ? null
+      : terrainHeightAt(WORLD_MIN_X + (bx + 0.5) * CELL, WORLD_MIN_Z + (by + 0.5) * CELL);
+    _roadHeightCache.set(key, h);
+    return h;
+  }
+
+  /* 屋顶设备。重庆的屋顶几乎没有一块是平的：水箱、出屋面楼梯间、
+     空调外机、天线。这四样决定了侧视天际线的可信度，
+     比再加一万个窗格更有效。全部写进 prop 缓冲（顶点色，无贴图）。 */
+  function addRoofClutter(propBuilder, ring, roofY, height, idHash, area) {
+    if (height < 9 || area < 110) return;
+    let sx = 0, sz = 0;
+    for (let i = 0; i < ring.length - 1; i++) { sx += ring[i][0]; sz += ring[i][1]; }
+    const n = Math.max(1, ring.length - 1);
+    const cx = sx / n, cz = sz / n;
+    let span = 0;
+    for (let i = 1; i < ring.length; i++) {
+      span = Math.max(span, Math.hypot(ring[i][0] - ring[i - 1][0], ring[i][1] - ring[i - 1][1]));
+    }
+    const reach = Math.min(span * 0.28, 7);
+    const h = (idHash >>> 3) % 1000;
+    const tryPlace = (fx, fz) => {
+      const px = cx + fx * reach, pz = cz + fz * reach;
+      return pointInRing(px, pz, ring) ? [px, pz] : null;
+    };
+    // 水箱：圆柱 + 支架（顶盖省略，从街面仰视看不到）
+    if (h % 3 !== 0) {
+      const p = tryPlace(0.55, 0.35) || tryPlace(0.3, -0.4) || tryPlace(0, 0);
+      if (p) {
+        const r = 0.75 + (h % 7) * 0.11;
+        const th = 1.5 + (h % 5) * 0.18;
+        addCylinder(propBuilder, p[0], roofY + 0.35, p[1], r + 0.06, 0.35, '#5d5a52', 8);
+        addCylinder(propBuilder, p[0], roofY + 0.7, p[1], r, th, '#8d8b84', 8);
+        addCylinder(propBuilder, p[0], roofY + 0.7 + th, p[1], r + 0.04, 0.12, '#6f6d66', 8);
+      }
+    }
+    // 出屋面楼梯间：真实的屋顶都有个凸起的方盒子
+    if (h % 5 !== 2) {
+      const p = tryPlace(-0.55, 0.4) || tryPlace(-0.3, -0.45) || tryPlace(0, 0);
+      if (p) {
+        addBox(propBuilder, p[0], roofY + 1.3, p[1], 2.4, 2.6, 2.1, '#7e7b74');
+        addBox(propBuilder, p[0], roofY + 2.68, p[1], 2.7, 0.16, 2.4, '#63615b');
+      }
+    }
+    // 空调外机：沿屋面一角摆两三台
+    const acCount = 2 + (h % 3);
+    for (let k = 0; k < acCount; k++) {
+      const ang = (h % 17) * 0.37 + k * 2.1;
+      const p = tryPlace(Math.cos(ang) * 0.75, Math.sin(ang) * 0.75);
+      if (!p) continue;
+      addBox(propBuilder, p[0], roofY + 0.42, p[1], 0.85, 0.72, 0.55, '#a3a19a');
+    }
+    // 高层加一根天线/避雷针
+    if (height > 42 && h % 4 === 1) {
+      const p = tryPlace(0.2, 0.2) || [cx, cz];
+      addCylinder(propBuilder, p[0], roofY, p[1], 0.08, 3.4 + (h % 4) * 0.9, '#55534e', 4);
+    }
+  }
+
+  /* 临街立面：按「间」切分的铺面。
+     一条 40 m 的长边如果只挂一条通长店招 + 一块通长卷帘门，
+     远看就是一条深棕色色带——真实街道是十几家小店拼起来的。
+     这里按 4.5–7 m 切间，每间各自换招牌色、雨棚色，卷帘门宽窄也不同。 */
+  function addShopFronts(propBuilder, edges, base, height, idHash) {
+    const SIGN = ['#6d3a31', '#33544a', '#6d4f24', '#374963', '#5a3a50', '#454545', '#7d5630'];
+    const AWN = ['#33493d', '#53302b', '#5f5138', '#334560', '#464640'];
+    const shutter = hexToLinear('#48453f');
+    const frame = hexToLinear('#6f6c66');
+    const glass = hexToLinear('#2f353c');
+    let seed = idHash | 0;
+    const next = () => {
+      seed = (Math.imul(seed ^ (seed >>> 15), 0x2545f491) + 0x9e3779b9) | 0;
+      return (seed >>> 8) / 0x1000000;
+    };
+    for (const [ax, az, bx, bz, nx, nz, len] of edges) {
+      const units = Math.max(1, Math.min(3, Math.round(len / (7 + next() * 3))));
+      const ux = (bx - ax), uz = (bz - az);
+      for (let u = 0; u < units; u++) {
+        const t0 = u / units, t1 = (u + 1) / units;
+        // 每间留 0.25 m 的墙垛
+        const gap = 0.25 / len;
+        const s0 = t0 + (u === 0 ? 0 : gap);
+        const s1 = t1 - (u === units - 1 ? 0 : gap);
+        if (s1 - s0 < 0.12) continue;
+        const p0x = ax + ux * s0, p0z = az + uz * s0;
+        const p1x = ax + ux * s1, p1z = az + uz * s1;
+        const signColor = hexToLinear(SIGN[(next() * SIGN.length) | 0]);
+        const awnColor = hexToLinear(AWN[(next() * AWN.length) | 0]);
+        // 招牌：整间通宽，2.62–3.30 m
+        let p = propBuilder.count;
+        propBuilder.vertex(p0x + nx * 0.14, base + 2.62, p0z + nz * 0.14, nx, 0, nz, 0, 0, signColor);
+        propBuilder.vertex(p1x + nx * 0.14, base + 2.62, p1z + nz * 0.14, nx, 0, nz, 1, 0, signColor);
+        propBuilder.vertex(p1x + nx * 0.14, base + 3.30, p1z + nz * 0.14, nx, 0, nz, 1, 1, signColor);
+        propBuilder.vertex(p0x + nx * 0.14, base + 3.30, p0z + nz * 0.14, nx, 0, nz, 0, 1, signColor);
+        propBuilder.quad(p, p + 1, p + 2, p + 3);
+        // 门洞：这间是靠里的「门」还是整间橱窗，由确定性 rng 决定
+        const isDoor = next() < 0.55;
+        if (isDoor) {
+          const dw = Math.min(1.15 / len, (s1 - s0) * 0.4);
+          const dMid = (s0 + s1) / 2;
+          const d0 = dMid - dw, d1 = dMid + dw;
+          const d0x = ax + ux * d0, d0z = az + uz * d0;
+          const d1x = ax + ux * d1, d1z = az + uz * d1;
+          // 门框
+          p = propBuilder.count;
+          propBuilder.vertex(d0x + nx * 0.05, base + 0.02, d0z + nz * 0.05, nx, 0, nz, 0, 0, frame);
+          propBuilder.vertex(d1x + nx * 0.05, base + 0.02, d1z + nz * 0.05, nx, 0, nz, 1, 0, frame);
+          propBuilder.vertex(d1x + nx * 0.05, base + 2.42, d1z + nz * 0.05, nx, 0, nz, 1, 1, frame);
+          propBuilder.vertex(d0x + nx * 0.05, base + 2.42, d0z + nz * 0.05, nx, 0, nz, 0, 1, frame);
+          propBuilder.quad(p, p + 1, p + 2, p + 3);
+          // 门扇（略内凹）
+          const i0x = d0x + nx * 0.02, i0z = d0z + nz * 0.02;
+          const i1x = d1x + nx * 0.02, i1z = d1z + nz * 0.02;
+          p = propBuilder.count;
+          propBuilder.vertex(i0x + nx * 0.1, base + 0.10, i0z + nz * 0.1, nx, 0, nz, 0, 0, shutter);
+          propBuilder.vertex(i1x + nx * 0.1, base + 0.10, i1z + nz * 0.1, nx, 0, nz, 1, 0, shutter);
+          propBuilder.vertex(i1x + nx * 0.1, base + 2.36, i1z + nz * 0.1, nx, 0, nz, 1, 1, shutter);
+          propBuilder.vertex(i0x + nx * 0.1, base + 2.36, i0z + nz * 0.1, nx, 0, nz, 0, 1, shutter);
+          propBuilder.quad(p, p + 1, p + 2, p + 3);
+        }
+        // 橱窗：门洞两侧的玻璃
+        if (next() < 0.8) {
+          const g0x = ax + ux * (s0 + 0.06), g0z = az + uz * (s0 + 0.06);
+          const g1x = ax + ux * (s1 - 0.06), g1z = az + uz * (s1 - 0.06);
+          const gy0 = base + 0.58, gy1 = base + 2.34;
+          p = propBuilder.count;
+          propBuilder.vertex(g0x + nx * 0.07, gy0, g0z + nz * 0.07, nx, 0, nz, 0, 0, glass);
+          propBuilder.vertex(g1x + nx * 0.07, gy0, g1z + nz * 0.07, nx, 0, nz, 1, 0, glass);
+          propBuilder.vertex(g1x + nx * 0.07, gy1, g1z + nz * 0.07, nx, 0, nz, 1, 1, glass);
+          propBuilder.vertex(g0x + nx * 0.07, gy1, g0z + nz * 0.07, nx, 0, nz, 0, 1, glass);
+          propBuilder.quad(p, p + 1, p + 2, p + 3);
+        }
+        // 雨棚：每间独立，挑出 1.35 m
+        const reach = 1.35;
+        const yWall = base + 2.58, yEdge = base + 2.34;
+        const ox = nx * reach, oz = nz * reach;
+        p = propBuilder.count;
+        propBuilder.vertex(p0x + nx * 0.12, yWall, p0z + nz * 0.12, 0, 1, 0, 0, 0, awnColor);
+        propBuilder.vertex(p1x + nx * 0.12, yWall, p1z + nz * 0.12, 0, 1, 0, 1, 0, awnColor);
+        propBuilder.vertex(p1x + ox, yEdge, p1z + oz, 0, 1, 0, 1, 1, awnColor);
+        propBuilder.vertex(p0x + ox, yEdge, p0z + oz, 0, 1, 0, 0, 1, awnColor);
+        propBuilder.quad(p, p + 3, p + 2, p + 1);
+        // 围布：外沿下垂，棚子才有厚度
+        p = propBuilder.count;
+        propBuilder.vertex(p0x + ox, yEdge, p0z + oz, nx, 0, nz, 0, 1, awnColor);
+        propBuilder.vertex(p1x + ox, yEdge, p1z + oz, nx, 0, nz, 1, 1, awnColor);
+        propBuilder.vertex(p1x + ox, yEdge - 0.34, p1z + oz, nx, 0, nz, 1, 0, awnColor);
+        propBuilder.vertex(p0x + ox, yEdge - 0.34, p0z + oz, nx, 0, nz, 0, 0, awnColor);
+        propBuilder.quad(p, p + 3, p + 2, p + 1);
+      }
+    }
+  }
+
+  /* 阳台 / 楼板挑檐。
+     中国的住宅塔楼不是一个光板盒子：每三层就有一道挑出的楼板 + 一排阳台，
+     这条横向线条是它和写字楼最直观的区别。只画向外的立面（不做顶面），
+     每个边每道 2 个三角形，成本可以忽略。 */
+  const RESI_KINDS = /residential|apartments|house|dormitory|terrace|hotel/;
+  function addBalconyBands(builder, edges, base, height, floors, idHash) {
+    if (height < 9 || floors < 3) return;
+    const bandCol = hexToLinear('#8d8a83');
+    const step = (height < 22 ? 2 : 3) * 3.15;   // 低层两层一道，高层三层一道
+    const count = Math.min(6, Math.floor(height / step));
+    for (const [ax, az, bx, bz, nx, nz] of edges) {
+      for (let k = 1; k <= count; k++) {
+        const y = base + k * step;
+        if (y > base + height - 2.2) break;
+        const off = 0.55;
+        const y1 = y + 0.42;
+        const p = builder.count;
+        builder.vertex(ax + nx * off, y, az + nz * off, nx, 0, nz, 0, 0, bandCol);
+        builder.vertex(bx + nx * off, y, bz + nz * off, nx, 0, nz, 1, 0, bandCol);
+        builder.vertex(bx + nx * off, y1, bz + nz * off, nx, 0, nz, 1, 1, bandCol);
+        builder.vertex(ax + nx * off, y1, az + nz * off, nx, 0, nz, 0, 1, bandCol);
+        builder.quad(p, p + 1, p + 2, p + 3);
+        // 挑檐下沿：一条更暗的阴影线，让挑出量与墙面分开
+        const y0 = y - 0.06;
+        const q = builder.count;
+        builder.vertex(ax + nx * off, y0, az + nz * off, nx, 0, nz, 0, 0, bandCol);
+        builder.vertex(bx + nx * off, y0, bz + nz * off, nx, 0, nz, 1, 0, bandCol);
+        builder.vertex(bx + nx * off, y, bz + nz * off, nx, 0, nz, 1, 1, bandCol);
+        builder.vertex(ax + nx * off, y, az + nz * off, nx, 0, nz, 0, 1, bandCol);
+        builder.quad(q, q + 1, q + 2, q + 3);
+      }
+    }
+  }
+
   function addBuilding(buildingBuilder, propBuilder, building) {
     // 填充体量是我们自己生成的 5 点矩形：跳过清洗/抽稀/定向的完整流程。
     let ring;
@@ -1453,18 +1939,39 @@ export function buildRealCity(scene, map, opts = {}) {
     }
     const tall = height > 60;
     let idHash = 2166136261;
-    for (const ch of String(building.id)) idHash = Math.imul(idHash ^ ch.charCodeAt(0), 16777619) >>> 0;
+    /* 填充体量的 id 全都是字符串 'infill'：直接散列 id 会让全城每一栋生成体量
+       共用同一套墙色、同一个窗格尺度、同一份屋顶设备——这是整片城市
+       「像同一个模子」的根因。改用足迹中心 + 高度做散列键。 */
+    const hashKey = building.infill
+      ? `${Math.round(ccx / ring.length)}:${Math.round(ccz / ring.length)}:${Math.round(height)}`
+      : String(building.id);
+    for (const ch of hashKey) idHash = Math.imul(idHash ^ ch.charCodeAt(0), 16777619) >>> 0;
     /* 立面贴图已是中性灰的反照率（均值 ≈126/130/128），顶点色只当乘数用。
        之前给的是 #e0ddd6 一类的暖米色，乘上贴图就成了棕色板楼。 */
     /* 贴图是中性灰 albedo，顶点色当乘数；但纯白会让整片城市在远景雾里糊成一团。
        保留 0.82–1.0 的明度带 + 轻微冷暖差异，楼群才有层次。 */
+    /* 色调必须拉开：原来的 6 个浅色乘上中性立面贴图后，
+       整片城市是同一个中灰，远看像一堆没贴图的方块。
+       加入暖灰 / 冷灰 / 深一档的旧楼色，街区的「年龄差」才读得出来。 */
     const palette = tall
-      ? ['#d8e2ec', '#c9d6e2', '#e2e9f0', '#cfd9e0']
-      : ['#ded9d1', '#d2c7b8', '#d5d5d0', '#c6d1d9', '#e0d6ce', '#c9c4bc'];
+      ? ['#d8e2ec', '#c9d6e2', '#e2e9f0', '#a9b6c2', '#8fa0ae', '#cfd9e0']
+      : ['#ded9d1', '#d2c7b8', '#d5d5d0', '#c6d1d9', '#e0d6ce', '#c9c4bc',
+        '#a89f92', '#9aa4ad', '#b8a894', '#8f9aa6'];
     const color = hexToLinear(palette[idHash % palette.length]);
     const wallColor = color.map((c) => c * (0.86 + (Number(building.levels) % 5) * 0.03));
     const wallLow = wallColor.map((c) => c * 0.72);
-    let uv = 0;
+    /* 立面贴图平铺尺度按建筑散开。
+       一律用 12.8 m 时，整条街的窗格像同一个模子刻出来的——这是最刺眼的
+       「程序生成感」。这里让开间在 2.0–2.9 m、层高在 3.0–3.7 m 之间散开，
+       再给每栋一个水平相位偏移，相邻楼的窗对不齐。
+       贴图一行 4 层、一列 6 樘，所以一个完整 tile 横跨 6 个开间、4 个层高。 */
+    const bayM = 6 * (2.0 + ((idHash >>> 3) % 7) * 0.13);
+    const floorM = 4 * (3.0 + ((idHash >>> 8) % 6) * 0.12);
+    const uOff = (((idHash >>> 13) % 23) / 23) * bayM;
+    let uv = uOff;
+    /* 临街边先记下来：只有真正贴街的那几条边才挂店招和雨棚。
+       整圈都挂满雨棚一眼就假（背街的楼没有铺面）。 */
+    const shopEdges = [];
     for (let i = 1; i < ring.length; i++) {
       const [ax, az] = ring[i - 1], [bx, bz] = ring[i];
       const dx = bx - ax, dz = bz - az;
@@ -1477,17 +1984,51 @@ export function buildRealCity(scene, map, opts = {}) {
       const y0 = Math.min(base, minY) - 2;
       const y1 = base + height;
       const b = buildingBuilder.count;
-      buildingBuilder.vertex(ax, y0, az, nx, 0, nz, uv / 12.8, 0, wallLow);
-      buildingBuilder.vertex(bx, y0, bz, nx, 0, nz, (uv + len) / 12.8, 0, wallLow);
-      buildingBuilder.vertex(bx, y1, bz, nx, 0, nz, (uv + len) / 12.8, height / 12.8, wallColor);
-      buildingBuilder.vertex(ax, y1, az, nx, 0, nz, uv / 12.8, height / 12.8, wallColor);
+      buildingBuilder.vertex(ax, y0, az, nx, 0, nz, uv / bayM, 0, wallLow);
+      buildingBuilder.vertex(bx, y0, bz, nx, 0, nz, (uv + len) / bayM, 0, wallLow);
+      buildingBuilder.vertex(bx, y1, bz, nx, 0, nz, (uv + len) / bayM, height / floorM, wallColor);
+      buildingBuilder.vertex(ax, y1, az, nx, 0, nz, uv / bayM, height / floorM, wallColor);
       buildingBuilder.quad(b, b + 1, b + 2, b + 3);
       uv += len;
+      if (len >= 5 && height > 6) {
+        const mx = (ax + bx) / 2, mz = (az + bz) / 2;
+        if (roadNear(mx, mz, 16)) {
+          const roadH = roadHeightNear(mx, mz, 16);
+          // 楼底与街面同高、且这条边本身不悬在坡上，才算真临街
+          if (roadH !== null && Math.abs(base - roadH) < 2.6
+            && Math.abs(terrainHeightAt(mx, mz) - base) < 2.2) {
+            shopEdges.push([ax, az, bx, bz, nx, nz, len]);
+          }
+        }
+      }
+    }
+    /* 只给主临街面（最长的 1–2 条边）挂铺面。
+       一开始给所有临街边都挂，单块 prop 缓冲直接翻三倍、城市构建 14 s——
+       而玩家站在街上永远只看得到朝向道路的那一面。 */
+    if (shopEdges.length > 2) {
+      shopEdges.sort((p1, p2) => p2[6] - p1[6]);
+      shopEdges.length = 2;
+    }
+    if (shopEdges.length) addShopFronts(propBuilder, shopEdges, base, height, idHash);
+    /* 住宅塔楼的横向挑檐：只挂最长的一到两条边，避免整圈都挑出来。 */
+    if (building.infill || RESI_KINDS.test(String(building.kind || ''))) {
+      let longest = null;
+      for (let i = 1; i < ring.length; i++) {
+        const len = Math.hypot(ring[i][0] - ring[i - 1][0], ring[i][1] - ring[i - 1][1]);
+        if (len < 6) continue;
+        if (!longest || len > longest[6]) {
+          longest = [ring[i - 1][0], ring[i - 1][1], ring[i][0], ring[i][1],
+            -(ring[i][1] - ring[i - 1][1]) / len, (ring[i][0] - ring[i - 1][0]) / len, len];
+        }
+      }
+      if (longest) addBalconyBands(propBuilder, [longest], base, height, Number(building.levels) || 0, idHash);
     }
     // 底层商铺带 / 屋顶女儿墙：把立面与屋顶收成有厚度的体块。
-    // 勒脚：只用一条 2.2 m 的浅色石带，别做成整面深色墙裙。
+    /* 勒脚：临街楼有卷帘门与店招，石带只做到 0.9 m 高，否则会把铺面盖掉；
+       背街的楼保持 2.2 m 的整圈墙裙。 */
     if (height > 5.5) {
-      addPerimeterBand(propBuilder, ring, base + 0.04, base + Math.min(2.2, height * 0.3), 0.06, '#6d6a66');
+      const plinthH = shopEdges.length ? 0.9 : Math.min(2.2, height * 0.3);
+      addPerimeterBand(propBuilder, ring, base + 0.04, base + plinthH, 0.06, '#6d6a66');
     }
     // 女儿墙：与立面同色系、只比墙身略深，不要做成一条亮白描边（远处会读成白色冠顶）。
     addPerimeterBand(propBuilder, ring, base + height - 0.05, base + height + 0.45, 0.08, '#7c7a76');
@@ -1526,6 +2067,32 @@ export function buildRealCity(scene, map, opts = {}) {
       if (crossY > 0) propBuilder.triangle(ia, ic, ib);
       else propBuilder.triangle(ia, ib, ic);
     }
+    addRoofClutter(propBuilder, ring, base + height, height, idHash, footprintArea);
+  }
+
+  /* 行道树 / 山体植被。
+     原来全城只有一种树：0.28 m 树干 + 2 m 球冠，远看是一排同一个绿球。
+     真实的重青山城：黄葛树冠幅大、树干矮粗；边坡上多是细高的杂木。
+     这里按坐标散开树干粗细、冠幅、冠层数和叶色，尺寸差异本身就能读出层次。 */
+  const TREE_TRUNK = ['#4a3a2a', '#443429', '#51402f', '#3d3226'];
+  const TREE_LEAF = ['#31512f', '#3a5c34', '#2b472b', '#456a3a', '#3f6136'];
+  function addTree(builder, x, y, z, hash) {
+    const h = (hash >>> 0);
+    const trunkH = 2.4 + (h % 7) * 0.55;
+    const trunkR = 0.16 + ((h >>> 4) % 5) * 0.045;
+    const spread = 1.35 + ((h >>> 7) % 6) * 0.32;
+    const trunkCol = TREE_TRUNK[(h >>> 3) % TREE_TRUNK.length];
+    const leafCol = TREE_LEAF[(h >>> 9) % TREE_LEAF.length];
+    /* 每棵 28 个三角形封顶：树干 4 棱（8）+ 两层 5 棱冠（20）。
+       行道树在城区有上万棵，多给一个冠层就直接顶破构建预算。 */
+    addCylinder(builder, x, y - 0.3, z, trunkR, trunkH + 0.3, trunkCol, 4);
+    let cy = y + trunkH;
+    for (let i = 0; i < 2; i++) {
+      const r = spread * (1 - i * 0.28);
+      const ch = 0.95 + (1 - i) * 0.5;
+      addCylinder(builder, x + (i === 1 ? 0.28 : 0), cy, z - (i === 1 ? 0.22 : 0), r, ch, leafCol, 5);
+      cy += ch * 0.72;
+    }
   }
 
   function addTreesAndLamps(propBuilder, cx0, cy0, cx1, cy1) {
@@ -1545,8 +2112,7 @@ export function buildRealCity(scene, map, opts = {}) {
         for (let z = Math.max(minZ, z0); z <= Math.min(maxZ, z1); z += step) {
           if (rng() > 0.32) continue;
           const y = terrainHeightAt(x, z);
-          addCylinder(propBuilder, x, y, z, 0.28, 2.4, '#4a3a2a', 5);
-          addCylinder(propBuilder, x, y + 2.2, z, 2.0, 1.0, '#365c38', 6);
+          addTree(propBuilder, x, y, z, (x * 31.7 + z * 17.3) | 0);
         }
       }
     }
@@ -1580,15 +2146,23 @@ export function buildRealCity(scene, map, opts = {}) {
         const pb = [a[0] + (b[0] - a[0]) * t1, a[1] + (b[1] - a[1]) * t1];
         // 人行道进 ground builder：地形贴图是细颗粒、无网格线的中性灰，
         // 配浅混凝土顶点色就与粗糙的沥青分开；放进 road builder 会和车行道同材质。
-        if (hasWalk) addSidewalkRibbons(builders.ground, null, pa, pb, width, 3.2, '#8f9295', road);
+        if (hasWalk) addSidewalkRibbons(builders.ground, null, pa, pb, width, 3.2, '#7c7f82', road);
         /* 顶点色是沥青贴图的乘数：贴图本身已是中灰（≈#8f），
            再乘 #efeee9 等于把路面拉到接近纯白（线性 0.86）——阳光下就是一片白楔子。
            沥青用 0.52 的中灰压暗，桥面混凝土略亮一点。 */
-        addRoadRibbon(builders.road, pa, pb, width, road.bridge ? '#b9bcc2' : '#8a8880', ROAD_LIFT, road);
+        addRoadRibbon(builders.road, pa, pb, width, road.bridge ? '#c2c5cb' : '#a19e96', ROAD_LIFT, road);
         addRoadMarkings(builders.road, pa, pb, width, road);
         addRetainingWall(builders.prop, pa, pb, width, road);
       }
     }
+    // 路口：斑马线 + 停止线（画在真实岔口上，不是按固定周期撒）
+    for (const j of junctionByChunk.get(key) || []) addCrosswalks(builders.road, j);
+    // 行道树：按坐标散开树干/冠幅，避免全城同一个绿球
+    for (const t of streetTreesByChunk.get(key) || []) {
+      addTree(builders.prop, t.x, terrainHeightAt(t.x, t.z), t.z, t.hash);
+    }
+    // 架空线：电线杆 + 两根带垂度的导线
+    for (const p of polesByChunk.get(key) || []) addPole(builders.prop, p);
     // 铁路：地面线铺道砟 + 钢轨，高架线出箱梁 + 支柱
     for (const { line, a, b } of railByChunk.get(key) || []) {
       const segLen = Math.hypot(b[0] - a[0], b[1] - a[1]);

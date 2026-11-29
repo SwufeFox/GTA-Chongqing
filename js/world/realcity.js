@@ -176,57 +176,105 @@ function addCylinder(builder, x, y, z, r, h, hex, sides = 6) {
 function canvasTexture(kind) {
   if (typeof document === 'undefined') return null;
   const c = document.createElement('canvas');
-  c.width = 128;
-  c.height = 128;
+  /* 地面/人行道贴图按 9 m 平铺。128 px 时只有 14 px/m，近看就是一片糊掉的色斑
+     （庭院、广场、人行道上没有一处能读出「这是什么材质」）。
+     地面用 512 px（57 px/m），沥青/人行道 256 px，颗粒才立得住。 */
+  const size = kind === 'ground' ? 512 : kind === 'asphalt' ? 512 : 256;
+  c.width = size;
+  c.height = size;
   const ctx = c.getContext('2d');
   if (!ctx) return null;
+  const S = size;
   if (kind === 'asphalt') {
-    ctx.fillStyle = '#4a4d53';
-    ctx.fillRect(0, 0, 128, 128);
-    for (let i = 0; i < 1800; i++) {
-      const g = 58 + Math.floor(Math.random() * 32);
-      ctx.fillStyle = `rgb(${g},${g + 2},${g + 4})`;
-      ctx.fillRect(Math.random() * 128, Math.random() * 128, 1, 1);
+    /* 沥青：深灰底 + 两档骨料。骨料必须有明暗两色，
+       只有一档亮点的路面在阳光下会读成「磨砂铝板」。 */
+    ctx.fillStyle = '#3f4247';
+    ctx.fillRect(0, 0, S, S);
+    for (let i = 0; i < 26000; i++) {
+      const g = 46 + Math.floor(Math.random() * 34);
+      ctx.fillStyle = `rgb(${g},${g + 2},${g + 5})`;
+      const w = 1 + Math.random() * 2.6;
+      ctx.fillRect(Math.random() * S, Math.random() * S, w, w);
+    }
+    for (let i = 0; i < 4200; i++) {
+      const g = 96 + Math.floor(Math.random() * 40);
+      ctx.fillStyle = `rgba(${g},${g + 1},${g + 3},0.55)`;
+      ctx.fillRect(Math.random() * S, Math.random() * S, 1 + Math.random() * 1.8, 1 + Math.random() * 1.8);
+    }
+    // 沥青补丁：几块略深/略浅的矩形，读作修补与沉降
+    for (let i = 0; i < 7; i++) {
+      const g = 44 + Math.floor(Math.random() * 16);
+      ctx.fillStyle = `rgba(${g},${g + 1},${g + 2},0.5)`;
+      ctx.fillRect(Math.random() * S, Math.random() * S, 40 + Math.random() * 140, 30 + Math.random() * 120);
     }
   } else if (kind === 'sidewalk') {
-    ctx.fillStyle = '#6d6f72';
-    ctx.fillRect(0, 0, 128, 128);
-    ctx.strokeStyle = 'rgba(40,42,46,0.55)';
-    ctx.lineWidth = 2;
-    for (let i = 0; i <= 128; i += 32) {
-      ctx.beginPath(); ctx.moveTo(i, 0); ctx.lineTo(i, 128); ctx.stroke();
-      ctx.beginPath(); ctx.moveTo(0, i); ctx.lineTo(128, i); ctx.stroke();
+    /* 人行道：1 m 见方的铺装板，接缝清晰但不刺眼。
+       板面按块轻微错色，真实人行道没有一块是同一灰度的。 */
+    ctx.fillStyle = '#6a6c6f';
+    ctx.fillRect(0, 0, S, S);
+    const tile = S / 8;               // 8 块 × 1 m（贴图覆盖 9 m 时接近 1.1 m/块）
+    for (let gy = 0; gy < 8; gy++) {
+      for (let gx = 0; gx < 8; gx++) {
+        const g = 100 + Math.floor(Math.random() * 18);
+        ctx.fillStyle = `rgb(${g},${g + 1},${g + 1})`;
+        ctx.fillRect(gx * tile + 1.5, gy * tile + 1.5, tile - 3, tile - 3);
+      }
+    }
+    // 接缝
+    ctx.strokeStyle = 'rgba(46,48,52,0.62)';
+    ctx.lineWidth = Math.max(2, S / 128);
+    for (let i = 0; i <= 8; i++) {
+      const v = i * tile;
+      ctx.beginPath(); ctx.moveTo(v, 0); ctx.lineTo(v, S); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(0, v); ctx.lineTo(S, v); ctx.stroke();
+    }
+    // 颗粒磨损
+    for (let i = 0; i < 9000; i++) {
+      const g = 80 + Math.floor(Math.random() * 60);
+      ctx.fillStyle = `rgba(${g},${g},${g},0.22)`;
+      ctx.fillRect(Math.random() * S, Math.random() * S, 1 + Math.random() * 2, 1 + Math.random() * 2);
     }
   } else if (kind === 'ground') {
     /* 地形贴图：只有颗粒时，整片山城在正午光下读成一张均匀的灰纸。
-       这里叠三层可平铺的细节：
-         · 细砂砾（高频）
+       这里叠四层可平铺的细节：
+         · 细砂砾（高频，保证近看有颗粒）
          · 土色斑块（低频，打破均匀感）
          · 低矮植被团块（暗绿，给坡面质感）
+         · 干裂/踩踏小路（极低频，连成片才有尺度感）
        不用网格线：那是广场地砖，整片铺开会一眼看穿。 */
-    ctx.fillStyle = '#7e8083';
-    ctx.fillRect(0, 0, 128, 128);
-    for (let i = 0; i < 40; i++) {
-      const r = 6 + Math.random() * 16;
-      const g = 108 + Math.floor(Math.random() * 34);
-      ctx.fillStyle = `rgba(${g - 4},${g},${g - 8},0.30)`;
+    ctx.fillStyle = '#7c7f82';
+    ctx.fillRect(0, 0, S, S);
+    for (let i = 0; i < 260; i++) {
+      const r = (6 + Math.random() * 16) * (S / 128);
+      const g = 104 + Math.floor(Math.random() * 34);
+      ctx.fillStyle = `rgba(${g - 4},${g},${g - 8},0.26)`;
       ctx.beginPath();
-      ctx.arc(Math.random() * 128, Math.random() * 128, r, 0, Math.PI * 2);
+      ctx.arc(Math.random() * S, Math.random() * S, r, 0, Math.PI * 2);
       ctx.fill();
     }
-    for (let i = 0; i < 70; i++) {
-      const r = 2 + Math.random() * 5;
-      const g = 74 + Math.floor(Math.random() * 26);
-      ctx.fillStyle = `rgba(${g - 14},${g + 6},${g - 18},0.42)`;
+    for (let i = 0; i < 420; i++) {
+      const r = (2 + Math.random() * 5) * (S / 128);
+      const g = 72 + Math.floor(Math.random() * 26);
+      ctx.fillStyle = `rgba(${g - 14},${g + 6},${g - 18},0.34)`;
       ctx.beginPath();
-      ctx.arc(Math.random() * 128, Math.random() * 128, r, 0, Math.PI * 2);
+      ctx.arc(Math.random() * S, Math.random() * S, r, 0, Math.PI * 2);
       ctx.fill();
     }
-    for (let i = 0; i < 3400; i++) {
-      const g = 96 + Math.floor(Math.random() * 56);
-      ctx.fillStyle = `rgba(${g},${g + 1},${g + 3},0.45)`;
-      const s = 1 + Math.random() * 2.2;
-      ctx.fillRect(Math.random() * 128, Math.random() * 128, s, s);
+    for (let i = 0; i < 24000; i++) {
+      const g = 92 + Math.floor(Math.random() * 60);
+      ctx.fillStyle = `rgba(${g},${g + 1},${g + 3},0.40)`;
+      const s2 = 1 + Math.random() * (2.2 * S / 128);
+      ctx.fillRect(Math.random() * S, Math.random() * S, s2, s2);
+    }
+    // 踩踏出的土路：低对比的暖色蜿蜒条带
+    for (let i = 0; i < 5; i++) {
+      ctx.strokeStyle = `rgba(126,104,76,${0.10 + Math.random() * 0.10})`;
+      ctx.lineWidth = (10 + Math.random() * 22) * (S / 128);
+      ctx.beginPath();
+      let px = Math.random() * S, py = 0;
+      ctx.moveTo(px, py);
+      while (py < S) { py += 26 * (S / 128); px += (Math.random() - 0.5) * 46 * (S / 128); ctx.lineTo(px, py); }
+      ctx.stroke();
     }
   } else {
     ctx.fillStyle = '#8a8f98';
@@ -238,7 +286,12 @@ function canvasTexture(kind) {
   }
   const tex = new THREE.CanvasTexture(c);
   tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-  tex.anisotropy = 2;
+  /* 各向异性 2 在俯视角下会把远处地面糊成一条条灰带。
+     用渲染器允许的上限（通常 16），路面与人行道在斜视时才能保持锐利。 */
+  tex.anisotropy = 8;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.generateMipmaps = true;
   return tex;
 }
 
@@ -703,6 +756,23 @@ export function buildRealCity(scene, map, opts = {}) {
     }
   }
 
+  /* 铁路 / 单轨 / 地铁：按块索引。地面线铺设轨道，高架线生成桥梁 + 支柱，
+     地下线只在站体附近露出（这里先跳过，避免在街面上画出看不见的隧道）。 */
+  const railByChunk = new Map();
+  for (const line of map.railways || []) {
+    if (line.tunnel || line.layer < 0) continue;
+    const pts = line.centerline;
+    if (!pts || pts.length < 2) continue;
+    for (let i = 1; i < pts.length; i++) {
+      const mx = (pts[i - 1][0] + pts[i][0]) / 2;
+      const mz = (pts[i - 1][1] + pts[i][1]) / 2;
+      const key = chunkKeyAtWorld(mx, mz);
+      let list = railByChunk.get(key);
+      if (!list) railByChunk.set(key, list = []);
+      list.push({ line, a: pts[i - 1], b: pts[i] });
+    }
+  }
+
   /* 只给真正「能走进去的绿」上色：公园 / 花园 / 草地 / 林地。
      landuse:residential / commercial / industrial 也是 landcover，
      但它们是街区而不是草坪，刷绿会让整片城区变成草地（滨江那条宽绿带就是这个来的）。 */
@@ -858,24 +928,16 @@ export function buildRealCity(scene, map, opts = {}) {
            sin 组合（非随机）保证确定性，幅度 ±6%。 */
         const patch = Math.sin(x * 0.0127 + z * 0.0091) * Math.sin(z * 0.0173 - x * 0.0061);
         const slopeK = clamp(1 - Math.hypot(nxv, nzv) * 2.6, 0.72, 1.0) * (1 + patch * 0.06);
+        /* 高程分层只调**明度**，不调色相。
+           上一版山腰给了 R/B ≈ 1.2 的暖偏，乘上本就很暖的地表底色后，
+           整片街区内院被染成沙漠色（截图里那块卡其色地面就是这么来的）。
+           重庆的城区地面是中性混凝土灰，冷暖只允许在 ±4% 内做微调。 */
         const tElev = clamp(h / 260, 0, 1);
-        let elevR, elevG, elevB;
-        if (tElev < 0.35) {
-          const k = tElev / 0.35;                 // 江谷：偏冷灰绿
-          elevR = 0.74 + (0.84 - 0.74) * k;
-          elevG = 0.78 + (0.82 - 0.78) * k;
-          elevB = 0.76 + (0.76 - 0.76) * k;
-        } else if (tElev < 0.72) {
-          const k = (tElev - 0.35) / 0.37;        // 山腰：暖灰
-          elevR = 0.84 + (0.96 - 0.84) * k;
-          elevG = 0.82 + (0.90 - 0.82) * k;
-          elevB = 0.76 + (0.80 - 0.76) * k;
-        } else {
-          const k = (tElev - 0.72) / 0.28;        // 山顶：抬亮并偏雾色
-          elevR = 0.96 + (1.06 - 0.96) * k;
-          elevG = 0.90 + (1.02 - 0.90) * k;
-          elevB = 0.80 + (0.94 - 0.80) * k;
-        }
+        const bright = 0.80 + 0.26 * tElev;
+        const cool = 0.02 * (1 - tElev);          // 江谷微微偏冷，山顶中性
+        const elevR = bright - cool;
+        const elevG = bright;
+        const elevB = bright + cool * 1.5;
         // 必须新建数组：color 可能是 tintCache / hexToLinear 缓存的同一个对象，
         // 原地相乘会把缓存本身改掉，之后的格子全部继承第一次的高程色调。
         color = [color[0] * elevR * slopeK, color[1] * elevG * slopeK, color[2] * elevB * slopeK];
@@ -989,8 +1051,12 @@ export function buildRealCity(scene, map, opts = {}) {
       const ao = terrainHeightAt(ox, oz) + WALK_LIFT_LOCAL;
       const bo = terrainHeightAt(px, pz) + WALK_LIFT_LOCAL;
       const bi = terrainHeightAt(bx, bz) + WALK_LIFT_LOCAL;
+      /* 人行道也进 ground 缓冲（省一个 draw call），但地形贴图是按 9 m 平铺的，
+         直接沿用就会把 1 m 见方的铺装板放大成 9 m 的色斑。
+         这里单独用 1.6 m 的平铺尺度：颗粒密度立刻变成「可以踩的板」，
+         与旁边粗颗粒的地表拉开材质层次。 */
       const base = builder.count;
-      const uW = walkWidth / 9, vL = len / 9;
+      const uW = walkWidth / 1.6, vL = len / 1.6;
       builder.vertex(ax, ai, az, 0, 1, 0, 0, 0, color);
       builder.vertex(ox, ao, oz, 0, 1, 0, uW, 0, color);
       builder.vertex(px, bo, pz, 0, 1, 0, uW, vL, color);
@@ -1071,6 +1137,143 @@ export function buildRealCity(scene, map, opts = {}) {
           const pb = [a[0] + dx * t1, a[1] + dz * t1];
           addStripe(builder, pa, pb, nx, nz, off, 0.055, white);
         }
+      }
+    }
+  }
+
+  /* ------------------------------------------------------------
+     铁路 / 单轨
+     · 地面线：道砟带 + 两条钢轨 + 枕木色
+     · 高架线：混凝土箱梁 + 支柱（单轨 2 根柱、铁路 1 根粗柱）
+     全部写进 prop 缓冲（纯顶点色），不新增 draw call。
+     ------------------------------------------------------------ */
+  const RAIL_COL = {
+    ballast: '#585349',
+    sleeper: '#6a5f52',
+    // 钢轨顶面是磨光的：反照率不高，天光靠金属度抬；这里压到 #6e7378，
+    // 否则在阳光直射下会变成一条刺眼的白楔子（上一版 #9aa0a4 就是这个毛病）。
+    steel: '#6e7378',
+    beam: '#9498a0',
+    pier: '#a3a5a7',
+  };
+
+  function addRailSegment(propBuilder, a, b, line) {
+    const dx = b[0] - a[0], dz = b[1] - a[1];
+    const len = Math.hypot(dx, dz);
+    if (len < 0.6) return;
+    const nx = -dz / len, nz = dx / len;
+    const monorail = line.kind === 'monorail';
+    const halfGauge = monorail ? 0.0 : 0.72;
+    const deckHalf = monorail ? 1.5 : 2.6;
+    const elevated = line.bridge || line.layer > 0;
+    const surfaceY = (x, z) => terrainHeightAt(x, z);
+    /* 高架净空：单轨/铁路在重庆普遍 10–14 m。
+       关键：桥面高度必须按**沿线墩位**插值，而不是「每个顶点各自加固定抬升」——
+       后者会让梁面沿坡面上下锯齿（每个顶点都贴着起伏的地面 +11.5 m）。
+       这里用两端中点处的地面高程做线性插值，得到平顺的刚性梁。 */
+    const clearance = monorail ? 11.5 : 12.5;
+    const lift = elevated ? clearance + Math.max(0, line.layer) * 1.2 : 0.12;
+    const midAx = a[0], midAz = a[1], midBx = b[0], midBz = b[1];
+    const deckA = surfaceY(midAx, midAz) + lift;
+    const deckB = surfaceY(midBx, midBz) + lift;
+    const liftY = (x, z) => {
+      if (!elevated) return surfaceY(x, z) + lift;
+      // 沿 a→b 的投影参数，插值到刚性桥面
+      const vx = b[0] - a[0], vz = b[1] - a[1];
+      const l2 = vx * vx + vz * vz || 1;
+      const t = clamp(((x - a[0]) * vx + (z - a[1]) * vz) / l2, 0, 1);
+      return deckA + (deckB - deckA) * t;
+    };
+
+    const ballast = hexToLinear(RAIL_COL.ballast);
+    const steel = hexToLinear(RAIL_COL.steel);
+
+    // 道砟 / 箱梁顶面
+    const p0 = propBuilder.count;
+    const aL = [a[0] + nx * deckHalf, a[1] + nz * deckHalf];
+    const aR = [a[0] - nx * deckHalf, a[1] - nz * deckHalf];
+    const bL = [b[0] + nx * deckHalf, b[1] + nz * deckHalf];
+    const bR = [b[0] - nx * deckHalf, b[1] - nz * deckHalf];
+    const col = elevated ? hexToLinear(RAIL_COL.beam) : ballast;
+    propBuilder.vertex(aL[0], liftY(aL[0], aL[1]), aL[1], 0, 1, 0, 0, 0, col);
+    propBuilder.vertex(aR[0], liftY(aR[0], aR[1]), aR[1], 0, 1, 0, 1, 0, col);
+    propBuilder.vertex(bR[0], liftY(bR[0], bR[1]), bR[1], 0, 1, 0, 1, 1, col);
+    propBuilder.vertex(bL[0], liftY(bL[0], bL[1]), bL[1], 0, 1, 0, 0, 1, col);
+    propBuilder.quad(p0, p0 + 3, p0 + 2, p0 + 1);
+
+    // 钢轨（单轨只有一根导轨）
+    const rails = monorail ? [0] : [-halfGauge, halfGauge];
+    for (const off of rails) {
+      const rh = 0.16;
+      const s0 = propBuilder.count;
+      const gx = nx * off, gz = nz * off;
+      const ax2 = a[0] + gx, az2 = a[1] + gz;
+      const bx2 = b[0] + gx, bz2 = b[1] + gz;
+      const ay = liftY(ax2, az2) + 0.12;
+      const by = liftY(bx2, bz2) + 0.12;
+      propBuilder.vertex(ax2 + nx * rh, ay, az2 + nz * rh, 0, 1, 0, 0, 0, steel);
+      propBuilder.vertex(ax2 - nx * rh, ay, az2 - nz * rh, 0, 1, 0, 1, 0, steel);
+      propBuilder.vertex(bx2 - nx * rh, by, bz2 - nz * rh, 0, 1, 0, 1, 1, steel);
+      propBuilder.vertex(bx2 + nx * rh, by, bz2 + nz * rh, 0, 1, 0, 0, 1, steel);
+      propBuilder.quad(s0, s0 + 3, s0 + 2, s0 + 1);
+    }
+
+    if (!elevated && !monorail) return;
+
+    // 高架：箱梁腹板 + 支柱
+    if (elevated) {
+      const beam = hexToLinear(RAIL_COL.beam);
+      const depth = monorail ? 1.1 : 1.5;
+      for (const side of [1, -1]) {
+        const ox = nx * deckHalf * side, oz = nz * deckHalf * side;
+        const w0 = propBuilder.count;
+        propBuilder.vertex(a[0] + ox, liftY(a[0], a[1]) - depth, a[1] + oz, -nx * side, 0, -nz * side, 0, 0, beam);
+        propBuilder.vertex(b[0] + ox, liftY(b[0], b[1]) - depth, b[1] + oz, -nx * side, 0, -nz * side, 1, 0, beam);
+        propBuilder.vertex(b[0] + ox, liftY(b[0], b[1]), b[1] + oz, -nx * side, 0, -nz * side, 1, 1, beam);
+        propBuilder.vertex(a[0] + ox, liftY(a[0], a[1]), a[1] + oz, -nx * side, 0, -nz * side, 0, 1, beam);
+        propBuilder.quad(w0, w0 + 1, w0 + 2, w0 + 3);
+      }
+      /* 箱梁底板（soffit）：法线朝下。没有这一面时，梁顶面被背面剔除，
+         从地面看就是「柱子顶着空气」——高架桥最典型的穿帮。 */
+      const s0 = propBuilder.count;
+      propBuilder.vertex(aL[0], liftY(aL[0], aL[1]) - depth, aL[1], 0, -1, 0, 0, 0, beam);
+      propBuilder.vertex(aR[0], liftY(aR[0], aR[1]) - depth, aR[1], 0, -1, 0, 1, 0, beam);
+      propBuilder.vertex(bR[0], liftY(bR[0], bR[1]) - depth, bR[1], 0, -1, 0, 1, 1, beam);
+      propBuilder.vertex(bL[0], liftY(bL[0], bL[1]) - depth, bL[1], 0, -1, 0, 0, 1, beam);
+      propBuilder.quad(s0, s0 + 1, s0 + 2, s0 + 3);
+      // 支柱：每 30 m 一对
+      const pier = hexToLinear(RAIL_COL.pier);
+      const pierEvery = 30;
+      const n = Math.floor(len / pierEvery);
+      for (let i = 0; i <= n; i++) {
+        const t = n ? i / n : 0;
+        const px = a[0] + dx * t, pz = a[1] + dz * t;
+        const groundY = surfaceY(px, pz);
+        const topY = liftY(px, pz) - depth;
+        if (topY - groundY < 2) continue;
+        /* 支柱：单轨是粗墩（真实 2 号线墩身 1.5–2 m 见方），铁路是细高墩。
+           柱顶加一段横梁（盖梁）接到箱梁两侧，视觉上把梁「托住」。 */
+        const pr = monorail ? 0.9 : 1.15;
+        const capHalf = deckHalf + 0.35;
+        // 墩身四棱
+        const corners = [[-pr, -pr], [pr, -pr], [pr, pr], [-pr, pr]];
+        for (let ci = 0; ci < 4; ci++) {
+          const [x0, z0] = corners[ci], [x1, z1] = corners[(ci + 1) % 4];
+          const q0 = propBuilder.count;
+          propBuilder.vertex(px + x0, groundY - 1.0, pz + z0, 0, 0, 1, 0, 0, pier);
+          propBuilder.vertex(px + x1, groundY - 1.0, pz + z1, 0, 0, 1, 1, 0, pier);
+          propBuilder.vertex(px + x1, topY, pz + z1, 0, 0, 1, 1, 1, pier);
+          propBuilder.vertex(px + x0, topY, pz + z0, 0, 0, 1, 0, 1, pier);
+          propBuilder.quad(q0, q0 + 1, q0 + 2, q0 + 3);
+        }
+        // 盖梁：横跨桥面宽度的一条厚板，从墩顶伸到箱梁底
+        const capY0 = topY, capY1 = topY + 0.55;
+        const c0 = propBuilder.count;
+        propBuilder.vertex(px - nx * capHalf, capY0, pz - nz * capHalf, 0, 1, 0, 0, 0, pier);
+        propBuilder.vertex(px + nx * capHalf, capY0, pz + nz * capHalf, 0, 1, 0, 1, 0, pier);
+        propBuilder.vertex(px + nx * capHalf, capY1, pz + nz * capHalf, 0, 1, 0, 1, 1, pier);
+        propBuilder.vertex(px - nx * capHalf, capY1, pz - nz * capHalf, 0, 1, 0, 0, 1, pier);
+        propBuilder.quad(c0, c0 + 3, c0 + 2, c0 + 1);
       }
     }
   }
@@ -1377,10 +1580,26 @@ export function buildRealCity(scene, map, opts = {}) {
         const pb = [a[0] + (b[0] - a[0]) * t1, a[1] + (b[1] - a[1]) * t1];
         // 人行道进 ground builder：地形贴图是细颗粒、无网格线的中性灰，
         // 配浅混凝土顶点色就与粗糙的沥青分开；放进 road builder 会和车行道同材质。
-        if (hasWalk) addSidewalkRibbons(builders.ground, null, pa, pb, width, 3.2, '#8e8b83', road);
-        addRoadRibbon(builders.road, pa, pb, width, road.bridge ? '#e2e5ea' : '#efeee9', ROAD_LIFT, road);
+        if (hasWalk) addSidewalkRibbons(builders.ground, null, pa, pb, width, 3.2, '#8f9295', road);
+        /* 顶点色是沥青贴图的乘数：贴图本身已是中灰（≈#8f），
+           再乘 #efeee9 等于把路面拉到接近纯白（线性 0.86）——阳光下就是一片白楔子。
+           沥青用 0.52 的中灰压暗，桥面混凝土略亮一点。 */
+        addRoadRibbon(builders.road, pa, pb, width, road.bridge ? '#b9bcc2' : '#8a8880', ROAD_LIFT, road);
         addRoadMarkings(builders.road, pa, pb, width, road);
         addRetainingWall(builders.prop, pa, pb, width, road);
+      }
+    }
+    // 铁路：地面线铺道砟 + 钢轨，高架线出箱梁 + 支柱
+    for (const { line, a, b } of railByChunk.get(key) || []) {
+      const segLen = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      // 高架段整段一次成型：墩距由 addRailSegment 的 pierEvery 控制，
+      // 再按 24 m 细分只会在接缝处生成重复支柱。
+      const steps = (line.bridge || line.layer > 0) ? 1 : Math.max(1, Math.ceil(segLen / 24));
+      for (let k = 0; k < steps; k++) {
+        const t0 = k / steps, t1 = (k + 1) / steps;
+        addRailSegment(builders.prop,
+          [a[0] + (b[0] - a[0]) * t0, a[1] + (b[1] - a[1]) * t0],
+          [a[0] + (b[0] - a[0]) * t1, a[1] + (b[1] - a[1]) * t1], line);
       }
     }
     for (const building of buildingsByChunk.get(key) || []) {

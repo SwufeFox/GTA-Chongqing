@@ -317,6 +317,7 @@ export function buildMap() {
     bridges: data.raster.roadBridge,
     roadStats: data.roadStats,
     roads: data.roads,
+    railways: data.railways || [],
     buildings: data.buildings,
     water: data.water,
     landcover: data.landcover,

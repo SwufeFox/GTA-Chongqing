@@ -398,6 +398,7 @@ function featureLines(element) {
 
 const sourceElements = osm.elements.slice().sort((a, b) => a.type.localeCompare(b.type) || a.id - b.id);
 const roads = [];
+const railways = [];
 const buildings = [];
 const water = [];
 const landcover = [];
@@ -444,6 +445,33 @@ function isGreenLandcover(kind) {
 for (const element of sourceElements) {
   const tags = element.tags || {};
   if (tags.highway && element.type === 'way') roads.push(...featureLines(element));
+
+  /* 铁路 / 单轨 / 地铁：重庆最标志性的城市结构（李子坝穿楼单轨、渝中半岛地下地铁）。
+     源数据里有 1 751 条带几何的轨道线，此前完全没导入。 */
+  if (tags.railway && element.type === 'way') {
+    const kind = tags.railway;
+    const lineKind = /^(rail|monorail|subway|light_rail|narrow_gauge|funicular|tram|construction|proposed)$/.test(kind);
+    if (lineKind) {
+      const layer = Math.round(Number(tags.layer) || 0);
+      const isTunnel = tags.tunnel === 'yes' || layer < 0;
+      const isBridge = tags.bridge === 'yes' || tags.bridge === 'viaduct' || layer > 0;
+      for (const line of featureLines(element)) {
+        railways.push({
+          id: line.id,
+          kind,
+          name: line.name || '',
+          layer,
+          bridge: isBridge,
+          tunnel: isTunnel,
+          gauge: Number(tags.gauge) || null,
+          electrified: tags.electrified || null,
+          maxspeed: tags.maxspeed || null,
+          operator: tags.operator || '',
+          centerline: line.centerline,
+        });
+      }
+    }
+  }
 
   if (tags.building && tags.building !== 'no') {
     const polygons = polygonParts(element).map((p) => {
@@ -1270,6 +1298,11 @@ const buildingTuples = buildings.map((building) => {
     building.heightMeters, building.roofShape || '', o, n,
     building.holes.map((hole) => packPoints(hole))];
 });
+const railwayTuples = railways.map((line) => {
+  const [o, n] = packPoints(line.centerline);
+  return [line.id, line.kind, line.name || '', line.layer, line.bridge ? 1 : 0,
+    line.tunnel ? 1 : 0, line.operator || '', o, n];
+});
 const waterTuples = water.map((feature) => [feature.id, feature.kind, feature.name || '',
   feature.widthMeters || 0, packPolygons(feature.polygons)]);
 const landcoverTuples = landcover.map((feature) => [feature.id, feature.kind, feature.name || '',
@@ -1297,12 +1330,14 @@ const moduleText = [
   'const readPoly = (a) => { const p = { outer: readPts(a[0], a[1]), holes: [] }; for (let i = 2; i < a.length; i += 2) p.holes.push(readPts(a[i], a[i + 1])); return p; };',
   `const RAW_ROADS = ${JSON.stringify(roadTuples)};`,
   `const RAW_BUILDINGS = ${JSON.stringify(buildingTuples)};`,
+  `const RAW_RAILWAYS = ${JSON.stringify(railwayTuples)};`,
   `const RAW_WATER = ${JSON.stringify(waterTuples)};`,
   `const RAW_LANDCOVER = ${JSON.stringify(landcoverTuples)};`,
   `const RAW_DISTRICTS = ${JSON.stringify(districtTuples)};`,
   `const RAW_POIS = ${JSON.stringify(poiTuples)};`,
   'const roads = RAW_ROADS.map((r) => ({ id: r[0], highway: r[1], name: r[2], widthMeters: r[3], lanes: r[4], oneway: r[5] < 0 ? null : r[5] === 1, bridge: r[6] === 1, tunnel: r[7] === 1, layer: r[8], centerline: readPts(r[9], r[10]), nodeIds: Array.from(NI.subarray(r[11], r[11] + r[12])) }));',
   'const buildings = RAW_BUILDINGS.map((b) => ({ id: b[0], kind: b[1], name: b[2], levels: b[3], heightMeters: b[4], roofShape: b[5] || null, outline: readPts(b[6], b[7]), holes: b[8].map((h) => readPts(h[0], h[1])) }));',
+  'const railways = RAW_RAILWAYS.map((r) => ({ id: r[0], kind: r[1], name: r[2], layer: r[3], bridge: r[4] === 1, tunnel: r[5] === 1, operator: r[6], centerline: readPts(r[7], r[8]) }));',
   'const water = RAW_WATER.map((w) => ({ id: w[0], kind: w[1], name: w[2], ...(w[3] ? { widthMeters: w[3] } : {}), polygons: w[4].map(readPoly) }));',
   'for (const w of water) w.outline = w.polygons[0].outer;',
   'const landcover = RAW_LANDCOVER.map((l) => ({ id: l[0], kind: l[1], name: l[2], polygons: l[4].map(readPoly) }));',
@@ -1318,7 +1353,7 @@ const moduleText = [
   `  grid: ${JSON.stringify(grid)},`,
   `  terrain: { datumMeters: ${datumMeters}, heightsMeters: F32('${b64(heights)}') },`,
   `  raster: { cells: U8('${b64(cells)}'), road: U8('${b64(road)}'), green: U8('${b64(green)}'), district: I16('${b64(district)}'), roadLayer: I8('${b64(roadLayer)}'), roadBridge: U8('${b64(roadBridge)}'), roadTunnel: U8('${b64(roadTunnel)}') },`,
-  '  districts, roads, buildings, water, landcover, pois,',
+  '  districts, roads, railways, buildings, water, landcover, pois,',
   `  storyAnchors: ${JSON.stringify(storyAnchors)},`,
   `  roadStats: ${JSON.stringify({ ...roadStats, gradePasses, gradeExceptions, bridgeGradeMax, abutmentGradeMax, bridgeGradeExceptions, sculpt: sculptStats })},`,
   `  diagnostics: ${JSON.stringify({ rawElevationMinMeters: rawMin, rawElevationMaxMeters: rawMax, elevationMinMeters: heightsMin, elevationMaxMeters: heightsMax, utmControlEastingMeters: control.easting, utmControlNorthingMeters: control.northing })},`,
@@ -1329,7 +1364,7 @@ writeFileSync(OUTPUT, moduleText);
 
 console.log(`Wrote ${OUTPUT}`);
 console.log(`Grid ${width}x${height} (${count} cells), bounds ${minE},${minN}..${maxE},${maxN} m`);
-console.log(`OSM features: ${roads.length} roads, ${buildings.length} buildings, ${water.length} water, ${landcover.length} landcover, ${districts.length} districts, ${pois.length} POIs`);
+console.log(`OSM features: ${roads.length} roads, ${railways.length} railways, ${buildings.length} buildings, ${water.length} water, ${landcover.length} landcover, ${districts.length} districts, ${pois.length} POIs`);
 console.log(`Road raster: ${roadStats.cells} cells, ${roadStats.components} components; grade passes ${gradePasses}; exceptions ${gradeExceptions.length}`);
 console.log(`Terrain sculpt: cliffs ${sculptStats.cliffs}, terraces ${sculptStats.terraces}, benches ${sculptStats.benches}, ridges ${sculptStats.ridges}`);
 console.log(`Story anchors: ${storyAnchors.length}; SRTM voids filled ${voidCount}; datum ${datumMeters.toFixed(2)} m`);

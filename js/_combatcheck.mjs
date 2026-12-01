@@ -62,6 +62,7 @@ const combat = await import('./combat.js');
 const playerApi = await import('./player.js');
 const npc = await import('./npc.js');
 const veh = await import('./vehicles.js');
+const { boardVehicle } = await import('./street.js');
 
 let fail = 0;
 const ok = (name, cond, extra = '') => {
@@ -136,6 +137,7 @@ const ctx = {
     combat.spawnBullet(muzzle.x, muzzle.y, muzzle.z, dir.x, dir.y, dir.z, dmg, range, true, G.player);
   },
   onShotFired: () => {},
+  onPanicPedestrians: npc.panicPedsAround,
   onMelee: () => {},
   onEnterVehicle: () => {},
 };
@@ -322,17 +324,20 @@ ok('警员误杀不记通缉（wanted/heat 不变）', G.wanted === 0 && G.heat 
 /* 玩家自己打死路人（有警员目击）→ 通缉照常上升 */
 G.wanted = 0;
 G.heat = 0;
+const witnessedX = OPEN.x + 3, witnessedZ = OPEN.z;
+const witnessedY = surfaceHeightAt(witnessedX, witnessedZ);
 const cop2 = {
-  x: 1.5, z: -2, y: 400, hp: 100, dead: false, state: 'walk', civilian: false,
-  isGuard: false, isCop: true, angle: Math.atan2(-1.5, 2), radius: 0.34,
+  x: witnessedX - 1.5, z: witnessedZ + 2, y: surfaceHeightAt(witnessedX - 1.5, witnessedZ + 2),
+  hp: 100, dead: false, state: 'walk', civilian: false,
+  isGuard: false, isCop: true, angle: Math.atan2(1.5, -2), radius: 0.34,
   knockVx: 0, knockVz: 0, hitStun: 0,
 };
 const civ2 = {
-  x: 0, z: 0, y: 400, hp: 20, dead: false, state: 'walk', civilian: true,
+  x: witnessedX, z: witnessedZ, y: witnessedY, hp: 20, dead: false, state: 'walk', civilian: true,
   isGuard: false, isCop: false, angle: 0, radius: 0.34, knockVx: 0, knockVz: 0, hitStun: 0,
 };
 G.npcs = [cop2, civ2];
-combat.spawnBullet(0, 401.2, -2, 0, 0, 1, 30, 60, true, G.player);
+combat.spawnBullet(witnessedX - 2, witnessedY + 1.2, witnessedZ, 1, 0, 0, 30, 60, true, G.player);
 for (let s = 0; s < 12; s++) combat.updateBullets(1 / 60);
 ok('玩家误杀：路人死亡', civ2.dead === true, `hp=${civ2.hp}`);
 ok('玩家开枪仍会升星', G.wanted >= 1 && G.heat > 0, `wanted=${G.wanted} heat=${G.heat}`);
@@ -364,16 +369,16 @@ ok('非玩家打爆车辆不记通缉', G.wanted === 0 && G.heat === 0, `wanted=
 /* (c) 玩家子弹打爆同一类车 → 通缉照常上升 */
 G.wanted = 0;
 G.heat = 0;
-const carB = veh.createVehicle('police', 0, 0, 0, { hp: 10 });  // carDestroy 只对警车报案
-carB.x = 0; carB.z = 0; carB.y = 400;
+const carB = veh.createVehicle('police', witnessedX, witnessedZ, 0, { hp: 10, y: witnessedY });
 const copB = {
-  x: 4, z: 0, y: 400, hp: 1000, dead: false, state: 'walk', civilian: false,
+  x: witnessedX + 4, z: witnessedZ, y: surfaceHeightAt(witnessedX + 4, witnessedZ),
+  hp: 1000, dead: false, state: 'walk', civilian: false,
   isGuard: false, isCop: true, angle: Math.atan2(-1, 0), radius: 0.34,
   knockVx: 0, knockVz: 0, hitStun: 0,
 };
 G.vehicles = [carB];
 G.npcs = [copB];
-combat.spawnBullet(0, 401, -10, 0, 0, 1, 100, 60, true, G.player);
+combat.spawnBullet(witnessedX, witnessedY + 1, witnessedZ - 1.35, 0, 0, 1, 100, 60, true, G.player);
 for (let s = 0; s < 20; s++) combat.updateBullets(1 / 60);
 ok('玩家打爆警车', carB.destroyed === true, `hp=${carB.hp}`);
 ok('玩家打爆车辆会升星', G.wanted >= 1 && G.heat > 0, `wanted=${G.wanted} heat=${G.heat}`);
@@ -474,7 +479,155 @@ ok('clearDecals 清空逻辑表', G.decals.length === 0);
   let swings = 0;
   playerApi.updatePlayer(walker, 1 / 60, punching, camera, canvas, { ...ctx, onMelee: () => swings++ });
   ok('空手点击仍触发挥拳', swings === 1 && walker.punchTimer > 0);
+
+  walking.keys.add('ShiftLeft');
+  for (let frame = 0; frame < 34; frame++) playerApi.updatePlayer(walker, DT, walking, camera, canvas, ctx);
+  walking.axis = () => ({ x: 0, y: 1 });
+  const turnStart = walker.z;
+  let brake = 0;
+  for (let frame = 0; frame < 8; frame++) {
+    playerApi.updatePlayer(walker, DT, walking, camera, canvas, ctx);
+    brake = Math.max(brake, walker.motion.brake);
+  }
+  const carriedForward = walker.z > turnStart + 0.3;
+  for (let frame = 0; frame < 55; frame++) playerApi.updatePlayer(walker, DT, walking, camera, canvas, ctx);
+  ok('冲刺反向先刹步，再转身加速', carriedForward && brake > 0.5 && walker.vz < -6 && Math.cos(walker.angle) < -0.9);
+
+  G.colliders = buildColliderIndex([{ x: walker.x, z: walker.z - 1.3, hw: 2, hd: 0.1 }]);
+  let impact = 0;
+  for (let frame = 0; frame < 12; frame++) {
+    playerApi.updatePlayer(walker, DT, walking, camera, canvas, ctx);
+    impact = Math.max(impact, walker.motion.impact);
+  }
+  const stoppedAtWall = Math.abs(walker.vz) < 0.01;
+  const idleAfterImpact = makeInput();
+  for (let frame = 0; frame < 35; frame++) playerApi.updatePlayer(walker, DT, idleAfterImpact, camera, canvas, ctx);
+  ok('撞墙吸收法向速度并恢复落脚', impact > 0.5 && stoppedAtWall && walker.motion.impact < 0.02 &&
+    walker.footGait.feet.every((foot) => foot.planted));
+  G.colliders = null;
   G.map = map;
+
+  /* ---------- 车辆交接：可见进出、门状态、取消及高速跳车 ---------- */
+  const actor = walker;
+  const idle = makeInput();
+  const doorSounds = [];
+  let entered = 0, exited = 0;
+  const transferCtx = {
+    ...ctx,
+    audio: { sfx(name) { if (name === 'doorOpen' || name === 'doorClose') doorSounds.push(name); } },
+    onEnterVehicle(v) { if (boardVehicle(actor, v, { silent: true })) entered++; },
+    onExitVehicle() { exited++; },
+  };
+  const step = () => playerApi.updatePlayer(actor, DT, idle, camera, canvas, transferCtx);
+  const car = veh.createVehicle('sedan', OPEN.x, OPEN.z, 0, { y: surfaceHeightAt(OPEN.x, OPEN.z) });
+  G.vehicles = [car];
+  const stage = () => playerApi.placePlayer(actor, car.x, car.z - 3.2);
+  stage();
+  G.colliders = buildColliderIndex([
+    { x: car.x, z: car.z - 1.55, hw: 3, hd: 0.16 },
+    { x: car.x, z: car.z + 1.55, hw: 3, hd: 0.16 },
+  ]);
+  ok('两侧车门被堵时拒绝上车', !playerApi.beginVehicleEntry(actor, car) && !actor.entering);
+  G.colliders = null;
+  const acceptedEntry = playerApi.beginVehicleEntry(actor, car);
+  let opened = 0, seatedMotion = false;
+  for (let frame = 0; frame < 160 && actor.entering; frame++) {
+    step();
+    opened = Math.max(opened, car.doorOpen || 0);
+    seatedMotion ||= actor.obj.visible && actor.obj.position.z > car.z - car.wid * 0.5;
+  }
+  ok('车门打开且角色移动到座位后接管车辆', acceptedEntry && opened > 0.95 && seatedMotion &&
+    actor.inVehicle === car && entered === 1 && car.doorOpen === 0 && car.doorSide === 0);
+
+  const acceptedExit = playerApi.beginVehicleExit(actor);
+  const duplicateExit = playerApi.beginVehicleExit(actor);
+  let visibleExit = false;
+  for (let frame = 0; frame < 100 && actor.exiting; frame++) {
+    step();
+    visibleExit ||= actor.inVehicle === car && actor.obj.visible && car.doorOpen > 0.5;
+  }
+  ok('普通下车先演出再交还驾驶权并关门', acceptedExit && !duplicateExit && visibleExit && exited === 1 &&
+    !actor.inVehicle && !car.driver && actor.grounded && car.doorOpen === 0 && car.doorSide === 0 &&
+    doorSounds.join() === 'doorOpen,doorClose,doorOpen,doorClose');
+
+  stage();
+  playerApi.beginVehicleEntry(actor, car);
+  for (let frame = 0; frame < 100 && car.doorOpen < 0.45; frame++) step();
+  const openedBeforeCancel = car.doorOpen >= 0.45;
+  playerApi.placePlayer(actor, car.x, car.z - 3.2);
+  ok('传送取消交接并将门复位', openedBeforeCancel && !actor.entering && car.doorOpen === 0 && car.doorSide === 0);
+
+  boardVehicle(actor, car, { silent: true });
+  car.speed = 12;
+  const health = actor.health;
+  const acceptedJump = playerApi.beginVehicleExit(actor);
+  step();
+  ok('高速跳车保留惯性及伤害', acceptedJump && !actor.inVehicle && actor.obj.visible &&
+    actor.vx > 6 && actor.vy > 0 && actor.health === health - 8 && exited === 2);
+
+  const bridgeX = -1394.61, bridgeZ = 956.17, bridgeAngle = Math.atan2(1081.4, 138.8);
+  const bridgeCell = worldToCell(bridgeX, bridgeZ);
+  const bridgeY = surfaceHeightAt(bridgeX, bridgeZ);
+  const forwardX = Math.cos(bridgeAngle), forwardZ = Math.sin(bridgeAngle);
+  const bridgeWalk = makeInput();
+  bridgeWalk.axis = () => ({ x: 0, y: -1 });
+  G.vehicles = [];
+  actor.angle = Math.PI * 0.5 - bridgeAngle;
+  playerApi.placePlayer(actor, bridgeX, bridgeZ);
+  camera.position.set(bridgeX - forwardX * 4, bridgeY + 2, bridgeZ - forwardZ * 4);
+  camera.lookAt(bridgeX, bridgeY + 1, bridgeZ);
+  for (let frame = 0; frame < 18; frame++) playerApi.updatePlayer(actor, DT, bridgeWalk, camera, canvas, ctx);
+  const walked = Math.hypot(actor.x - bridgeX, actor.z - bridgeZ);
+  bridgeWalk.pressed.add('ControlLeft');
+  for (let frame = 0; frame < 30; frame++) {
+    playerApi.updatePlayer(actor, DT, bridgeWalk, camera, canvas, ctx);
+    bridgeWalk.endFrame();
+  }
+  ok('栅格水面上的桥面可步行和翻滚', !isDrivable(bridgeCell.cx, bridgeCell.cy) && walked > 0.65 &&
+    Math.hypot(actor.x - bridgeX, actor.z - bridgeZ) > walked + 3.6 && actor.grounded);
+
+  const bike = veh.createVehicle('moto', bridgeX, bridgeZ, bridgeAngle, { y: bridgeY });
+  G.vehicles = [bike];
+  playerApi.placePlayer(actor, bridgeX + forwardZ * 1.55, bridgeZ - forwardX * 1.55);
+  const acceptedMount = playerApi.beginVehicleEntry(actor, bike);
+  for (let frame = 0; frame < 160 && actor.entering; frame++) step();
+  const visibleRider = actor.inVehicle === bike && actor.obj.visible;
+  const acceptedDismount = playerApi.beginVehicleExit(actor);
+  for (let frame = 0; frame < 100 && actor.exiting; frame++) step();
+  ok('机车跨骑保持骑手模型可见并正常下车', acceptedMount && visibleRider && acceptedDismount &&
+    actor.grounded && actor.obj.visible && !actor.inVehicle && exited === 3 && doorSounds.length === 5);
+  veh.removeVehicle(car);
+  veh.removeVehicle(bike);
+  G.vehicles = [];
+}
+
+/* ---------- 枪声使附近行人惊慌：只通知一次，使用第一颗弹丸的枪口位置 ---------- */
+{
+  const shooter = makePlayer();
+  const events = [];
+  const firingCtx = {
+    onShotFired: () => events.push('shot'),
+    onPanicPedestrians: (...args) => events.push(args),
+    onShoot: (muzzle) => events.push(muzzle),
+  };
+  const ray = new THREE.Raycaster(new THREE.Vector3(shooter.x, shooter.y + 1.48, shooter.z), new THREE.Vector3(1, 0, 0));
+  G.ammo.shotgun = 1;
+  playerApi.setWeapon(shooter, 'shotgun');
+  playerApi.fire(shooter, ray, playerApi.WEAPONS.shotgun, firingCtx);
+  const [shot, panic, firstMuzzle] = events;
+  ok('霰弹 7 颗只触发一次惊慌，半径 25 米、持续 4.5 秒', events.length === 9 && shot === 'shot' &&
+    panic?.[0] === firstMuzzle?.x && panic?.[1] === firstMuzzle?.z && panic?.[2] === 25 && panic?.[3] === 4.5);
+
+  events.length = 0;
+  shooter.inVehicle = { x: shooter.x, y: shooter.y, z: shooter.z };
+  G.ammo.pistol = 1;
+  playerApi.setWeapon(shooter, 'pistol');
+  const driveBy = makeInput();
+  driveBy.mouse.clicked = true;
+  playerApi.updateDriveBy(shooter, driveBy, camera, canvas, firingCtx);
+  const [drivePanic, driveShot, driveMuzzle] = events;
+  ok('车内射击触发惊慌，半径 28 米、持续 4.5 秒', events.length === 3 && driveShot === 'shot' &&
+    drivePanic?.[0] === driveMuzzle?.x && drivePanic?.[1] === driveMuzzle?.z && drivePanic?.[2] === 28 && drivePanic?.[3] === 4.5);
 }
 
 /* ---------- 结果 ---------- */

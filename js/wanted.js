@@ -18,7 +18,7 @@
      · 人不在圈内、又没人看见 → 连续 STAR_DECAY[wanted] 秒后降一星（一次一颗，不连锁）
    ============================================================ */
 
-import { G, lineOfSight, surfaceHeightAt } from './state.js';
+import { G, surfaceHeightAt } from './state.js';
 import { clamp } from './core.js';
 
 /** 每级通缉需要的热度下限（唯一的热度刻度） */
@@ -56,9 +56,11 @@ const CRIME_STARS = {
    最后已知位置（LKP）与搜索圈
    ============================================================ */
 
-const VISION_CONE = 1.15;      // 追捕视线视锥半角（rad）≈ ±66°
-const PROXIMITY = 22;          // 贴脸察觉半径：不用视线也能发现玩家
-const FOOT_PROXIMITY = 16;     // 徒步警员的贴身察觉半径
+const VISION_COS = Math.cos(1.15); // 追捕视线视锥半角 ≈ ±66°
+const PROXIMITY = 22;          // 近距离忽略朝向，仍要求同层且有视线
+const FOOT_PROXIMITY = 16;
+const GROUND_LEVEL_TOL = 3;
+const AIR_SIGHT_RANGE = 110;
 const SEARCH_SUPPORT = 40;     // 搜索圈外还有这么多米内有警力 → 搜索仍然「有效」
 const DISPATCH_GRACE = 4;      // 刚犯事时的「警方正在赶来」时间：这段时间搜索视为有效
 
@@ -72,10 +74,11 @@ const WITNESS_COS = Math.cos((55 * Math.PI) / 180);
 const CIV_REPORT_DELAY = 6;
 const CIV_REPORT_MAX = 8;
 const CIV_REPORT_R = 120;      // 报案生效时，玩家离案发地不超过这个距离才成立
-const pending = [];            // [{ at, x, z, star }]
+const pending = [];            // [{ at, witnessedAt, x, z, star }]
 
 const lkp = { x: 0, z: 0 };    // 最后已知位置（警察以为玩家在这里）
 let lkpValid = false;
+let lkpAt = -Infinity;
 let searchRadius = 0;          // 当前搜索半径（米）
 let seenNow = false;           // 本帧是否有警察看见玩家
 let unseenTime = 0;            // 连续没被看见的时间
@@ -109,6 +112,7 @@ export function setLkp(x, z, r) {
   lkp.x = x;
   lkp.z = z;
   lkpValid = true;
+  lkpAt = G.time;
   searchRadius = Math.max(R_MIN, r ?? SEARCH_R[G.wanted] ?? R_MIN);
   decayTimer = 0;
   dispatchGrace = DISPATCH_GRACE;
@@ -157,16 +161,16 @@ function starsForHeat(heat) {
  * 每提升一级只给一次反馈（onStarUp）。
  */
 export function raiseStars(n, x, z) {
-  const stars = clamp(Math.round(n) || 0, 1, 5);
   const p = G.player;
-  const px = x ?? p?.x ?? lkp.x;
-  const pz = z ?? p?.z ?? lkp.z;
-  const before = G.wanted;
+  applyStars(n, x ?? p?.x ?? lkp.x, z ?? p?.z ?? lkp.z);
+}
 
+function applyStars(n, x, z) {
+  const stars = clamp(Math.round(n) || 0, 1, 5);
+  const before = G.wanted;
   G.heat = Math.max(G.heat, STAR_HEAT[stars]);
   G.wanted = Math.max(G.wanted, stars);
-  setLkp(px, pz, SEARCH_R[G.wanted]);
-
+  if (x !== undefined) setLkp(x, z, SEARCH_R[G.wanted]);
   if (G.wanted > before) {
     G.onWantedChanged?.(G.wanted);
     onStarUp(G.wanted);
@@ -216,11 +220,71 @@ function onStarUp(stars) {
  * @param fx,fz  观察者前向单位向量
  *               警车 (cos angle, sin angle)；行人 (sin angle, cos angle) —— 两套约定，别混
  */
-function targetInCone(hx, hz, px, pz, fx, fz, minDot = Math.cos(VISION_CONE)) {
+function targetInCone(hx, hz, px, pz, fx, fz, minDot = VISION_COS) {
   const dx = px - hx, dz = pz - hz;
   const d = Math.hypot(dx, dz);
   if (d < 1e-4) return true;               // 贴脸：方向无意义，算看得见
   return (dx * fx + dz * fz) / d >= minDot;
+}
+
+/** 精确检测眼高之间的线段，避免短距离或薄墙落在采样间隙里。 */
+export function hasClearSight(from, fromY, to, toY, clearance = 0) {
+  if (!G.colliders) return true;
+  const dx = to.x - from.x, dz = to.z - from.z;
+  const dy = toY - fromY;
+  const midX = from.x + dx * 0.5, midZ = from.z + dz * 0.5;
+  const list = G.colliders.query(midX, midZ, Math.max(Math.abs(dx), Math.abs(dz)) * 0.5 + clearance);
+  for (const b of list) {
+    let enter = 0, exit = 1;
+    const hw = b.hw + clearance, hd = b.hd + clearance;
+    if (dx) {
+      const a = (b.x - hw - from.x) / dx, c = (b.x + hw - from.x) / dx;
+      enter = Math.max(enter, Math.min(a, c));
+      exit = Math.min(exit, Math.max(a, c));
+    } else if (Math.abs(from.x - b.x) >= hw) continue;
+    if (dz) {
+      const a = (b.z - hd - from.z) / dz, c = (b.z + hd - from.z) / dz;
+      enter = Math.max(enter, Math.min(a, c));
+      exit = Math.min(exit, Math.max(a, c));
+    } else if (Math.abs(from.z - b.z) >= hd) continue;
+    if (enter >= exit) continue;
+    const y0 = fromY + dy * enter, y1 = fromY + dy * exit;
+    if (Math.min(y0, y1) < (b.h ?? Infinity) && Math.max(y0, y1) > (b.baseY ?? -Infinity)) return false;
+  }
+  return true;
+}
+
+function groundContactSees(contact, target, distance, range, proximity, minDot) {
+  if (distance > range) return false;
+  if (distance >= proximity) {
+    const c = Math.cos(contact.angle), s = Math.sin(contact.angle);
+    const fx = contact.isPolice ? c : s, fz = contact.isPolice ? s : c;
+    if (!targetInCone(contact.x, contact.z, target.x, target.z, fx, fz, minDot)) return false;
+  }
+  const y = contact.y ?? surfaceHeightAt(contact.x, contact.z);
+  const ty = target.y ?? surfaceHeightAt(target.x, target.z);
+  if (Math.abs(y - ty) >= GROUND_LEVEL_TOL) {
+    const fromLevel = y - surfaceHeightAt(contact.x, contact.z);
+    const toLevel = ty - surfaceHeightAt(target.x, target.z);
+    if (Math.abs(fromLevel - toLevel) >= GROUND_LEVEL_TOL) return false;
+  }
+  return hasClearSight(contact, y + 1.3, target, ty + 1.2);
+}
+
+function policeContactSees(contact, p, distance) {
+  if (contact.isPoliceHeli) {
+    return distance < AIR_SIGHT_RANGE && hasClearSight(contact, contact.y + 1, p,
+      (p.y ?? surfaceHeightAt(p.x, p.z)) + 1.2);
+  }
+  if (contact.isCop && !contact.dead) return groundContactSees(contact, p, distance, 55, FOOT_PROXIMITY);
+  if (occupiedPoliceCar(contact)) {
+    return groundContactSees(contact, p, distance, p.inVehicle ? 115 : 88, PROXIMITY);
+  }
+  return false;
+}
+
+function occupiedPoliceCar(v) {
+  return v?.isPolice && !v.destroyed && v.driver != null && v.driver !== 'player' && !v.crewOut;
 }
 
 /**
@@ -228,14 +292,12 @@ function targetInCone(hx, hz, px, pz, fx, fz, minDot = Math.cos(VISION_CONE)) {
  * 车辆与行人都只遍历一遍，避免每帧多次全表扫描。
  */
 function scanPolice(p) {
-  const wantRange = p.inVehicle ? 115 : 88;   // 开车时目标更大，更容易被看见
   let seen = false;
   let nearest = Infinity;
   let nearLkp = Infinity;
 
   for (const v of G.vehicles) {
-    if (!v.isPolice || v.destroyed) continue;
-    if (v.driver === 'player') continue;      // 玩家抢走的警车不算警力
+    if (!occupiedPoliceCar(v)) continue;
     const dx = v.x - p.x, dz = v.z - p.z;
     const d = Math.hypot(dx, dz);
     if (d < nearest) nearest = d;
@@ -243,16 +305,7 @@ function scanPolice(p) {
       const dl = Math.hypot(v.x - lkp.x, v.z - lkp.z);
       if (dl < nearLkp) nearLkp = dl;
     }
-    if (seen || d > wantRange) continue;
-
-    // 贴脸：不用视线也发现你
-    if (d < PROXIMITY) { seen = true; continue; }
-
-    /* 朝向判定：警车车头朝着玩家才看得见。车的前向是 (cos angle, sin angle)。 */
-    if (!targetInCone(v.x, v.z, p.x, p.z, Math.cos(v.angle), Math.sin(v.angle))) continue;
-    // 视线遮挡：躲在楼后面就看不见你
-    if (!lineOfSight(v.x, (v.y ?? 0) + 1.3, v.z, p.x, p.y ?? 1.0, p.z)) continue;
-    seen = true;
+    if (!seen) seen = policeContactSees(v, p, d);
   }
 
   // 徒步警员
@@ -264,11 +317,12 @@ function scanPolice(p) {
       const dl = Math.hypot(n.x - lkp.x, n.z - lkp.z);
       if (dl < nearLkp) nearLkp = dl;
     }
-    if (seen || d > 55) continue;
-    if (d < FOOT_PROXIMITY) { seen = true; continue; }
-    /* 行人的前向是 (sin angle, cos angle)（npc.js 的移动约定），和车不一样 */
-    if (!targetInCone(n.x, n.z, p.x, p.z, Math.sin(n.angle), Math.cos(n.angle))) continue;
-    if (lineOfSight(n.x, (n.y ?? 0) + 1.3, n.z, p.x, p.y ?? 1.0, p.z)) seen = true;
+    if (!seen) seen = policeContactSees(n, p, d);
+  }
+
+  for (const h of G.helis || []) {
+    if (lkpValid) nearLkp = Math.min(nearLkp, Math.hypot(h.x - lkp.x, h.z - lkp.z));
+    if (!seen) seen = policeContactSees(h, p, Math.hypot(h.x - p.x, h.z - p.z));
   }
 
   return { seen, nearest, nearLkp };
@@ -277,10 +331,9 @@ function scanPolice(p) {
 /**
  * 有没有警察能看见玩家
  */
-export function policeCanSeePlayer() {
-  const p = G.player;
+export function policeCanSeePlayer(contact = null, p = G.player) {
   if (!p) return false;
-  return scanPolice(p).seen;
+  return contact ? policeContactSees(contact, p, Math.hypot(contact.x - p.x, contact.z - p.z)) : scanPolice(p).seen;
 }
 
 /** 最近的警察/警车距离玩家多远 */
@@ -294,74 +347,50 @@ export function nearestCopDistance() {
    目击报案
    ============================================================ */
 
-/**
- * 报案：有了目击者（警车 / 徒步警员 / 路人）才算数，opts.force 直接成立。
- * @param kind 罪行种类（CRIME_STARS 的键）
- * @param x,z  案发地世界坐标（同时成为新的 LKP）
- * @param opts { force }
- */
+/** 有目击才报案；任务可以指定一名守卫作为即时目击者。 */
 export function reportCrime(kind, x, z, opts = {}) {
   const base = CRIME_STARS[kind];
-  if (!base) return;
+  if (!base) return false;
   if (opts.force) {
     raiseStars(base, x, z);
-    return;
+    return true;
   }
 
   const p = G.player;
-  if (!p) return;
+  if (!p) return false;
   const px = x ?? p.x, pz = z ?? p.z;
-  const py = surfaceHeightAt(px, pz);
-  const eyeY = py + 1.4;
+  const target = { x: px, z: pz, y: px === p.x && pz === p.z ? p.y : undefined };
+  const witnessedBy = (n, range) => groundContactSees(n, target,
+    Math.hypot(n.x - px, n.z - pz), range, 0, WITNESS_COS);
 
-  let witnessed = false;
-  let civilian = false;
-
-  /* 警车：车头 ±55°、70 米内、视线通畅 */
-  for (const v of G.vehicles) {
-    if (!v.isPolice || v.destroyed || v.driver === 'player') continue;
-    const d = Math.hypot(v.x - px, v.z - pz);
-    if (d > WITNESS_CAR_R) continue;
-    if (!targetInCone(v.x, v.z, px, pz, Math.cos(v.angle), Math.sin(v.angle), WITNESS_COS)) continue;
-    if (!lineOfSight(v.x, (v.y ?? 0) + 1.3, v.z, px, eyeY, pz)) continue;
-    witnessed = true;
-    break;
-  }
-
-  /* 徒步警员：脸朝 ±55°、45 米内、视线通畅 */
-  if (!witnessed) {
-    for (const n of G.npcs) {
-      if (!n.isCop || n.dead) continue;
-      const d = Math.hypot(n.x - px, n.z - pz);
-      if (d > WITNESS_COP_R) continue;
-      if (!targetInCone(n.x, n.z, px, pz, Math.sin(n.angle), Math.cos(n.angle), WITNESS_COS)) continue;
-      if (!lineOfSight(n.x, (n.y ?? 0) + 1.3, n.z, px, eyeY, pz)) continue;
-      witnessed = true;
-      break;
-    }
-  }
-
-  /* 路人：30 米内视线通畅 → 6 秒后跑去报案 */
-  if (!witnessed) {
-    for (const n of G.npcs) {
-      if (n.isCop || n.dead) continue;
-      const d = Math.hypot(n.x - px, n.z - pz);
-      if (d > WITNESS_CIV_R) continue;
-      if (!lineOfSight(n.x, (n.y ?? 0) + 1.3, n.z, px, eyeY, pz)) continue;
-      civilian = true;
-      break;
-    }
-  }
-
-  if (witnessed) {
+  if (opts.witness) {
+    const n = opts.witness;
+    if (!n.isGuard || n.dead || !witnessedBy(n, WITNESS_COP_R)) return false;
     raiseStars(base, px, pz);
-    return;
+    return true;
   }
 
-  if (civilian) {
-    if (pending.length >= CIV_REPORT_MAX) pending.shift();
-    pending.push({ at: G.time + CIV_REPORT_DELAY, x: px, z: pz, star: base });
+  for (const v of G.vehicles) {
+    if (!occupiedPoliceCar(v)) continue;
+    if (!witnessedBy(v, WITNESS_CAR_R)) continue;
+    raiseStars(base, px, pz);
+    return true;
   }
+
+  let civilian = false;
+  for (const n of G.npcs) {
+    if (n.dead) continue;
+    if (n.isCop && witnessedBy(n, WITNESS_COP_R)) {
+      raiseStars(base, px, pz);
+      return true;
+    }
+    if (!n.isCop && !n.isGuard && !civilian && witnessedBy(n, WITNESS_CIV_R)) civilian = true;
+  }
+
+  if (!civilian) return false;
+  if (pending.length >= CIV_REPORT_MAX) pending.shift();
+  pending.push({ at: G.time + CIV_REPORT_DELAY, witnessedAt: G.time, x: px, z: pz, star: base });
+  return true;
 }
 
 /** 处理路人延迟报案（时间到 + 玩家还在案发地附近才成立） */
@@ -371,7 +400,12 @@ function processPending(p) {
     if (G.time < it.at) continue;
     pending.splice(i, 1);
     if (Math.hypot(p.x - it.x, p.z - it.z) > CIV_REPORT_R) continue;  // 早跑远了：这通电话没用
-    raiseStars(it.star, it.x, it.z);
+    if (lkpValid && it.witnessedAt < lkpAt) {
+      applyStars(it.star);
+    } else {
+      raiseStars(it.star, it.x, it.z);
+      lkpAt = it.witnessedAt;
+    }
   }
 }
 
@@ -415,6 +449,7 @@ export function updateWanted(dt) {
     // 被看见：LKP 刷新到真实位置，搜索圈迅速收拢
     lkp.x = p.x;
     lkp.z = p.z;
+    lkpAt = G.time;
     searchRadius = Math.max(R_MIN, searchRadius - R_SHRINK * dt);
     unseenTime = 0;
     decayTimer = 0;

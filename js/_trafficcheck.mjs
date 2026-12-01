@@ -32,12 +32,13 @@ globalThis.localStorage = { _d: {}, getItem(k) { return this._d[k] ?? null; }, s
 globalThis.performance = globalThis.performance || { now: () => Date.now() };
 
 const THREE = await import('../vendor/three.module.js');
-const { buildMap, MAP_W, MAP_H, CELL, WORLD_MIN_X, WORLD_MIN_Z } = await import('./mapdata.js');
+const { buildMap, MAP_W, MAP_H, CELL, CELL_LAND, CELL_WATER, WORLD_MIN_X, WORLD_MIN_Z } = await import('./mapdata.js');
 const { G, buildColliderIndex, worldToCell } = await import('./state.js');
 const vehicles = await import('./vehicles.js');
 const { buildCity } = await import('./city.js');
 const { buildStreetProps } = await import('./props.js');
 const { buildRoadNetwork } = await import('./world/roadnet.js');
+const { bridge } = await import('./world/storybridge.js');
 
 const secs = Number(process.argv[2] || 20);
 
@@ -358,6 +359,9 @@ function boxTest(seconds = 20) {
   if (!pick) return { skip: true };
 
   const ex = pick.exit, ap = pick.appr;
+  // 单一授权出口，验证不能改道时的等候和恢复。
+  const exits = net.laneNext[ap.id];
+  net.laneNext[ap.id] = exits.filter((option) => (option.isLink ? option.next : option) === ex);
   const ux = (ex.bx - ex.ax) / ex.length, uz = (ex.bz - ex.az) / ex.length;
   G.player.x = ap.ax;
   G.player.z = ap.az;
@@ -414,6 +418,7 @@ function boxTest(seconds = 20) {
     vehicles.resolveVehicleCollisions();
     released = queued.some((v) => v.lane === ex && Math.hypot(v.x - ex.ax, v.z - ex.az) > 4);
   }
+  net.laneNext[ap.id] = exits;
   return { inBox, frames, boxHeld, released };
 }
 
@@ -519,8 +524,170 @@ if (process.env.VERBOSE) {
   if (civil.worst) console.log('  按车道分类的最差值:', civil.worst);
 }
 
+function crossingTest() {
+  const net = G.roadnet;
+  const lane = net.lanes.find((l) => !l.spur && l.pts?.length === 4 && l.length > 120 && net.laneNext[l.id]?.length &&
+    Array.from({ length: 11 }, (_, i) => 20 + i * 4).every((s) => {
+      const x = l.ax + Math.cos(l.angle) * s, z = l.az + Math.sin(l.angle) * s;
+      return !G.colliders.query(x, z, 3).some((b) => Math.abs(b.x - x) < b.hw + 3 && Math.abs(b.z - z) < b.hd + 3);
+    }));
+  if (!lane) return null;
+  for (const v of [...G.vehicles]) vehicles.removeVehicle(v);
+  const ux = Math.cos(lane.angle), uz = Math.sin(lane.angle);
+  const x = lane.ax + ux * 20, z = lane.az + uz * 20;
+  const ped = { crossing: true, x: x + ux * 17, z: z + uz * 17 };
+  ped.y = surfaceAt(ped.x, ped.z);
+  const car = vehicles.createVehicle('sedan', x, z, lane.angle, { driver: 'ai', speed: 12, vx: ux * 12, vz: uz * 12 });
+  const first = net.laneNext[lane.id][0];
+  car.lane = lane;
+  car.trip = { route: [first.isLink ? first.next : first], idx: 0 };
+  G.vehicles.push(car);
+  const step = () => { G.time += DT; vehicles.updateVehicle(car, DT, { lod: false }); };
+  G.npcs.push(ped);
+  let clearance = Infinity;
+  for (let i = 0; i < 180; i++) {
+    step();
+    clearance = Math.min(clearance, (ped.x - car.x) * ux + (ped.z - car.z) * uz - car.len * 0.5);
+  }
+  const held = Math.abs(car.speed) < 0.25;
+  // 同一平面坐标处的高架人行道不应阻塞当前车道。
+  ped.y += 6;
+  for (let i = 0; i < 180; i++) step();
+  G.npcs.pop();
+  return { held, clearance, released: (car.x - ped.x) * ux + (car.z - ped.z) * uz > 5 };
+}
+
+function incidentTest() {
+  const net = G.roadnet;
+  for (const v of [...G.vehicles]) vehicles.removeVehicle(v);
+  for (const lane of net.lanes) {
+    if (lane.isLink || lane.spur || lane.pts?.length !== 4 || lane.length < 45) continue;
+    const choices = (net.laneNext[lane.id] || [])
+      .filter((l) => l.isLink && !l.noTraffic && !l.uTurn && l.next && !l.next.spur && l.next.length > 35);
+    if (choices.length < 2 || net.nodes[lane.to]?.deg < 3) continue;
+    const blocked = choices[0].next;
+    const wx = blocked.ax + Math.cos(blocked.angle) * 5, wz = blocked.az + Math.sin(blocked.angle) * 5;
+    const wreck = vehicles.createVehicle('sedan', wx, wz, blocked.angle + Math.PI / 2);
+    wreck.destroyed = true;
+    const x = lane.bx - Math.cos(lane.angle) * 16, z = lane.bz - Math.sin(lane.angle) * 16;
+    const car = vehicles.createVehicle('sedan', x, z, lane.angle, { driver: 'ai' });
+    car.lane = lane;
+    car.trip = { route: [blocked], idx: 0 };
+    G.vehicles.push(wreck, car);
+    let yielded = false, enteredBlocked = false, passed = false, deviation = 0;
+    for (let i = 0; i < 15 * 60; i++) {
+      G.time += DT;
+      vehicles.updateVehicle(car, DT, { lod: false });
+      yielded ||= car.boxBlocked;
+      enteredBlocked ||= car.lane === blocked || car.lane?.next === blocked;
+      deviation = Math.max(deviation, net.laneDistance(car.x, car.z));
+      passed = !!car.lane && car.lane !== lane && !car.lane.isLink && !enteredBlocked;
+      if (passed) break;
+    }
+    vehicles.removeVehicle(wreck);
+    vehicles.removeVehicle(car);
+    return { yielded, enteredBlocked, passed, deviation };
+  }
+  return null;
+}
+
+function handlingTest() {
+  const prevMap = G.map, prevColliders = G.colliders, prevWetness = G.roadWetness;
+  const height = new Float32Array(MAP_W * MAP_H);
+  const cells = new Uint8Array(height.length);
+  const road = new Uint8Array(height.length);
+  const cx = Math.floor(MAP_W / 2), cy = Math.floor(MAP_H / 2);
+  const x = WORLD_MIN_X + (cx + 0.5) * CELL, z = WORLD_MIN_Z + (cy + 0.5) * CELL;
+  const kinds = ['sports', 'sedan', 'truck'];
+  const results = {};
+  try {
+    G.map = { height, cells, road, roads: [] };
+    G.colliders = null;
+    const setGrade = (grade) => {
+      for (let j = cy - 3; j <= cy + 3; j++) {
+        for (let k = cx - 3; k <= cx + 3; k++) {
+          const i = j * MAP_W + k;
+          height[i] = (k - cx) * CELL * grade + 20;
+          road[i] = 1;
+          cells[i] = CELL_LAND;
+        }
+      }
+    };
+    const drive = (kind, speed, wet, controls, frames, untilStopped = false) => {
+      G.roadWetness = wet;
+      const v = vehicles.createVehicle(kind, x, z, 0, { driver: 'player', speed, vx: speed });
+      let peakPitch = 0;
+      const ctx = { controls };
+      for (let i = 0; i < frames; i++) {
+        G.time += DT;
+        vehicles.updateVehicle(v, DT, ctx);
+        peakPitch = Math.max(peakPitch, -v.loadPitch);
+        if (untilStopped && Math.abs(v.speed) < 0.04) break;
+      }
+      const result = { distance: v.x - x, speed: v.speed, yaw: v.angle, peakPitch, terrainPitch: v.pitch };
+      vehicles.removeVehicle(v);
+      return result;
+    };
+    for (const kind of kinds) {
+      setGrade(0);
+      const dry = drive(kind, 15, 0, { brake: 1 }, 180, true);
+      const wet = drive(kind, 15, 1, { brake: 1 }, 180, true);
+      const turn = drive(kind, 13, 0, { steer: 1 }, 18);
+      const wetTurn = drive(kind, 13, 1, { steer: 1 }, 18);
+      const flatReverse = drive(kind, -4, 0, {}, 30);
+      setGrade(-0.15);
+      const downhill = drive(kind, 15, 1, { brake: 1 }, 240, true);
+      const uphillReverse = drive(kind, -4, 0, {}, 30);
+      results[kind] = { dry, wet, turn, wetTurn, downhill, flatReverse, uphillReverse };
+    }
+  } finally {
+    G.map = prevMap;
+    G.colliders = prevColliders;
+    G.roadWetness = prevWetness;
+  }
+  return results;
+}
+
+function bridgeDriveTest() {
+  const results = [];
+  for (const id of bridge.osmWayIds) {
+    const road = G.map.roads.find((item) => item.id === id);
+    if (!road) continue;
+    for (let k = 1; k < road.centerline.length; k++) {
+      const [ax, az] = road.centerline[k - 1], [bx, bz] = road.centerline[k];
+      const length = Math.hypot(bx - ax, bz - az);
+      const ux = (bx - ax) / length, uz = (bz - az) / length;
+      let waterRun = 0;
+      for (let s = 0; s <= length; s++) {
+        const { cx, cy } = worldToCell(ax + ux * s, az + uz * s);
+        waterRun = G.map.cells[cy * MAP_W + cx] === CELL_WATER ? waterRun + 1 : 0;
+        if (waterRun < 26) continue;
+        const x = ax + ux * (s - 21), z = az + uz * (s - 21);
+        const v = vehicles.createVehicle('sedan', x, z, Math.atan2(uz, ux), {
+          driver: 'player', speed: 6, vx: ux * 6, vz: uz * 6,
+        });
+        const ctx = { controls: { throttle: 0.3 } };
+        for (let i = 0; i < 60; i++) {
+          G.time += DT;
+          vehicles.updateVehicle(v, DT, ctx);
+        }
+        results.push({ id, distance: Math.hypot(v.x - x, v.z - z), damage: v.maxHp - v.hp });
+        vehicles.removeVehicle(v);
+        break;
+      }
+      if (results.at(-1)?.id === id) break;
+    }
+  }
+  return results;
+}
+
+const crossing = crossingTest();
+const incident = incidentTest();
+const handling = handlingTest();
+const bridgeDrives = bridgeDriveTest();
+if (process.env.VERBOSE) console.log('过街和事故', crossing, incident, '驾驶', handling);
 const fails = [];
-if (ai.length < 20) fails.push(`AI 车只有 ${ai.length} 辆（期望 ≥20）`);
+if (ai.length !== 24) fails.push(`AI 车有 ${ai.length} 辆（期望 24）`);
 /* 真实 OSM 道路是曲线折线，路口比原 30 m 正交网格宽；车辆被碰撞挤开后
    需要几帧回正。目标仍是「车在车道走廊内」，但不再用旧网格的 1.2 m 票面值：
    实测最大 2.8 m，仍在 3 m 车道走廊内。 */
@@ -562,6 +729,30 @@ if (box.skip) {
   if (box.inBox > box.frames * 0.01) fails.push(`不堵箱：堵箱帧 ${box.inBox}/${box.frames} > 1%`);
   if (!box.released) fails.push('不堵箱：出口清空后车流未恢复');
 }
+
+if (!crossing?.held || !crossing.released || crossing.clearance < 0.75) fails.push(`未安全让行或跨层车流未恢复 ${JSON.stringify(crossing)}`);
+if (!incident?.yielded || !incident.passed || incident.enteredBlocked || incident.deviation >= 4) {
+  fails.push(`事故占道后未在 4 m 内安全改道 ${JSON.stringify(incident)}`);
+}
+if (bridgeDrives.length !== bridge.osmWayIds.length || bridgeDrives.some(({ distance, damage }) => distance < 6 || damage > 0)) {
+  fails.push(`重庆长江大桥过水车道不可驾驶 ${JSON.stringify(bridgeDrives)}`);
+}
+const { sports, sedan, truck } = handling;
+if (!(sports.dry.distance + 1 < sedan.dry.distance && sedan.dry.distance + 1 < truck.dry.distance &&
+      sports.turn.yaw > sedan.turn.yaw * 1.18 && sedan.turn.yaw > truck.turn.yaw * 1.35 &&
+      truck.dry.peakPitch > sedan.dry.peakPitch * 1.2 && sedan.dry.peakPitch > sports.dry.peakPitch * 1.2)) {
+  fails.push('车型制动、转向或悬架俯仰差异不足');
+}
+for (const [kind, h] of Object.entries(handling)) {
+  if (!(Math.abs(h.dry.speed) < 0.04 && Math.abs(h.wet.speed) < 0.04 && Math.abs(h.downhill.speed) < 0.04 &&
+        h.wet.distance > h.dry.distance * 1.16 && h.wetTurn.yaw < h.turn.yaw &&
+        h.downhill.distance > h.wet.distance + 0.3 && h.downhill.terrainPitch < -0.12 &&
+        Math.abs(h.uphillReverse.speed) < Math.abs(h.flatReverse.speed) - 0.2)) {
+    fails.push(`${kind}: 湿地或坡道控制异常 ${JSON.stringify(h)}`);
+  }
+}
+console.log(`制动距离（跑车 / 轿车 / 卡车，m） 干地 ${[sports, sedan, truck].map((h) => h.dry.distance.toFixed(2)).join(' / ')} · 湿地 ${[sports, sedan, truck].map((h) => h.wet.distance.toFixed(2)).join(' / ')} · 湿地下坡 ${[sports, sedan, truck].map((h) => h.downhill.distance.toFixed(2)).join(' / ')}`);
+console.log(`18 帧转向（跑车 / 轿车 / 卡车，°） 干地 ${[sports, sedan, truck].map((h) => (h.turn.yaw * DEG).toFixed(1)).join(' / ')} · 湿地 ${[sports, sedan, truck].map((h) => (h.wetTurn.yaw * DEG).toFixed(1)).join(' / ')}`);
 
 const summary = `trafficcheck ${secs}s: ${ai.length} AI · dev ${maxDev.toFixed(2)}m · stuck20 ${stuck20} · offroad ${offroadCars.length} · bldg ${bldgCars.length} · wheel ${wheelMax.toFixed(3)}m · ${avgSpeed.toFixed(1)} m/s · civ@junction max ${civil.max}m / ${civil.overShare}% >1.2m · shove final ${shove?.finalOff.toFixed(2)}m · box jams ${box.skip ? 'n/a' : box.inBox} · kerbRoll ${pose.kerb ? (pose.kerb.roll * 57.2957795).toFixed(1) : 'n/a'}°`;
 if (fails.length) {

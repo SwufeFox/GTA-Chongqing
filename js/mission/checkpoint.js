@@ -10,19 +10,7 @@
    重复恢复是幂等的：上一次还原出来的车会先收掉，不会复制出第二辆。
    ============================================================ */
 
-import { G } from '../state.js';
-import { AMMO_CEIL } from '../economy.js';
-import { placePlayer } from '../player.js';
-import { createVehicle, removeVehicle } from '../vehicles.js';
-import { boardVehicle } from '../street.js';
-import { clearWanted } from '../wanted.js';
-import { clearPursuit } from '../police.js';
-import { saveGame } from '../save.js';
-import { beginObjective, clearObjective, stopActivity, snapToRoad } from '../jobs.js';
-
-/** 上一次由检查点还原出来的车：重复 restore 时先收掉，避免复制车辆 */
-let restoredVeh = null;
-
+import { resetDriver } from '../world/driver.js';
 const num = (v, dflt = 0) => {
   const n = Number(v);
   return Number.isFinite(n) ? n : dflt;
@@ -30,147 +18,144 @@ const num = (v, dflt = 0) => {
 const clampNum = (v, lo, hi, dflt) => Math.min(hi, Math.max(lo, num(v, dflt)));
 
 /** 只保留已知枪械的合法发数（存档 / 旧检查点都可能带脏值） */
-function sanitizeAmmo(raw) {
+function sanitizeAmmo(raw, ammoLimits) {
   const out = {};
   if (!raw || typeof raw !== 'object') return out;
-  for (const key of Object.keys(AMMO_CEIL)) {
-    out[key] = Math.min(AMMO_CEIL[key], Math.max(0, Math.round(num(raw[key], 0))));
+  for (const key of Object.keys(ammoLimits)) {
+    out[key] = Math.min(ammoLimits[key], Math.max(0, Math.round(num(raw[key], 0))));
   }
   return out;
 }
 
-/** 把玩家从任意车上摘下来，别给旧车留下 driver==='player' */
-function detachPlayerFromVehicle(p) {
-  const v = p?.inVehicle;
-  if (v) {
-    v.driver = null;
-    v.throttle = 0;
-    v.steer = 0;
-    v.handbrake = false;
-    v.brake = 0.35;
+export function createCheckpoints(game, {
+  ammoLimits, snapToRoad, placePlayer, createVehicle, removeVehicle, boardVehicle,
+  clearWanted, clearPursuit, beginObjective, clearObjective, stopActivity,
+  getSearch, restoreSearch, legacyArrival,
+}) {
+  let restoredVehicle = null;
+
+  function releaseRestoredVehicle() {
+    const vehicle = restoredVehicle;
+    restoredVehicle = null;
+    if (!vehicle) return;
+    if (game.player?.inVehicle === vehicle) resetDriver(game.player);
+    if (game.vehicles.includes(vehicle)) removeVehicle(vehicle);
   }
-  if (p) {
-    p.inVehicle = null;
-    p.entering = null;
-    p.obj.visible = true;
-    p.ads = false;
-  }
-  G.inVehicle = null;
-}
 
-/** 收掉上一次检查点还原出来的那辆车（玩家开着也一起摘掉） */
-function releaseRestoredVehicle() {
-  const v = restoredVeh;
-  restoredVeh = null;
-  if (!v) return;
-  if (G.player?.inVehicle === v) detachPlayerFromVehicle(G.player);
-  if (G.vehicles.includes(v)) removeVehicle(v);
-}
+  function capture(step) {
+    const mission = game.mission;
+    const player = game.player;
+    if (!mission || !player) return null;
+    const objectives = mission.chapter?.objectives;
+    if (!Array.isArray(objectives) || !objectives.length) return null;
+    const at = Math.round(num(step, -1));
+    if (at < 0 || at >= objectives.length) return null;
 
-/** 抓取检查点：写进 G.mission.checkpoint 并落盘 */
-export function captureCheckpoint(step) {
-  const m = G.mission;
-  const p = G.player;
-  if (!m || !p) return null;
-  const objectives = m.chapter?.objectives;
-  if (!Array.isArray(objectives) || !objectives.length) return null;
-  // 已经跑到目标数组外面（完成章）→ 不再覆盖上一个有效检查点
-  const at = Math.round(num(step, -1));
-  if (at < 0 || at >= objectives.length) return null;
-
-  const spot = snapToRoad(p.x, p.z);
-  const cp = {
-    step: at,
-    /* 检查点是「这个目标重新开始」：满血重来，不再带着上一轮的血量 */
-    hp: 100,
-    armor: clampNum(p.armor, 0, 100, 0),
-    ammo: sanitizeAmmo(G.ammo),
-    x: num(spot.x, p.x),
-    z: num(spot.z, p.z),
-    angle: num(p.angle, 0),
-    veh: p.inVehicle && typeof p.inVehicle.type === 'string' ? p.inVehicle.type : null,
-    chapter: num(m.chapter?.index, G.chapterIndex),
-  };
-  m.checkpoint = cp;
-  saveGame();
-  return cp;
-}
-
-/** 从检查点恢复：清掉残留目标 / 通缉，复位玩家，重放该目标 */
-export function restoreCheckpoint() {
-  const m = G.mission;
-  const cp = m?.checkpoint;
-  const p = G.player;
-  if (!m || !cp || !p) return false;
-
-  const objectives = m.chapter?.objectives;
-  if (!Array.isArray(objectives) || !objectives.length) return false;
-  // 检查点必须属于当前这一单；step 越界说明检查点已过期 → 让调用方退化成整单重开
-  if (num(cp.chapter, -1) !== num(m.chapter?.index, G.chapterIndex)) return false;
-  const step = Math.round(num(cp.step, -1));
-  if (!Number.isFinite(step) || step < 0 || step >= objectives.length) return false;
-
-  clearObjective();
-  clearWanted();
-  clearPursuit();
-  if (G.activity) stopActivity();
-  releaseRestoredVehicle();
-  detachPlayerFromVehicle(p);
-
-  const x = num(cp.x, p.x);
-  const z = num(cp.z, p.z);
-  const angle = num(cp.angle, p.angle ?? 0);
-
-  p.armor = clampNum(cp.armor, 0, 100, 0);
-  if (cp.ammo) G.ammo = { ...G.ammo, ...sanitizeAmmo(cp.ammo) };
-
-  p.angle = angle;
-  placePlayer(p, x, z);
-  p.health = clampNum(cp.hp, 1, 100, 100);
-  p.alive = true;
-  p.ads = false;
-  p.roll = null;
-  p.rollCd = 0;
-  p.rollVisual = 0;
-  p.recoil = 0;
-  p.punchTimer = 0;
-  p.aimHoldTimer = 0;
-  p.hurtCooldown = 0;
-  p.entering = null;
-  p.obj.visible = true;
-
-  if (cp.veh) {
-    let v = null;
-    try {
-      v = createVehicle(cp.veh, x, z, angle, { driver: null, speed: 0 });
-    } catch { v = null; }               // 未知车型 / 资源异常：退回步行，别让检查点炸掉
-    if (v) {
-      v.parked = false;
-      G.vehicles.push(v);
-      // silent：读档 / 重试不是抢车，不能触发报案、上星或「征用车辆」浮标
-      if (boardVehicle(p, v, { silent: true })) restoredVeh = v;
-      else { v.driver = null; v.brake = 0.35; }
+    const vehicle = player.inVehicle;
+    const spot = vehicle || (mission.chapter.site ? player : snapToRoad(player.x, player.z));
+    const checkpoint = {
+      step: at,
+      hp: 100,
+      armor: clampNum(player.armor, 0, 100, 0),
+      ammo: sanitizeAmmo(game.ammo, ammoLimits),
+      x: num(spot.x, player.x),
+      z: num(spot.z, player.z),
+      angle: num(vehicle?.angle, num(player.angle, 0)),
+      veh: typeof vehicle?.type === 'string' ? vehicle.type : null,
+      chapter: num(mission.chapter?.index, game.chapterIndex),
+    };
+    if (mission.chapter.checkpointLayout) {
+      checkpoint.layout = mission.chapter.checkpointLayout;
+      checkpoint.approach = mission.approach ?? null;
+      checkpoint.witnessed = !!mission.witnessed;
+      if (game.wanted > 0) checkpoint.search = getSearch?.();
     }
+    mission.checkpoint = checkpoint;
+    return checkpoint;
   }
 
-  m.step = step;
-  m.done = false;
-  m.timer = 0;
-  m.checkpoint = { ...cp, step };
-  G.currentObjective = beginObjective(objectives[step]);
-  if (G.currentObjective) G.currentObjective.label = objectives[step].label;
+  function restore() {
+    const mission = game.mission;
+    const cp = mission?.checkpoint;
+    const player = game.player;
+    if (!mission || !cp || !player) return false;
+    const objectives = mission.chapter?.objectives;
+    if (!Array.isArray(objectives) || !objectives.length) return false;
+    if (num(cp.chapter, -1) !== num(mission.chapter?.index, game.chapterIndex)) return false;
+    const step = Math.round(num(cp.step, -1));
+    if (step < 0 || step >= objectives.length) return false;
 
-  G.mode = 'play';
-  document.getElementById('result')?.classList.add('hidden');
-  const hud = document.getElementById('hud');
-  hud?.classList.remove('hidden');
-  hud?.setAttribute('aria-hidden', 'false');
-  return true;
-}
+    clearObjective();
+    clearWanted();
+    clearPursuit();
+    if (game.activity) stopActivity();
+    releaseRestoredVehicle();
+    resetDriver(player);
 
-/** 丢掉检查点（完成整单 / 放弃时调用） */
-export function clearCheckpoint() {
-  if (G.mission) G.mission.checkpoint = null;
-  // 还原出来的车从此算普通载具，不再随下一次恢复被删除
-  restoredVeh = null;
+    const layout = mission.chapter.checkpointLayout;
+    const oldArrival = layout && cp.layout !== layout && step > 0 ? legacyArrival?.(mission.chapter.site) : null;
+    const x = num(oldArrival?.x ?? cp.x, player.x);
+    const z = num(oldArrival?.z ?? cp.z, player.z);
+    const angle = num(cp.angle, player.angle ?? 0);
+    player.armor = clampNum(cp.armor, 0, 100, 0);
+    if (cp.ammo) game.ammo = { ...game.ammo, ...sanitizeAmmo(cp.ammo, ammoLimits) };
+    player.angle = angle;
+    placePlayer(player, x, z);
+    player.health = clampNum(cp.hp, 1, 100, 100);
+    player.alive = true;
+    player.roll = null;
+    player.rollCd = 0;
+    player.rollVisual = 0;
+    player.recoil = 0;
+    player.punchTimer = 0;
+    player.aimHoldTimer = 0;
+    player.hurtCooldown = 0;
+
+    if (cp.veh) {
+      // Reloading a scene can seed the original parked vehicle again.
+      let vehicle = game.vehicles.find((candidate) => !candidate.destroyed && !candidate.driver
+        && candidate.type === cp.veh && (candidate.x - x) ** 2 + (candidate.z - z) ** 2 < 0.5 ** 2);
+      if (!vehicle) {
+        try {
+          vehicle = createVehicle(cp.veh, x, z, angle, { y: player.y, driver: null, speed: 0, occupants: 0 });
+        } catch { /* An unavailable vehicle leaves the player on foot. */ }
+        if (vehicle) game.vehicles.push(vehicle);
+      }
+      if (vehicle) {
+        vehicle.x = x;
+        vehicle.y = player.y;
+        vehicle.z = z;
+        vehicle.angle = angle;
+        vehicle.speed = 0;
+        vehicle.vx = 0;
+        vehicle.vz = 0;
+        if (vehicle.mesh) {
+          vehicle.mesh.position.set(x, player.y, z);
+          vehicle.mesh.rotation.y = -angle;
+        }
+        if (boardVehicle(player, vehicle, { silent: true })) restoredVehicle = vehicle;
+        else { vehicle.driver = null; vehicle.brake = 0.35; }
+      }
+    }
+
+    mission.step = step;
+    mission.done = false;
+    mission.timer = 0;
+    mission.approach = cp.approach ?? null;
+    mission.witnessed = !!cp.witnessed;
+    mission.checkpoint = { ...cp, x, z, step, ...(layout ? { layout } : {}) };
+    if (cp.search) restoreSearch?.(cp.search);
+    game.currentObjective = beginObjective(objectives[step]);
+    if (game.currentObjective) game.currentObjective.label = objectives[step].label;
+    game.mode = 'play';
+    return true;
+  }
+
+  function clear() {
+    if (game.mission) game.mission.checkpoint = null;
+    // The restored vehicle now belongs to regular traffic cleanup.
+    restoredVehicle = null;
+  }
+
+  return { capture, restore, clear };
 }

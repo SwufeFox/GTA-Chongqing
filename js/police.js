@@ -12,11 +12,12 @@
    由 police.js 直接写 throttle / steer，目标就是 LKP。
    ============================================================ */
 
-import { G, worldToCell, isDrivable, isRoad, terrainHeightAt, lineOfSight, isInViewFrustum } from './state.js';
+import { G, worldToCell, isDrivableAt, isRoad, terrainHeightAt, isInViewFrustum } from './state.js';
 import { createVehicle, removeVehicle } from './vehicles.js';
 import { spawnPed, disposePed } from './npc.js';
 import {
   wantedPressure, getLastKnownPos, getSearchRadius, isSearched, isPlayerSeen,
+  hasClearSight, policeCanSeePlayer,
 } from './wanted.js';
 import { clamp, randRange, makeRng, normAngle, angleDiff } from './core.js';
 import { updateHelis, clearHelis } from './police/heli.js';
@@ -65,9 +66,7 @@ export function updatePolice(dt) {
   const pressure = wantedPressure();
   const seen = isPlayerSeen();
   const searched = isSearched();
-  /* getLastKnownPos() 每次都会新建对象；没有 LKP 时直接复用玩家对象（只读 x/z），
-     避免这一行在每帧的追捕循环里制造垃圾。 */
-  const lkp = getLastKnownPos() || p;
+  const lkp = getLastKnownPos();
 
   /* ---- 升星 / 清零：无线电里的增援与收队 ---- */
   watchStars();
@@ -96,10 +95,10 @@ export function updatePolice(dt) {
   updateGunfire(dt, p, pressure);
 
   /* ---- 徒步警员 ---- */
-  updateFootCops(dt, p, searched, pressure);
+  updateFootCops(dt, lkp, searched, pressure);
 
   /* ---- 路障 ---- */
-  updateRoadblocks(dt, pressure, p, searched);
+  updateRoadblocks(dt, pressure, p, seen);
 
   /* ---- 警笛：开关只看「有没有开着警笛的警车在听得到的范围内」。
          距离衰减/左右定位/段调度都在 audio.js 的渲染侧逐帧完成。 ---- */
@@ -152,7 +151,7 @@ function spawnSpotClear(x, z, minR = 8) {
 /** 增援：数量不足且还在被搜/被看见时才刷车 */
 function maintainPursuit(dt, p, pressure, lkp, seen, searched) {
   if (G.wanted <= 0 || pressure.cars <= 0) return;
-  if (!seen && !searched) return;                 // 已经甩脱：不再增援
+  if (!seen && (!searched || !lkp)) return;
   if (pursuitCount() >= pressure.cars) return;
 
   spawnTimer -= dt;
@@ -173,14 +172,13 @@ function spawnPoliceCar(pressure, p, lkp, seen) {
 
   for (let attempt = 0; attempt < 60; attempt++) {
     let x, z, ang;
-    if (attempt === 20) {
+    if (seen && attempt === 20) {
       /* 镜头里挑不出来：退一步，直接刷在玩家正后方 120~160 米 */
       const back = baseAng + Math.PI + randRange(rng, -0.28, 0.28);
       const d = randRange(rng, 120, 160);
       const bx = p.x + Math.cos(back) * d;
       const bz = p.z + Math.sin(back) * d;
-      const bc = worldToCell(bx, bz);
-      if (!isDrivable(bc.cx, bc.cy)) continue;    // 背后是江/楼：换下一次尝试
+      if (!isDrivableAt(bx, bz)) continue;
       if (!spawnSpotClear(bx, bz, 8)) continue;   // 别叠在别的车上
       placePursuitCar(pressure, heavy, bx, bz, back);
       return;
@@ -199,7 +197,7 @@ function spawnPoliceCar(pressure, p, lkp, seen) {
       z = lkp.z + Math.sin(ang) * d;
     }
     const c = worldToCell(x, z);
-    if (!isDrivable(c.cx, c.cy)) continue;
+    if (!isDrivableAt(x, z)) continue;
     if (attempt < 40 && !isRoad(c.cx, c.cy)) continue;   // 优先刷在路面上
     // 镜头里看得见就别刷（前 20 次硬性要求；之后放宽，免得永远刷不出来）
     if (hiddenOnly > 0 && isInViewFrustum(x, z)) { hiddenOnly--; continue; }
@@ -285,17 +283,10 @@ function updatePursuitCars(dt, p, pressure, lkp) {
       continue;
     }
 
-    /* ---- 机会主义交战：每 0.25 秒做一次视线判定 ---- */
-    v.spotTimer = (v.spotTimer ?? 0) - dt;
-    if (v.spotTimer <= 0) {
-      v.spotTimer = 0.25;
-      v.seesPlayer = dp < 95 && lineOfSight(
-        v.x, (v.y ?? terrainHeightAt(v.x, v.z)) + 1.3, v.z,
-        p.x, (p.y ?? terrainHeightAt(p.x, p.z)) + 1.2, p.z);
-    }
-
-    // 看得见 → 追人；看不见 → 追 LKP（警察也不知道你在哪）
-    driveTo(v, v.seesPlayer ? p : lkp, dt, pressure);
+    v.seesPlayer = policeCanSeePlayer(v, p);
+    const target = v.seesPlayer ? p : lkp;
+    if (target) driveTo(v, target, dt, pressure);
+    else parkPursuitCar(v);
   }
 }
 
@@ -309,50 +300,50 @@ function routeWaypoint(v, target, dt) {
   if (!net) return null;
 
   v.routeTimer = (v.routeTimer ?? 0) - dt;
-  const stale = v.routeTimer <= 0 || !v.route || !v.route.length;
-  /* 偏离路线太远（>15 m）也立刻重算 */
-  const offRoute = v.routeWp && Math.hypot(v.routeWp.x - v.x, v.routeWp.z - v.z) > 15;
-
-  if (stale || offRoute) {
+  if (v.routeTimer <= 0 && (!v.route || v.routeIdx >= v.route.length ||
+      Math.hypot(target.x - v.routeX, target.z - v.routeZ) > 10)) {
     v.routeTimer = 2;
-    v.route = null;
-    v.routeWp = null;
-
+    v.routeX = target.x;
+    v.routeZ = target.z;
     const a = net.nearestNode(v.x, v.z);
     const b = net.nearestNode(target.x, target.z);
-    if (!a || !b) return null;
-    if (a.id === b.id) {
-      /* 同一个路口：直接开向目标 */
-      return null;
-    }
-    const segs = net.route(a, b);
-    if (!segs || !segs.length) return null;
-    v.route = segs;
+    v.route = a && b ? net.route(a, b) : null;
     v.routeIdx = 0;
   }
 
-  if (!v.route || !v.route.length) return null;
-
-  /* 推进航点：已经到手的这个路口（或开过去了）就换下一个 */
-  let idx = v.routeIdx ?? 0;
-  let seg = v.route[idx];
-  let node = net.nodes[seg.dir > 0 ? seg.to : seg.from];
-  while (node && Math.hypot(node.x - v.x, node.z - v.z) < 9 && idx < v.route.length - 1) {
-    idx++;
-    seg = v.route[idx];
-    node = net.nodes[seg.dir > 0 ? seg.to : seg.from];
+  const route = v.route;
+  if (!route?.length) return null;
+  while (v.routeIdx < route.length) {
+    const { seg, dir } = route[v.routeIdx];
+    const t = clamp(net.laneProject(seg, v.x, v.z).t, 0, 1);
+    const remaining = seg.length * (dir > 0 ? 1 - t : t);
+    const dest = net.nodes[dir > 0 ? seg.to : seg.from];
+    if (remaining < 5 && Math.hypot(dest.x - v.x, dest.z - v.z) < 8) {
+      v.routeIdx++;
+      continue;
+    }
+    const distance = clamp(t * seg.length + dir * (6 + Math.min(Math.abs(v.speed) * 0.45, 7)), 0, seg.length);
+    const { pts, cum } = seg;
+    let i = 1;
+    while (i < cum.length - 1 && cum[i] < distance) i++;
+    const ax = pts[(i - 1) * 2], az = pts[(i - 1) * 2 + 1];
+    const dx = pts[i * 2] - ax, dz = pts[i * 2 + 1] - az;
+    const length = cum[i] - cum[i - 1] || 1;
+    const tPoint = (distance - cum[i - 1]) / length;
+    const offset = dir * 2.5 / length;
+    const waypoint = v.routeWp || (v.routeWp = { x: 0, z: 0 });
+    waypoint.x = ax + tPoint * dx - offset * dz;
+    waypoint.z = az + tPoint * dz + offset * dx;
+    return waypoint;
   }
-  v.routeIdx = idx;
+  return null;
+}
 
-  /* 车道偏移：往行进方向的右侧让出半个车道，别贴着中线开 */
-  const fromN = net.nodes[seg.dir > 0 ? seg.from : seg.to];
-  if (!node || !fromN) return null;
-  const sx = node.x - fromN.x, sz = node.z - fromN.z;
-  const sl = Math.hypot(sx, sz) || 1;
-  const off = seg.laneOffset ?? 2.5;
-  const wp = { x: node.x + (-sz / sl) * off, z: node.z + (sx / sl) * off };
-  v.routeWp = wp;
-  return wp;
+function parkPursuitCar(v) {
+  v.throttle = 0;
+  v.brake = 1;
+  v.steer = 0;
+  v.handbrake = true;
 }
 
 /** 简易警车驾驶：转向目标、控制速度、卡住时倒车。
@@ -361,14 +352,21 @@ function routeWaypoint(v, target, dt) {
  * 转向分两种情况：
  *   近（≤25 m）且看得见 → 直接朝目标开（近身逼停 / 撞人）
  *   远或看不见          → 沿 roadnet 的下一个路口转向，像人一样开马路
- * 寻路每车缓存，最多 2 秒重算一次，或车偏离路线 15 米以上时才提前重算。
+ * 寻路按目标移动重算，车辆在路段上看向前方折线点。
  */
 function driveTo(v, target, dt, pressure) {
   const dx = target.x - v.x, dz = target.z - v.z;
   const d = Math.hypot(dx, dz);
 
-  const direct = d <= 25 && !!v.seesPlayer;
-  const aim = direct ? target : (routeWaypoint(v, target, dt) || target);
+  const direct = d <= 25 && v.seesPlayer;
+  let aim = direct ? target : routeWaypoint(v, target, dt);
+  if (!aim) {
+    if (!v.seesPlayer && !hasClearSight(v, v.y + 0.8, target, terrainHeightAt(target.x, target.z) + 0.8)) {
+      parkPursuitCar(v);
+      return;
+    }
+    aim = target;
+  }
 
   const want = Math.atan2(aim.z - v.z, aim.x - v.x);
   const diff = angleDiff(want, v.angle);
@@ -394,8 +392,7 @@ function driveTo(v, target, dt, pressure) {
 
   /* ---- 转向 ---- */
   const ahead = Math.min(14, 5 + Math.abs(v.speed) * 0.6);
-  const c = worldToCell(v.x + Math.cos(v.angle) * ahead, v.z + Math.sin(v.angle) * ahead);
-  const clearAhead = isDrivable(c.cx, c.cy);
+  const clearAhead = isDrivableAt(v.x + Math.cos(v.angle) * ahead, v.z + Math.sin(v.angle) * ahead);
   if (!clearAhead) {
     // 前方没路：打方向打得更狠，靠碰撞物理贴着墙滑过去
     v.steer = clamp(diff * 3.4 + Math.sign(diff || 1) * 0.4, -1, 1);
@@ -455,10 +452,7 @@ function updateGunfire(dt, p, pressure) {
     v.fireTimer = (v.fireTimer ?? 1) - dt;
     if (v.fireTimer > 0) continue;
     v.fireTimer = 0.7 + rng() * 0.9;
-    // 不隔着楼开枪
-    if (!lineOfSight(
-      v.x, (v.y ?? terrainHeightAt(v.x, v.z)) + 1.3, v.z,
-      p.x, (p.y ?? terrainHeightAt(p.x, p.z)) + 1.2, p.z)) continue;
+    if (!v.seesPlayer) continue;
     shootAtPlayer(v, p, pressure.heavy ? 13 : 9);
   }
 }
@@ -498,8 +492,7 @@ function deployFootCops(car, count, postX, postZ, postR, out) {
     const side = i % 2 === 0 ? 1 : -1;
     let px = car.x + Math.cos(sideAng) * (2.4 + 0.6 * i) * side;
     let pz = car.z + Math.sin(sideAng) * (2.4 + 0.6 * i) * side;
-    const c = worldToCell(px, pz);
-    if (!isDrivable(c.cx, c.cy)) {
+    if (!isDrivableAt(px, pz)) {
       px = car.x;
       pz = car.z;
     }
@@ -532,9 +525,9 @@ function removeCopPed(n) {
   disposePed(n);
 }
 
-function updateFootCops(dt, p, searched, pressure) {
+function updateFootCops(dt, lkp, searched, pressure) {
   /* 已经甩掉 / 星级不够：所有徒步警员停止追捕 */
-  if (!searched || G.wanted < 2) {
+  if (!searched || G.wanted < 2 || !lkp) {
     for (const n of G.npcs) {
       if (!n.isCop || n.dead) continue;
       if (n.guardPost) n.guardPost = null;
@@ -552,7 +545,6 @@ function updateFootCops(dt, p, searched, pressure) {
 
   /* 上限：星级决定（wantedPressure().foot），再夹在硬上限内 */
   const cap = clamp(pressure?.foot ?? MAX_FOOT_COPS, 0, MAX_FOOT_COPS);
-  const lkpNow = getLastKnownPos() || p;
   const spreadNow = Math.max(6, Math.min(30, getSearchRadius()));
   let count = 0;
   for (const n of G.npcs) {
@@ -561,9 +553,8 @@ function updateFootCops(dt, p, searched, pressure) {
        只清 guardPost 不重新武装的话，这些警员仍占着人数上限却永远
        在 updatePeds 里走平民分支 —— 第二次追捕就再也叫不动徒步警员了。 */
     if (!n.guardPost) {
-      n.guardPost = { x: lkpNow.x + randRange(rng, -3, 3), z: lkpNow.z + randRange(rng, -3, 3), radius: spreadNow };
+      n.guardPost = { x: lkp.x + randRange(rng, -3, 3), z: lkp.z + randRange(rng, -3, 3), radius: spreadNow };
       n.state = 'walk';
-      if (!n.cop) n.cop = { think: 0, los: false, phase: 'idle', timer: 0, burst: 0, routeT: 0, next: null, last: null };
     }
     count++;
   }
@@ -573,7 +564,6 @@ function updateFootCops(dt, p, searched, pressure) {
   if (copTimer > 0) return;
 
   /* 找一辆停在 LKP 附近的警车（警察在搜街时会下车） */
-  const lkp = getLastKnownPos() || p;
   let best = null;
   let bestD = Infinity;
   for (const v of G.vehicles) {
@@ -673,7 +663,7 @@ function spawnRoadblock(p) {
     const x = p.x + Math.cos(ang) * dist;
     const z = p.z + Math.sin(ang) * dist;
     const c = worldToCell(x, z);
-    if (!isDrivable(c.cx, c.cy) || !isRoad(c.cx, c.cy)) continue;
+    if (!isDrivableAt(x, z) || !isRoad(c.cx, c.cy)) continue;
     if (!spawnSpotClear(x, z, 8)) continue;      // 别叠在玩家/别的车上
 
     const roadAng = roadTangent(x, z);
@@ -702,7 +692,7 @@ function spawnRoadblock(p) {
   return false;
 }
 
-function updateRoadblocks(dt, pressure, p, searched) {
+function updateRoadblocks(dt, pressure, p, seen) {
   /* 维护已有的路障：钉住 + 清理 */
   for (let i = roadblocks.length - 1; i >= 0; i--) {
     const rb = roadblocks[i];
@@ -719,8 +709,8 @@ function updateRoadblocks(dt, pressure, p, searched) {
     }
   }
 
-  /* 生成条件：3★+、玩家在车内、还在被搜 */
-  if (!pressure.roadblock || !searched || !p.inVehicle) {
+  /* 只在看见逃逸车辆时，才能根据行驶方向部署前方路障。 */
+  if (!pressure.roadblock || !seen || !p.inVehicle) {
     roadblockTimer = Math.max(roadblockTimer, 3);
     return;
   }

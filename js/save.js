@@ -6,11 +6,6 @@
    v1 存档不删：读的时候按已知字段映射成 v2，再写回 v2 槽位。
    ============================================================ */
 
-import { G } from './state.js';
-import { CHAPTERS } from './missions.js';
-import { RADIO_STATIONS } from './mapdata.js';
-import { AMMO_CEIL, PROPERTIES } from './economy.js';
-
 const KEY = 'wuchen.save.v2';
 const LEGACY_KEY = 'wuchen.save.' + 'v' + 1;  // 旧档位名（迁移源）
 const VERSION = 2;
@@ -42,38 +37,50 @@ function plainObject(v) {
   return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
 }
 
-const AMMO_KEYS = Object.keys(AMMO_CEIL);
 const VALID_WEAPONS = new Set(['fists', 'pistol', 'smg', 'shotgun', 'rifle', 'sniper']);
 
 /** 弹药：只保留已知枪械、整发、0..上限 */
-function sanitizeAmmo(raw) {
+function sanitizeAmmo(raw, ammoLimits) {
   const src = plainObject(raw);
   const out = {};
-  for (const k of AMMO_KEYS) out[k] = intIn(src[k], 0, 0, AMMO_CEIL[k]);
+  for (const key of Object.keys(ammoLimits)) out[key] = intIn(src[key], 0, 0, ammoLimits[key]);
   return out;
 }
 
 /** 检查点：字段不全 / 越界 / 坐标损坏都丢弃，绝不让重放卡死 */
-function sanitizeCheckpoint(raw) {
+function sanitizeCheckpoint(raw, { chapters, ammoLimits }) {
   if (!raw || typeof raw !== 'object') return null;
-  const chapter = intIn(raw.chapter, -1, -1, CHAPTERS.length - 1);
-  const ch = CHAPTERS[chapter];
+  const chapter = intIn(raw.chapter, -1, -1, chapters.length - 1);
+  const ch = chapters[chapter];
   if (!ch || !ch.objectives.length) return null;
   const x = num(raw.x, NaN);
   const z = num(raw.z, NaN);
   if (!Number.isFinite(x) || !Number.isFinite(z)) return null;
   const angle = Number.isFinite(Number(raw.angle)) ? Number(raw.angle) : 0;
-  return {
+  const checkpoint = {
     step: intIn(raw.step, 0, 0, ch.objectives.length - 1),
     hp: numIn(raw.hp, 100, 1, 100),
     armor: numIn(raw.armor, 0, 0, 100),
-    ammo: sanitizeAmmo(raw.ammo),
+    ammo: sanitizeAmmo(raw.ammo, ammoLimits),
     x,
     z,
     angle,
     veh: typeof raw.veh === 'string' ? raw.veh : null,
     chapter,
   };
+  if (ch.checkpointLayout) {
+    const approach = ch.objectives.some((obj) => obj.entries?.some((entry) => entry.id === raw.approach));
+    checkpoint.layout = intIn(raw.layout, 0, 0, ch.checkpointLayout);
+    checkpoint.approach = approach ? raw.approach : null;
+    checkpoint.witnessed = !!raw.witnessed;
+    const search = plainObject(raw.search);
+    const x = num(search.x, NaN), z = num(search.z, NaN);
+    const stars = intIn(search.stars, 0, 0, 5);
+    if (stars > 0 && Number.isFinite(x) && Number.isFinite(z)) {
+      checkpoint.search = { x, z, stars, radius: numIn(search.radius, 60, 12, 180) };
+    }
+  }
+  return checkpoint;
 }
 
 /** v1 里出现过的全部「已知字段」，迁移时只搬这些 */
@@ -85,35 +92,37 @@ const LEGACY_FIELDS = [
 ];
 
 /* ---------- 读设置（存档里存一份，跨设备/清缓存后还在） ---------- */
-function readSettings() {
+function readSettings(getStorage) {
   const out = { quality: 'high', sens: 1.0, invertY: false };
   try {
-    const q = localStorage.getItem(SETTING_KEYS.quality);
+    const storage = getStorage();
+    const q = storage.getItem(SETTING_KEYS.quality);
     if (q === 'low' || q === 'medium' || q === 'high') out.quality = q;
-    const s = Number(localStorage.getItem(SETTING_KEYS.sens));
+    const s = Number(storage.getItem(SETTING_KEYS.sens));
     if (Number.isFinite(s) && s > 0) out.sens = Math.min(2, Math.max(0.5, s));
-    out.invertY = localStorage.getItem(SETTING_KEYS.invertY) === '1';
+    out.invertY = storage.getItem(SETTING_KEYS.invertY) === '1';
   } catch { /* 无存储权限：用默认值 */ }
   return out;
 }
 
-function writeSettings(s) {
+function writeSettings(getStorage, s) {
   if (!s) return;
   try {
+    const storage = getStorage();
     if (s.quality === 'low' || s.quality === 'medium' || s.quality === 'high') {
-      localStorage.setItem(SETTING_KEYS.quality, s.quality);
+      storage.setItem(SETTING_KEYS.quality, s.quality);
     }
     if (Number.isFinite(Number(s.sens))) {
-      localStorage.setItem(SETTING_KEYS.sens, String(Math.min(2, Math.max(0.5, Number(s.sens)))));
+      storage.setItem(SETTING_KEYS.sens, String(Math.min(2, Math.max(0.5, Number(s.sens)))));
     }
-    localStorage.setItem(SETTING_KEYS.invertY, s.invertY ? '1' : '0');
+    storage.setItem(SETTING_KEYS.invertY, s.invertY ? '1' : '0');
   } catch { /* 忽略 */ }
 }
 
 /** 产业数据的纯数据副本（去掉可能的函数 / 引用） */
-function snapshotAssets() {
+function snapshotAssets(assets) {
   const out = {};
-  for (const [id, a] of Object.entries(G.assets || {})) {
+  for (const [id, a] of Object.entries(assets || {})) {
     if (!a || typeof a !== 'object') continue;
     out[id] = {
       bought: !!a.bought,
@@ -124,50 +133,45 @@ function snapshotAssets() {
   return out;
 }
 
-/** 检查点：只存最小可重放字段；顺手清洗，避免把 NaN 写进存档 */
-function snapshotCheckpoint() {
-  return sanitizeCheckpoint(G.mission?.checkpoint);
-}
-
-export function saveGame() {
-  const st = readSettings();
+function saveGame(game, getStorage, catalog) {
+  const st = readSettings(getStorage);
   const data = {
     v: VERSION,
-    chapterIndex: G.chapterIndex,
-    money: G.money,
-    heat: G.heat,
-    wanted: G.wanted,
-    weapon: G.player?.weapon ?? 'fists',
-    ammo: { pistol: 0, smg: 0, shotgun: 0, rifle: 0, sniper: 0, ...(G.ammo || {}) },
-    health: G.player?.health ?? 100,
-    armor: G.player?.armor ?? 0,
-    x: G.player?.x ?? 0,
-    z: G.player?.z ?? 0,
-    radioIndex: G.radioIndex,
-    time: G.time,
-    timeOfDay: G.timeOfDay,
-    stats: G.stats ? { ...G.stats } : { pedsHit: 0, carsStolen: 0, jobs: 0, resprays: 0 },
-    choices: G.choices ? { ...G.choices } : {},
-    radioUnlocked: !!G.radioUnlocked,
-    exposed: G.exposed || 0,
-    sidequestsDone: G.sidequestsDone || 0,
-    sidequestIds: G.sidequestIds || [],
-    hasWorkerVoices: !!G.hasWorkerVoices,
-    hasStreetRegister: !!G.hasStreetRegister,
-    hasOldLetter: !!G.hasOldLetter,
-    hasRopeRecords: !!G.hasRopeRecords,
-    archive: Array.from(G.archiveUnlocked instanceof Set ? G.archiveUnlocked : []),
+    chapterIndex: game.chapterIndex,
+    money: game.money,
+    heat: game.heat,
+    wanted: game.wanted,
+    weapon: game.player?.weapon ?? 'fists',
+    ammo: { pistol: 0, smg: 0, shotgun: 0, rifle: 0, sniper: 0, ...(game.ammo || {}) },
+    health: game.player?.health ?? 100,
+    armor: game.player?.armor ?? 0,
+    x: game.player?.x ?? 0,
+    z: game.player?.z ?? 0,
+    radioIndex: game.radioIndex,
+    time: game.time,
+    timeOfDay: game.timeOfDay,
+    stats: game.stats ? { ...game.stats } : { pedsHit: 0, carsStolen: 0, jobs: 0, resprays: 0 },
+    choices: game.choices ? { ...game.choices } : {},
+    radioUnlocked: !!game.radioUnlocked,
+    exposed: game.exposed || 0,
+    sidequestsDone: game.sidequestsDone || 0,
+    sidequestIds: game.sidequestIds || [],
+    hasWorkerVoices: !!game.hasWorkerVoices,
+    hasStreetRegister: !!game.hasStreetRegister,
+    hasOldLetter: !!game.hasOldLetter,
+    hasRopeRecords: !!game.hasRopeRecords,
+    archive: Array.from(game.archiveUnlocked instanceof Set ? game.archiveUnlocked : []),
     /* ---- v2 ---- */
-    assets: snapshotAssets(),
-    tutorialDone: !!G.tutorialDone,
-    checkpoint: snapshotCheckpoint(),
+    assets: snapshotAssets(game.assets),
+    tutorialDone: !!game.tutorialDone,
+    checkpoint: sanitizeCheckpoint(game.mission?.checkpoint, catalog),
     quality: st.quality,
     sens: st.sens,
     invertY: st.invertY,
-    waypoint: G.waypoint ? { x: Number(G.waypoint.x) || 0, z: Number(G.waypoint.z) || 0 } : null,
+    waypoint: game.waypoint ? { x: Number(game.waypoint.x) || 0, z: Number(game.waypoint.z) || 0 } : null,
   };
   try {
-    localStorage.setItem(KEY, JSON.stringify(data));
+    getStorage().setItem(KEY, JSON.stringify(data));
     return true;
   } catch (e) {
     console.warn('[雾层九重] 存档失败', e);
@@ -175,57 +179,57 @@ export function saveGame() {
   }
 }
 
-/** 把一份已经规整成 v2 形状的数据灌进 G — 所有数值都过一遍清洗 */
-function applySave(d) {
+/** Apply a v2 save to the supplied game, sanitizing persisted values. */
+function applySave(game, d, getStorage, catalog) {
   const data = plainObject(d);
-  // 章节指针可以等于 CHAPTERS.length：那是「已通关，留在雾都」的进度标记
-  G.chapterIndex = intIn(data.chapterIndex, 0, 0, CHAPTERS.length);
-  G.money = Math.max(0, Math.round(num(data.money, 300)));
-  G.heat = Math.max(0, num(data.heat, 0));
-  G.wanted = intIn(data.wanted, 0, 0, 5);
-  G.ammo = sanitizeAmmo(data.ammo);
-  G.radioIndex = intIn(data.radioIndex, 0, 0, RADIO_STATIONS.length - 1);
-  G.time = Math.max(0, num(data.time, 0));
-  G.timeOfDay = ((num(data.timeOfDay, 17.6) % 24) + 24) % 24;
-  G.stats = { pedsHit: 0, carsStolen: 0, jobs: 0, resprays: 0 };
+  // 章节指针可以等于章节总数，表示已通关。
+  game.chapterIndex = intIn(data.chapterIndex, 0, 0, catalog.chapters.length);
+  game.money = Math.max(0, Math.round(num(data.money, 300)));
+  game.heat = Math.max(0, num(data.heat, 0));
+  game.wanted = intIn(data.wanted, 0, 0, 5);
+  game.ammo = sanitizeAmmo(data.ammo, catalog.ammoLimits);
+  game.radioIndex = intIn(data.radioIndex, 0, 0, catalog.stationCount - 1);
+  game.time = Math.max(0, num(data.time, 0));
+  game.timeOfDay = ((num(data.timeOfDay, 17.6) % 24) + 24) % 24;
+  game.stats = { pedsHit: 0, carsStolen: 0, jobs: 0, resprays: 0 };
   for (const [k, v] of Object.entries(plainObject(data.stats))) {
     const n = num(v, NaN);
-    if (Number.isFinite(n)) G.stats[k] = Math.max(0, Math.round(n));
+    if (Number.isFinite(n)) game.stats[k] = Math.max(0, Math.round(n));
   }
-  G.choices = {};
+  game.choices = {};
   for (const [k, v] of Object.entries(plainObject(data.choices))) {
-    if (typeof v === 'number' || typeof v === 'string' || typeof v === 'boolean') G.choices[k] = v;
+    if (typeof v === 'number' || typeof v === 'string' || typeof v === 'boolean') game.choices[k] = v;
   }
-  G.radioUnlocked = !!data.radioUnlocked;
-  G.exposed = Math.max(0, Math.round(num(data.exposed, 0)));
-  G.sidequestsDone = Math.max(0, Math.round(num(data.sidequestsDone, 0)));
-  G.sidequestIds = Array.isArray(data.sidequestIds)
+  game.radioUnlocked = !!data.radioUnlocked;
+  game.exposed = Math.max(0, Math.round(num(data.exposed, 0)));
+  game.sidequestsDone = Math.max(0, Math.round(num(data.sidequestsDone, 0)));
+  game.sidequestIds = Array.isArray(data.sidequestIds)
     ? data.sidequestIds.filter((v) => typeof v === 'string') : [];
-  G.hasWorkerVoices = !!data.hasWorkerVoices;
-  G.hasStreetRegister = !!data.hasStreetRegister;
-  G.hasOldLetter = !!data.hasOldLetter;
-  G.hasRopeRecords = !!data.hasRopeRecords;
-  G.archiveUnlocked = new Set(
+  game.hasWorkerVoices = !!data.hasWorkerVoices;
+  game.hasStreetRegister = !!data.hasStreetRegister;
+  game.hasOldLetter = !!data.hasOldLetter;
+  game.hasRopeRecords = !!data.hasRopeRecords;
+  game.archiveUnlocked = new Set(
     Array.isArray(data.archive) ? data.archive.filter((v) => typeof v === 'string') : [],
   );
 
   /* v2：产业（待收不超过 daily×3，时间戳不能是 NaN / 负数） */
-  G.assets = {};
+  game.assets = {};
   const savedAssets = plainObject(data.assets);
-  for (const p of PROPERTIES) {
+  for (const p of catalog.properties) {
     const a = savedAssets[p.id];
     if (!a || typeof a !== 'object') continue;
-    G.assets[p.id] = {
+    game.assets[p.id] = {
       bought: !!a.bought,
       pending: numIn(a.pending, 0, 0, p.daily * 3),
       lastTick: Math.max(0, num(a.lastTick, 0)),
     };
   }
-  G.tutorialDone = !!data.tutorialDone;
-  // 检查点留一份待用：main.js 读 G.savedCheckpoint 从任务中途续上
-  G.savedCheckpoint = sanitizeCheckpoint(data.checkpoint);
+  game.tutorialDone = !!data.tutorialDone;
+  // 章节控制器会用这份检查点接续未完成的任务。
+  game.savedCheckpoint = sanitizeCheckpoint(data.checkpoint, catalog);
   const wp = plainObject(data.waypoint);
-  G.waypoint = Number.isFinite(num(wp.x, NaN)) && Number.isFinite(num(wp.z, NaN))
+  game.waypoint = Number.isFinite(num(wp.x, NaN)) && Number.isFinite(num(wp.z, NaN))
     ? { x: num(wp.x, 0), z: num(wp.z, 0) } : null;
 
   const quality = data.quality === 'low' || data.quality === 'medium' || data.quality === 'high'
@@ -233,14 +237,14 @@ function applySave(d) {
   const savedSens = data.sens == null ? null : numIn(data.sens, 1, 0.5, 2);
   const savedInvert = data.invertY == null ? null : !!data.invertY;
   if (quality || savedSens != null || savedInvert != null) {
-    const cur = readSettings();
-    writeSettings({
+    const cur = readSettings(getStorage);
+    writeSettings(getStorage, {
       quality: quality || cur.quality,
       sens: savedSens ?? cur.sens,
       invertY: savedInvert ?? cur.invertY,
     });
   }
-  G.savedSettings = {
+  game.savedSettings = {
     quality,
     sens: savedSens,
     invertY: savedInvert,
@@ -248,7 +252,7 @@ function applySave(d) {
 
   const px = num(data.x, NaN);
   const pz = num(data.z, NaN);
-  G.savedPlayer = {
+  game.savedPlayer = {
     x: Number.isFinite(px) ? px : 0,
     z: Number.isFinite(pz) ? pz : 0,
     health: numIn(data.health, 100, 1, 100),
@@ -258,7 +262,7 @@ function applySave(d) {
 }
 
 /** v1 → v2：只搬已知字段，其余补默认值 */
-function migrateV1(old) {
+function migrateV1(old, getStorage) {
   const d = { v: VERSION };
   for (const f of LEGACY_FIELDS) {
     if (old[f] !== undefined) d[f] = old[f];
@@ -266,7 +270,7 @@ function migrateV1(old) {
   d.assets = {};
   d.tutorialDone = false;
   d.checkpoint = null;
-  const st = readSettings();
+  const st = readSettings(getStorage);
   d.quality = st.quality;
   d.sens = st.sens;
   d.invertY = st.invertY;
@@ -274,10 +278,10 @@ function migrateV1(old) {
   return d;
 }
 
-export function loadGame() {
+function loadGame(game, getStorage, catalog) {
   let d = null;
   try {
-    const raw = localStorage.getItem(KEY);
+    const raw = getStorage().getItem(KEY);
     if (raw) {
       // 单条坏档不能让玩家也失去可迁移的 v1
       try {
@@ -289,20 +293,20 @@ export function loadGame() {
 
   if (!d) {
     try {
-      const legacy = localStorage.getItem(LEGACY_KEY);
+      const legacy = getStorage().getItem(LEGACY_KEY);
       if (!legacy) return false;
       let old = null;
       try { old = JSON.parse(legacy); } catch { return false; }
       if (!old || typeof old !== 'object' || old.v !== 1) return false;
-      d = migrateV1(old);
-      try { localStorage.setItem(KEY, JSON.stringify(d)); } catch { /* 写不进去就只在本局用 */ }
+      d = migrateV1(old, getStorage);
+      try { getStorage().setItem(KEY, JSON.stringify(d)); } catch { /* 写不进去就只在本局用 */ }
     } catch {
       return false;
     }
   }
 
   try {
-    applySave(d);
+    applySave(game, d, getStorage, catalog);
     return true;
   } catch (e) {
     console.warn('[雾层九重] 读档失败', e);
@@ -310,9 +314,9 @@ export function loadGame() {
   }
 }
 
-export function hasSave() {
+function hasSave(getStorage) {
   try {
-    const raw = localStorage.getItem(KEY);
+    const raw = getStorage().getItem(KEY);
     if (raw) {
       try {
         const parsed = JSON.parse(raw);
@@ -323,13 +327,16 @@ export function hasSave() {
     return false;
   }
   try {
-    return !!localStorage.getItem(LEGACY_KEY);
+    return !!getStorage().getItem(LEGACY_KEY);
   } catch {
     return false;
   }
 }
 
-/** 只删 v2；v1 作为迁移源保留（不回滚玩家的旧档） */
-export function clearSave() {
-  try { localStorage.removeItem(KEY); } catch { /* 忽略 */ }
+export function createSaveStore(game, getStorage, catalog) {
+  return {
+    saveGame: () => saveGame(game, getStorage, catalog),
+    loadGame: () => loadGame(game, getStorage, catalog),
+    hasSave: () => hasSave(getStorage),
+  };
 }

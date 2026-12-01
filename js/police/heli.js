@@ -8,11 +8,11 @@
    ============================================================ */
 
 import * as THREE from '../../vendor/three.module.js';
-import { G, terrainHeightAt, lineOfSight } from '../state.js';
+import { G, terrainHeightAt } from '../state.js';
 import { loftY } from '../shapes.js';
 import { clamp, damp } from '../core.js';
 import { spawnBullet } from '../combat.js';
-import { wantedPressure, isSearched } from '../wanted.js';
+import { wantedPressure, isSearched, getLastKnownPos, policeCanSeePlayer } from '../wanted.js';
 
 const ORBIT_R = 48;            // 环绕半径
 const ORBIT_W = 0.28;          // 环绕角速度（rad/s）
@@ -219,6 +219,9 @@ function spawnHeli(p) {
     cone: parts.cone,
     strobeRed: parts.strobeRed,
     strobeBlue: parts.strobeBlue,
+    isPoliceHeli: true,
+    trackX: x - Math.cos(ang) * ORBIT_R,
+    trackZ: z - Math.sin(ang) * ORBIT_R,
     x, z,
     y: (terrainHeightAt(x, z) ?? 0) + ALT,
     angle: ang + Math.PI,
@@ -281,10 +284,12 @@ export function updateHelis(dt) {
   if (dt <= 0) return;
 
   const pressure = wantedPressure();
+  const lkp = getLastKnownPos();
 
   for (let i = list.length - 1; i >= 0; i--) {
     const h = list[i];
     const dist = Math.hypot(h.x - p.x, h.z - p.z);
+    const canSee = G.wanted > 0 && policeCanSeePlayer(h, p);
 
     /* ---- 撤离：通缉清零 6 秒后，或飞得太远 ---- */
     if (G.wanted <= 0) {
@@ -295,18 +300,22 @@ export function updateHelis(dt) {
     }
     if (dist > DESPAWN_DIST) { removeHeli(h, i); continue; }
 
-    /* ---- 盘旋：以玩家为圆心转圈，机头朝玩家 ---- */
+    /* 从真实机位发现目标后才能跟踪；失去视线就绕已知位置搜索。 */
+    const target = canSee ? p : lkp;
+    if (target) {
+      h.trackX = damp(h.trackX, target.x, 0.8, dt);
+      h.trackZ = damp(h.trackZ, target.z, 0.8, dt);
+    }
     h.orbit += ORBIT_W * dt;
-    h.x = p.x + Math.cos(h.orbit) * ORBIT_R;
-    h.z = p.z + Math.sin(h.orbit) * ORBIT_R;
+    h.x = h.trackX + Math.cos(h.orbit) * ORBIT_R;
+    h.z = h.trackZ + Math.sin(h.orbit) * ORBIT_R;
 
     // 高度：贴地 + 38 米，再叠一层慢速正弦（悬停修正感）
     const groundY = terrainHeightAt(h.x, h.z) ?? 0;
     h.targetY = groundY + ALT;
     h.y = damp(h.y, h.targetY + Math.sin(G.time * 0.42 + h.orbit) * 2.2, 1.6, dt);
 
-    // 机头/机身朝向玩家（+X 朝向玩家方向）
-    const wantAngle = Math.atan2(p.z - h.z, p.x - h.x);
+    const wantAngle = Math.atan2(h.trackZ - h.z, h.trackX - h.x);
     let dA = wantAngle - h.angle;
     dA = Math.atan2(Math.sin(dA), Math.cos(dA));
     h.angle += dA * clamp(dt * 3.4, 0, 1);
@@ -329,11 +338,7 @@ export function updateHelis(dt) {
     /* ---- 开火：只有 4★+ 的硬单位才打，且要看得见、够近 ---- */
     h.fireCd = Math.max(0, h.fireCd - dt);
     if (!pressure.heavy) { h.firing = 0; continue; }
-    // 直升机在空中：从机身高度向玩家射线判定，楼顶/桥面上的人也能被打到
-    const hEye = (h.y ?? terrainHeightAt(h.x, h.z)) + 1.0;
-    const pEye = (p.y ?? terrainHeightAt(p.x, p.z)) + 1.2;
-    const canSee = dist < FIRE_RANGE && lineOfSight(h.x, hEye, h.z, p.x, pEye, p.z);
-    if (h.fireCd > 0 || !canSee) { h.firing = 0; continue; }
+    if (h.fireCd > 0 || !canSee || dist >= FIRE_RANGE) { h.firing = 0; continue; }
     h.firing = 1;
     h.fireCd = BURST_CD;
     fireBurst(h, p);
@@ -342,7 +347,7 @@ export function updateHelis(dt) {
   /* ---- 维持数量：还在被搜索时补到 pressure.heli 架 ---- */
   let live = 0;
   for (const h of list) if (h.mesh) live++;
-  if (pressure.heli > live && isSearched()) spawnHeli(p);
+  if (pressure.heli > live && lkp && isSearched()) spawnHeli(lkp);
 }
 
 /** 清场：被捕 / 进医院 / 通缉清零时把所有直升机拆掉 */

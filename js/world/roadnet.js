@@ -573,7 +573,9 @@ export function buildRoadNetwork(map) {
   }
 
   /* ---------- 9. 寻路 ---------- */
-  function route(fromNode, toNode) {
+  function route(fromNode, toNode, options) {
+    const limit = options?.maxSegments ?? MAX_ROUTE_SEGMENTS;
+    const respectOneWay = options?.oneWay === true;
     const fromId = fromNode && typeof fromNode === 'object' ? fromNode.id : fromNode;
     const toId = toNode && typeof toNode === 'object' ? toNode.id : toNode;
     if (!Number.isInteger(fromId) || !Number.isInteger(toId)) return null;
@@ -587,8 +589,9 @@ export function buildRoadNetwork(map) {
     depth[fromId] = 0;
     for (let qi = 0; qi < queue.length; qi++) {
       const n = queue[qi];
-      if (depth[n] >= MAX_ROUTE_SEGMENTS) continue;
+      if (depth[n] >= limit) continue;
       for (const { seg, dir } of adj[n]) {
+        if (respectOneWay && seg.oneway && dir < 0) continue;
         const next = dir > 0 ? seg.to : seg.from;
         if (prev[next] !== -1) continue;
         prev[next] = n;

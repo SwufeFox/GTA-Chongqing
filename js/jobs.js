@@ -7,7 +7,7 @@
    ============================================================ */
 
 import * as THREE from '../vendor/three.module.js';
-import { G, cellToWorld, worldToCell, terrainHeightAt } from './state.js';
+import { G, cellToWorld, worldToCell, terrainHeightAt, surfaceHeightAt, isDrivable } from './state.js';
 import { MAP_W, MAP_H, CELL_LAND, CELL_BRIDGE, LANDMARKS, START_CELL } from './mapdata.js';
 import { Input, clamp, randRange, pick, makeRng } from './core.js';
 import { createVehicle, removeVehicle } from './vehicles.js';
@@ -15,6 +15,9 @@ import { spawnPed, disposePed } from './npc.js';
 import { setWeapon } from './player.js';
 import * as Wanted from './wanted.js';
 import { SHOP_POINTS, AMMO_CEIL } from './economy.js';
+import { beginDrivingLeg, updateDrivingLeg } from './mission/driving-leg.js';
+import { createRoadGuide, updateRoadGuide } from './mission/road-guide.js';
+import { storySites } from './world/storysites.js';
 
 
 const rng = makeRng(90210);
@@ -68,7 +71,7 @@ function makeMarker(color, radius = 3.2, height = 9) {
 /** 放一个标记到世界坐标（网格未建时安全跳过） */
 function placeMarker(mesh, x, z) {
   if (!mesh) return;
-  const y = terrainHeightAt(x, z);
+  const y = surfaceHeightAt(x, z);
   mesh.position.set(x, y, z);
   mesh.visible = true;
 }
@@ -83,6 +86,7 @@ let missionMarker = null;
 let objectiveBeacon = null;
 let pickupCrate = null;
 const targetIndicators = [];
+const entranceBeacons = [];
 let diamondGeo = null;
 let diamondMatRed = null;
 let diamondMatCyan = null;
@@ -102,11 +106,20 @@ function ensureObjectiveVisuals() {
   }
   if (!pickupCrate) {
     const g = new THREE.Group();
-    const boxMat = new THREE.MeshBasicMaterial({
-      color: 0x3df0ff, transparent: true, opacity: 0.9, toneMapped: false,
-    });
-    const box = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.72, 0.95), boxMat);
-    box.position.y = 0.95;
+    const box = new THREE.Group();
+    const fabric = new THREE.MeshStandardMaterial({ color: 0x39433b, roughness: 0.86 });
+    const strap = new THREE.MeshStandardMaterial({ color: 0x191d19, roughness: 0.72 });
+    const bag = new THREE.Mesh(new THREE.BoxGeometry(0.67, 0.33, 0.38), fabric);
+    bag.position.y = 0.17;
+    box.add(bag);
+    for (const x of [-0.21, 0.21]) {
+      const band = new THREE.Mesh(new THREE.BoxGeometry(0.062, 0.35, 0.394), strap);
+      band.position.set(x, 0.175, 0);
+      box.add(band);
+    }
+    const handle = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.052, 0.054), strap);
+    handle.position.y = 0.36;
+    box.add(handle);
     g.add(box);
     const ringMat = new THREE.MeshBasicMaterial({
       color: 0xffd23d, transparent: true, opacity: 0.65,
@@ -116,7 +129,7 @@ function ensureObjectiveVisuals() {
     ring.rotation.x = -Math.PI / 2;
     ring.position.y = 0.08;
     g.add(ring);
-    g.userData = { box, ring };
+    g.userData = { ring };
     g.visible = false;
     markerGroup.add(g);
     pickupCrate = g;
@@ -136,9 +149,26 @@ function setBeaconColor(hex) {
   ud.arrow.material.color.setHex(hex);
 }
 
+function placeInteractionMarker(x, z, color) {
+  if (!objectiveBeacon) return;
+  setBeaconColor(color);
+  const { pillar, arrow } = objectiveBeacon.userData;
+  pillar.visible = false;
+  arrow.scale.setScalar(0.36);
+  objectiveBeacon.userData.height = 0.24;
+  placeMarker(objectiveBeacon, x, z);
+}
+
 function clearObjectiveVisuals() {
-  if (objectiveBeacon) objectiveBeacon.visible = false;
+  if (objectiveBeacon) {
+    const { pillar, arrow } = objectiveBeacon.userData;
+    objectiveBeacon.visible = false;
+    pillar.visible = true;
+    arrow.scale.setScalar(1);
+    objectiveBeacon.userData.height = 12;
+  }
   if (pickupCrate) pickupCrate.visible = false;
+  for (const beacon of entranceBeacons) beacon.visible = false;
   while (targetIndicators.length) {
     const m = targetIndicators.pop();
     m.parent?.remove(m);
@@ -354,6 +384,28 @@ function clearOfWalls(x, z, pad = 0.5) {
   return true;
 }
 
+/** Keep interaction points outside building shells and on reachable land. */
+function publicStoryPoint(point) {
+  if (!G.map) return point;
+  const clear = (x, z) => {
+    const cell = worldToCell(x, z);
+    if (!isDrivable(cell.cx, cell.cy)) return false;
+    const y = surfaceHeightAt(x, z);
+    const blockers = G.colliders?.query(x, z, 0.85);
+    return !blockers?.some((b) => y + 0.25 < b.h && y + 1.8 > (b.baseY ?? -Infinity)
+      && Math.abs(x - b.x) < b.hw + 0.8 && Math.abs(z - b.z) < b.hd + 0.8);
+  };
+  if (clear(point.x, point.z)) return point;
+  for (let r = 4; r <= 48; r += 4) {
+    for (let a = 0; a < 16; a++) {
+      const angle = a * Math.PI / 8;
+      const x = point.x + r * Math.cos(angle), z = point.z + r * Math.sin(angle);
+      if (clear(x, z)) return { x, z };
+    }
+  }
+  return snapToRoad(point.x, point.z);
+}
+
 /** 守卫落点：原位 → 同心环找空地 → 退回最近路面 */
 function guardSpawnSpot(x, z) {
   if (clearOfWalls(x, z)) return { x, z };
@@ -378,7 +430,7 @@ function guardSpawnSpot(x, z) {
  */
 export function setMissionMarker(chapter) {
   if (!missionMarker || !chapter?.start) { if (missionMarker) missionMarker.visible = false; return; }
-  const w = cellToWorld(chapter.start.cx, chapter.start.cy);
+  const w = publicStoryPoint(cellToWorld(chapter.start.cx, chapter.start.cy));
   placeMarker(missionMarker, w.x, w.z);
   G.jobMarker = { x: w.x, z: w.z, chapter };
 }
@@ -605,10 +657,6 @@ export function updateJobs(dt) {
       if (ud.ring) {
         ud.ring.material.opacity = 0.4 + Math.sin(t * 2.2) * 0.14;
       }
-      if (ud.box) {
-        ud.box.rotation.y = t * 1.9;
-        ud.box.position.y = 0.95 + Math.sin(t * 3.0) * 0.16;
-      }
     }
     syncTargetIndicators(t);
   }
@@ -773,6 +821,7 @@ let missionVeh = null;      // 追逐/拆车目标
 let missionEscort = null;   // 护送目标
 let missionTargets = [];    // destroyVeh 的多辆目标车
 let waveState = null;
+let siteSecurity = null;
 
 /** 释放上一目标的任务车（玩家正开着的那辆不删） */
 function releaseMissionActors() {
@@ -789,6 +838,7 @@ function releaseMissionActors() {
 
 /** 清掉任务守卫（尸体 / 没打死的都算） */
 function clearMissionGuards() {
+  siteSecurity = null;
   if (!G.npcs) return;
   for (let i = G.npcs.length - 1; i >= 0; i--) {
     const n = G.npcs[i];
@@ -799,33 +849,113 @@ function clearMissionGuards() {
   }
 }
 
+function stationSentries(site) {
+  if (siteSecurity?.site === site) return siteSecurity;
+  const guards = [];
+  for (const point of site.guards) {
+    const guard = spawnPed(point.x, point.z, { role: 'guard' });
+    if (!guard) continue;
+    guard.isGuard = true;
+    guard.civilian = false;
+    guard.angle = Math.atan2(site.front.x - point.x, site.front.z - point.z);
+    guard.guardPost = { ...point, radius: 8 };
+    guard.hp = 55;
+    guard.shootTimer = 1.45;
+    guards.push(guard);
+  }
+  siteSecurity = { site, guards, checkIn: 0 };
+  return siteSecurity;
+}
+
+function updateSiteSecurity(security, player, dt) {
+  if (G.mission.witnessed || player.z < security.site.front.z - 3.8) return;
+  security.checkIn -= dt;
+  if (security.checkIn > 0) return;
+  security.checkIn = 0.18;
+  for (const guard of security.guards) {
+    if (guard.dead || Math.hypot(guard.x - player.x, guard.z - player.z) > 22) continue;
+    if (Wanted.reportCrime('trespass', player.x, player.z, { witness: guard })) {
+      G.mission.witnessed = true;
+      G.showComm?.('周哥', '看门的报了警。拿包以后先甩掉他们。', 4.8);
+      break;
+    }
+  }
+}
+
+function entranceMarkers(entries, site) {
+  return entries.map((entry, index) => {
+    const { x, z } = site[entry.point];
+    const target = { x, z, color: entry.color };
+    if (markerGroup) {
+      let beacon = entranceBeacons[index];
+      if (!beacon) {
+        beacon = makeMarker(entry.color, 1.35, 2.5);
+        entranceBeacons[index] = beacon;
+        markerGroup.add(beacon);
+      }
+      for (const part of [beacon.userData.pillar, beacon.userData.ring, beacon.userData.arrow]) {
+        part.material.color.set(entry.color);
+      }
+      placeMarker(beacon, x, z);
+    }
+    return { ...entry, target, y: surfaceHeightAt(x, z) };
+  });
+}
+
+function updateEntrance(st, player) {
+  let nearest = null;
+  let nearestDistance = Infinity;
+  for (const entry of st.entrances) {
+    if (entry.onFoot && player.inVehicle) continue;
+    const { x, z } = entry.target;
+    const distance = Math.hypot(player.x - x, player.z - z);
+    if (distance < nearestDistance) { nearest = entry.target; nearestDistance = distance; }
+    if (distance > entry.reach || Math.abs(player.y - entry.y) > 1.8) continue;
+    if (!Wanted.hasClearSight(player, player.y + 1.15, entry.target, entry.y + 1.15)) continue;
+    G.mission.approach = entry.id;
+    showToast(entry.label, entry.onFoot ? '沿围墙到卸货台' : '在卸货台旁下车', 2.8);
+    return 'done';
+  }
+  if (nearest) G.gpsTarget = nearest;
+  return null;
+}
+
+export function isNearObjectiveInteraction(st, player) {
+  if (!st?.interaction || !player) return false;
+  if (Math.hypot(player.x - st.world.x, player.z - st.world.z) >= st.radiusWorld) return false;
+  return Math.abs(player.y - st.interactionY) < 2.25
+    && Wanted.hasClearSight(player, player.y + 1.15, st.world, st.interactionY + 1.15);
+}
+
 /**
  * 开始一个目标
  * @returns 目标状态
  */
 export function beginObjective(obj) {
+  const site = storySites[G.mission?.chapter?.site];
   // 上一目标留下的车 / 守卫 / 指示器不能带进新目标
   releaseMissionActors();
-  clearMissionGuards();
+  if (!obj.security || site !== siteSecurity?.site) clearMissionGuards();
   clearObjectiveVisuals();
   ensureObjectiveVisuals();
   waveState = null;
-  const w = cellToWorld(obj.cx, obj.cy);
+  const cellPoint = cellToWorld(obj.cx, obj.cy);
+  const w = obj.point ? site[obj.point] : obj.onFoot ? publicStoryPoint(cellPoint) : cellPoint;
   G.blackout = !!obj.blackout;
   const tint = obj.color || '#ffd23d';
   // G.markers 只放剧情固定路点；移动目标（chase / tail / destroyVeh）走 G.gpsTarget，
   // 否则雷达会把敌人点当成导航点，HUD 距离也会乱跳。
-  // steal / interact 不写 G.markers（抢车没有地点，操作点只靠 gpsTarget + 光柱）。
-  const storyPoint = obj.type !== 'steal' && obj.type !== 'interact';
+  // 只有抢车目标没有固定位置。
+  const storyPoint = obj.type !== 'steal';
   G.markers = storyPoint ? [{ x: w.x, z: w.z, color: tint }] : [];
   G.gpsTarget = { x: w.x, z: w.z, color: tint };
 
   const st = {
     obj,
     world: w,
-    radiusWorld: obj.type === 'pickup'
+    radiusWorld: obj.reach ?? (obj.type === 'pickup'
       ? Math.max(4, (obj.radius ?? 2.6) * 1.8)
-      : Math.max(8, (obj.radius ?? 3) * 3.8),
+      : Math.max(8, (obj.radius ?? 3) * 3.8)),
     timer: 0,
     elapsed: 0,
     commsSent: new Set(),
@@ -844,14 +974,36 @@ export function beginObjective(obj) {
     escortCheckZ: 0,
     escortCheckT: 0,
   };
+  if (obj.driveMetres) st.driving = beginDrivingLeg(G.player, w, st.radiusWorld);
+  if (obj.type === 'interact' || obj.hold > 0) {
+    st.interaction = true;
+    st.interactionY = surfaceHeightAt(w.x, w.z);
+  }
+  if (obj.navigation) {
+    const { parking, walk, crossing } = obj.navigation;
+    const bridgeRoad = storySites.bridge.osmWayIds[crossing];
+    st.guide = createRoadGuide(G.roadnet, parking ? site[parking] : w, bridgeRoad, site[walk]);
+    if (st.guide) updateRoadGuide(st.guide, G.player);
+  }
+  if (obj.security) st.security = stationSentries(site);
 
   if (obj.twist) showToast('局势突变', obj.twist, 4.0);
 
   switch (obj.type) {
+    case 'access': {
+      st.entrances = entranceMarkers(obj.entries, site);
+      G.markers = st.entrances.map((entry) => entry.target);
+      G.gpsTarget = st.entrances[0].target;
+      break;
+    }
     case 'goto':
     case 'drop': {
-      setBeaconColor(obj.type === 'drop' ? 0x3df0ff : 0xffd23d);
-      placeMarker(objectiveBeacon, w.x, w.z);
+      const markerColor = obj.type === 'drop' ? 0x3df0ff : 0xffd23d;
+      if (st.interaction) placeInteractionMarker(w.x, w.z, markerColor);
+      else {
+        setBeaconColor(markerColor);
+        placeMarker(objectiveBeacon, w.x, w.z);
+      }
       G.gpsTarget = { x: w.x, z: w.z, color: obj.type === 'drop' ? '#3df0ff' : '#ffd23d' };
       break;
     }
@@ -863,11 +1015,8 @@ export function beginObjective(obj) {
       break;
     }
     case 'interact': {
-      // 金色操作点：站进圈里按住 E
-      setBeaconColor(0xffd23d);
-      placeMarker(objectiveBeacon, w.x, w.z);
-      st.hold = 0;
-      G.gpsTarget = { x: w.x, z: w.z, color: '#ffd23d' };
+      if (obj.item) placeMarker(pickupCrate, w.x, w.z);
+      else placeInteractionMarker(w.x, w.z, 0xffd23d);
       break;
     }
     case 'steal': {
@@ -1062,20 +1211,36 @@ export function updateObjective(st, dt) {
     }
   }
 
+  if (st.security) updateSiteSecurity(st.security, p, dt);
+  if (st.guide) updateRoadGuide(st.guide, p);
+
   switch (obj.type) {
+    case 'access':
+      return updateEntrance(st, p);
     case 'goto':
     case 'pickup':
-    case 'drop': {
-      if (obj.requiresVehicle && !p.inVehicle) return null;
-      const d = Math.hypot(p.x - st.world.x, p.z - st.world.z);
-      if (d < st.radiusWorld) {
-        if (obj.crimeOnComplete && !st.crimeDone) {
-          st.crimeDone = true;
-          applyMissionCrime(obj.crimeOnComplete);
-        }
-        return 'done';
+    case 'drop':
+    case 'interact': {
+      if (st.driving) updateDrivingLeg(st.driving, p, st.world, st.radiusWorld, dt);
+      if ((obj.requiresVehicle && !p.inVehicle) || (obj.onFoot && p.inVehicle)) {
+        st.hold = 0;
+        return null;
       }
-      return null;
+      if (st.driving && (!st.driving.leftCircle || st.driving.distance < obj.driveMetres)) return null;
+      if (obj.requiresClearWanted && G.wanted > 0) { st.hold = 0; return null; }
+      if (st.interaction) {
+        const target = obj.hold ?? 1.5;
+        if (p.grounded && !p.entering && !p.exiting && !p.roll
+            && isNearObjectiveInteraction(st, p) && Input.down('KeyE') && Math.abs(p.speed || 0) < 1.2) {
+          st.hold = Math.min(target, st.hold + dt);
+        } else {
+          st.hold = 0;
+        }
+        if (st.hold < target) return null;
+        G.audio?.sfx('pickup');
+      } else if (Math.hypot(p.x - st.world.x, p.z - st.world.z) >= st.radiusWorld) return null;
+      if (obj.crimeOnComplete) applyMissionCrime(obj.crimeOnComplete);
+      return 'done';
     }
 
     case 'steal': {
@@ -1084,15 +1249,6 @@ export function updateObjective(st, dt) {
       return null;
     }
 
-    case 'interact': {
-      const d = Math.hypot(p.x - st.world.x, p.z - st.world.z);
-      const inRange = d < Math.max(4, st.radiusWorld);
-      const target = obj.hold ?? 1.5;
-      if (inRange && Input.down('KeyE')) st.hold = Math.min(target, (st.hold || 0) + dt);
-      else st.hold = Math.max(0, (st.hold || 0) - dt * 2);
-      if (st.hold >= target) return 'done';
-      return null;
-    }
 
     case 'destroy': {
       if (countAliveGuards(st) === 0) return 'done';
@@ -1275,6 +1431,20 @@ function nudgeEscort(t) {
 export function objectiveText(st) {
   const obj = st?.obj;
   if (!obj) return '';
+  const player = G.player;
+  if (obj.requiresClearWanted && G.wanted > 0) return '甩掉警察后再去交包';
+  if (st.driving) {
+    if (!player?.inVehicle) return '上车开回十八梯';
+    if (!st.driving.leftCircle) return '先把车开出交车圈';
+    if (st.driving.distance < obj.driveMetres) return '开一段路再掉头交车';
+  }
+  if (isNearObjectiveInteraction(st, player)) {
+    if (obj.onFoot && player.inVehicle) return `下车 · ${obj.label}`;
+    const progress = st.hold > 0 ? ` ${Math.floor(100 * st.hold / (obj.hold ?? 1.5))}%` : '';
+    return `长按 E · ${obj.label}${progress}`;
+  }
+  if (player?.inVehicle && obj.navigation?.parkLabel && st.guide
+      && Math.hypot(player.x - st.guide.goal.x, player.z - st.guide.goal.z) < 22) return obj.navigation.parkLabel;
   switch (obj.type) {
     case 'survive':
       return `${obj.label}（${Math.max(0, Math.ceil((obj.seconds ?? 30) - st.timer))}s）`;
@@ -1298,10 +1468,6 @@ export function objectiveText(st) {
       const zone = d < 10 ? '太近' : d > 110 ? '跟丢了' : d > 60 ? '可疑' : '安全';
       const sus = Math.round((st.suspect || 0) * 100);
       return `${obj.label}（跟住 ${got}/${need}s · ${d}m ${zone} · 怀疑 ${sus}%）`;
-    }
-    case 'interact': {
-      const target = obj.hold ?? 1.5;
-      return `${obj.label} ${Math.round(100 * (st.hold || 0) / target)}%`;
     }
     case 'escort':
       return `${obj.label}（${Math.round(Math.hypot(

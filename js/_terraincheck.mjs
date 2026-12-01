@@ -5,20 +5,19 @@
    ============================================================ */
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import {
-  buildMap, MAP_W, MAP_H, CELL, CELL_LAND, WORLD_MIN_X, WORLD_MIN_Z,
+  buildMap, MAP_W, MAP_H, CELL, CELL_WATER, CELL_BRIDGE, CELL_LAND, WORLD_MIN_X, WORLD_MIN_Z,
 } from './mapdata.js';
-import { G, groundHeight, terrainHeightAt, surfaceHeightAt } from './state.js';
+import { G, buildColliderIndex, groundHeight, terrainHeightAt, surfaceHeightAt } from './state.js';
+import {
+  TERRAIN_SUBDIV as N, terrainHeightAt as sampleTerrainHeight, surfaceHeightAt as sampleSurfaceHeight,
+  isStoryBridgeSurface,
+} from './world/terrain.js';
 import { ASPHALT_LIFT } from './world/streets.js';
+import { bridge } from './world/storybridge.js';
 
 const map = buildMap();
 G.map = map;
-
-const citySource = readFileSync(new URL('./city.js', import.meta.url), 'utf8');
-const subdiv = /^\s*const TERRAIN_SUBDIV\s*=\s*([1-9]\d*)\s*;/m.exec(citySource);
-assert.ok(subdiv, '未在 city.js 中找到 TERRAIN_SUBDIV');
-const N = Number(subdiv[1]);
 
 /** 按渲染网格的三角面计算高度 */
 function meshHeight(wx, wz) {
@@ -116,4 +115,67 @@ console.log(`坡度：可走 ${walk} 格 / 过陡 ${steep} 格（${(steep / tot 
   const gz = (grassCell.cy + 0.5) * CELL + WORLD_MIN_Z;
   assert.ok(Math.abs(surfaceHeightAt(gx, gz) - terrainHeightAt(gx, gz)) < 1e-6, '非道路格不应有街道抬升');
   console.log('✓ 非道路格无抬升');
+}
+
+// 桥面跨水边时共用边缘高度，同时保留沿桥方向的坡度。
+{
+  const bridgeMap = {
+    cells: new Uint8Array(MAP_W * 4),
+    height: new Float32Array(MAP_W * 4),
+    road: new Uint8Array(MAP_W * 4),
+  };
+  const index = 2 * MAP_W + 10;
+  bridgeMap.cells.set([CELL_LAND, CELL_BRIDGE, CELL_BRIDGE, CELL_LAND], index - 1);
+  bridgeMap.height.set([24, 27, 39, 45], index - 1);
+  const x = (10 + 0.25) * CELL + WORLD_MIN_X;
+  const z = 3 * CELL + WORLD_MIN_Z;
+  const height = sampleTerrainHeight(bridgeMap, x, z - CELL / 4);
+  assert.ok(Math.abs(height - 30) < 1e-6, '桥面保留纵坡');
+  assert.ok(Math.abs(sampleTerrainHeight(bridgeMap, x, z) - height) < 1e-6, '桥面水边高度一致');
+  assert.ok(Math.abs(sampleSurfaceHeight(bridgeMap, x, z - CELL / 4) - height - ASPHALT_LIFT) < 1e-6);
+  assert.equal(G.map, map, '地形采样未修改游戏地图');
+  console.log('✓ 桥面纵坡、水边和道路抬升一致');
+}
+
+// The recognized OSM carriageways remain drivable where the coarse river mask says water.
+for (const id of bridge.osmWayIds) {
+  const road = map.roads.find((candidate) => candidate.id === id);
+  assert.ok(road?.bridge, `导入快照缺少桥梁 ${id}`);
+  let overRiver = false;
+  for (let k = 1; k < road.centerline.length; k++) {
+    const a = road.centerline[k - 1], b = road.centerline[k];
+    const steps = Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]));
+    let previous;
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps, x = a[0] + (b[0] - a[0]) * t, z = a[1] + (b[1] - a[1]) * t;
+      const floor = sampleTerrainHeight(map, x, z), deck = sampleSurfaceHeight(map, x, z);
+      assert.ok(isStoryBridgeSurface(map, x, z), `${id} 车道丢失桥面`);
+      if (previous !== undefined) assert.ok(Math.abs(deck - previous) < 0.16, `${id} 车道桥面高差突变`);
+      const cx = Math.floor((x - WORLD_MIN_X) / CELL), cz = Math.floor((z - WORLD_MIN_Z) / CELL);
+      if (map.cells[cz * MAP_W + cx] === CELL_WATER) {
+        overRiver = true;
+        assert.ok(deck - floor > 2, `${id} 车道桥面埋进河床`);
+      }
+      previous = deck;
+    }
+  }
+  assert.ok(overRiver, `${id} 未覆盖水域格，无法校验桥面`);
+}
+console.log('✓ 重庆长江大桥的双向行驶面连续跨过水域格');
+
+// 索引之间的查询结果不共享，同一索引仍复用结果数组。
+{
+  const first = { x: 0, z: 0, hw: 2, hd: 2 };
+  const second = { x: 0, z: 0, hw: 3, hd: 3 };
+  const a = buildColliderIndex([first]);
+  const b = buildColliderIndex([second]);
+  const resultA = a.query(0, 0, 3);
+  const resultB = b.query(0, 0, 3);
+  assert.notEqual(resultA, resultB);
+  assert.deepEqual(resultA, [first]);
+  assert.deepEqual(resultB, [second]);
+  assert.equal(a.query(500, 500, 3), resultA);
+  assert.deepEqual(resultA, []);
+  assert.deepEqual(resultB, [second]);
+  console.log('✓ 碰撞索引各自复用查询结果');
 }

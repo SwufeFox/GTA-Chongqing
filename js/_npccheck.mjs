@@ -66,6 +66,13 @@ const vehicles = await import('./vehicles.js');
 const pedprops = await import('./world/pedprops.js');
 const { buildRoadNetwork } = await import('./world/roadnet.js');
 const { makeRng } = await import('./core.js');
+const { hasClearSight } = await import('./wanted.js');
+const { checkStreetAI } = await import('./_streetAICheck.mjs');
+const shortRun = process.argv.includes('--short');
+if (process.argv.includes('--focused')) {
+  checkStreetAI();
+  process.exit(0);
+}
 
 const rng = makeRng(0x9c0ffee);
 
@@ -137,8 +144,6 @@ if (spawned < 40 || guardSpawned < 4) {
 /* ---------- 模型自检：包围盒 / NaN / 三角形预算 ----------
    行人是「每人一份」的合并几何：body + 2 arm + 2 leg（+ 守卫的枪）。
    这里在进入模拟之前量一遍，保证外观迭代没有偷偷长胖、没有错位的顶点。 */
-const { createPlayer } = await import('./player.js');
-
 const meshTris = (mesh) => {
   const g = mesh.geometry;
   const posCount = g.attributes.position.count;
@@ -184,34 +189,36 @@ const pedMeshOk = badPed === 0 && pedNaN === 0;
 /* 1/8.4 ~ 1/6.4：比 1/7.5 留一点浮动，但绝不允许再往「大头娃娃」走 */
 const pedHeadOk = minHeadFrac >= 1 / 8.4 && maxHeadFrac <= 1 / 6.4;
 
-/* 玩家：躯体网格数不变（武器模型未动），三角面 ≤ 旧版 9120 × 1.35
-   （9120 = 旧版 10008 总面数 − 武器模型 888） */
-const PLAYER_BODY_TRIS_BEFORE = 9120;
-const pl = createPlayer();
-pl.obj.updateMatrixWorld(true);
-let plMeshes = 0, plTris = 0;
-pl.obj.traverse((o) => { if (o.isMesh) { plMeshes++; plTris += meshTris(o).tris; } });
-const gunRoot = pl.arms[1].userData.elbow.children.find((o) => o.type === 'Group');
-let gunTris = 0;
-if (gunRoot) gunRoot.traverse((o) => { if (o.isMesh) gunTris += meshTris(o).tris; });
-const plBodyTris = plTris - gunTris;
-const plBox3 = new THREE.Box3().setFromObject(pl.obj);
-const plH = plBox3.max.y - plBox3.min.y;
-const plNaN = (() => { let bad = 0; pl.obj.traverse((o) => { if (o.isMesh && hasNaN(o.geometry)) bad++; }); return bad; })();
-const playerMeshOk = plMeshes === 89 && plNaN === 0 && plH >= 1.7 && plH <= 1.9 &&
-  plBodyTris <= Math.round(PLAYER_BODY_TRIS_BEFORE * 1.35);
-
 console.log(`  info pedMesh: tris≤${maxPedTris} meshes≤${maxPedMeshes} h=${minPedH.toFixed(3)}–${maxPedH.toFixed(3)} (${G.npcs.length} 个)`);
 console.log(`  info pedHead: 下巴 ${npc.PED_METRICS.chin} / 眼线 ${npc.PED_METRICS.eye} / 肩线 ${npc.PED_METRICS.shoulder} / 颅顶 ${npc.PED_METRICS.crown}（未缩放）`);
 console.log(`  info pedHead: 头高 ${(minHeadFrac * 100).toFixed(1)}–${(maxHeadFrac * 100).toFixed(1)}% 身高（≈1/${(1 / maxHeadFrac).toFixed(1)}–1/${(1 / minHeadFrac).toFixed(1)}）`);
-console.log(`  info playerMesh: ${plMeshes} 网格 / 躯体 ${plBodyTris} 三角形（旧 ${PLAYER_BODY_TRIS_BEFORE}）/ h=${plH.toFixed(3)}`);
 
-/* fail 在本节之后才统计，先用一个数组收集 */
 const meshChecks = [
   ['pedMesh', pedMeshOk, `异常 ${badPed} / NaN ${pedNaN}`],
   ['pedHead', pedHeadOk, `头高占比 ${(minHeadFrac * 100).toFixed(1)}–${(maxHeadFrac * 100).toFixed(1)}%`],
-  ['playerMesh', playerMeshOk, `${plMeshes} 网格 / ${plBodyTris} 三角形 / h=${plH.toFixed(3)}`],
 ];
+
+if (!shortRun) {
+  /* 玩家：躯体网格数不变（武器模型未动），三角面 ≤ 旧版 9120 × 1.35。 */
+  const { createPlayer } = await import('./player.js');
+  const PLAYER_BODY_TRIS_BEFORE = 9120;
+  const pl = createPlayer();
+  pl.obj.updateMatrixWorld(true);
+  let plMeshes = 0, plTris = 0;
+  pl.obj.traverse((o) => { if (o.isMesh) { plMeshes++; plTris += meshTris(o).tris; } });
+  const gunRoot = pl.arms[1].userData.elbow.children.find((o) => o.type === 'Group');
+  let gunTris = 0;
+  if (gunRoot) gunRoot.traverse((o) => { if (o.isMesh) gunTris += meshTris(o).tris; });
+  const plBodyTris = plTris - gunTris;
+  const plBox3 = new THREE.Box3().setFromObject(pl.obj);
+  const plH = plBox3.max.y - plBox3.min.y;
+  let plNaN = false;
+  pl.obj.traverse((o) => { if (o.isMesh && hasNaN(o.geometry)) plNaN = true; });
+  const playerMeshOk = plMeshes === 89 && !plNaN && plH >= 1.7 && plH <= 1.9 &&
+    plBodyTris <= Math.round(PLAYER_BODY_TRIS_BEFORE * 1.35);
+  console.log(`  info playerMesh: ${plMeshes} 网格 / 躯体 ${plBodyTris} 三角形（旧 ${PLAYER_BODY_TRIS_BEFORE}）/ h=${plH.toFixed(3)}`);
+  meshChecks.push(['playerMesh', playerMeshOk, `${plMeshes} 网格 / ${plBodyTris} 三角形 / h=${plH.toFixed(3)}`]);
+}
 
 /* ---------- 10 辆 AI 车：在行人图旁边的车道上跑 8~14 m/s ---------- */
 vehicles.spawnTraffic(20);                              // 一次补满，不够再补差额
@@ -273,7 +280,7 @@ function insideFootprint(x, z) {
 
 /* ---------- 模拟 ---------- */
 const DT = 1 / 60;
-const SECONDS = 120;
+const SECONDS = shortRun ? 18 : 120;
 const STEPS = Math.round(SECONDS / DT);
 
 /** 刚踩上沥青时，前方 8 米内是否有 >6 m/s 的车正压过来 */
@@ -492,6 +499,14 @@ const checks = [
   ['umbrellaClear', umbrellaClear, (v) => v === 0, ''],
   ['nearPeds', near15, (v) => v >= 1, '/15m'],
 ];
+if (shortRun) {
+  const shortChecks = checks.filter(([name]) => ['crossingViolations', 'insideBuilding', 'stepIns'].includes(name));
+  shortChecks.push(['stuckPeds', stuckPeds, (v) => v === 0, '']);
+  console.log(`\n== npccheck：${spawned} peds / ${guardSpawned} guards / ${carCount} cars / ${SECONDS}s @60Hz ==`);
+  for (const [name, value] of shortChecks) console.log(`  ${name} ${value}`);
+  city.dispose?.();
+  process.exit(shortChecks.some(([, value, ok]) => !ok(value)) ? 1 : 0);
+}
 let fail = 0;
 console.log(`\n== npccheck：${spawned} peds / ${guardSpawned} guards / ${carCount} cars / ${SECONDS}s @60Hz ==`);
 for (const [name, value, ok, unit] of checks) {
@@ -516,9 +531,16 @@ try {
   player.y = terrainHeightAt(player.x, player.z);
   const guard = G.npcs.find((n) => n.isGuard && !n.isCop);
   if (guard) {
-    guard.x = player.x + 10;
-    guard.z = player.z + 2;
-    guard.y = terrainHeightAt(guard.x, guard.z);
+    for (let a = 0; a < 12; a++) {
+      const angle = a * Math.PI / 6;
+      const p = { x: player.x + Math.cos(angle) * 10, z: player.z + Math.sin(angle) * 10 };
+      const y = terrainHeightAt(p.x, p.z);
+      if (!hasClearSight(p, y + 1.3, player, player.y + 1.2)) continue;
+      guard.x = p.x;
+      guard.z = p.z;
+      guard.y = y;
+      break;
+    }
     guard.guardPost = { x: player.x, z: player.z, radius: 9 };
     guard.patrol = null;
     guard.sideT = 0;
@@ -570,4 +592,5 @@ console.log(fail === 0
   : `FAIL npccheck  ${fail} 项未达标`);
 
 city.dispose?.();
+checkStreetAI();
 process.exit(fail ? 1 : 0);

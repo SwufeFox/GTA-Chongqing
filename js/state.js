@@ -4,11 +4,10 @@
    ============================================================ */
 
 import {
-  MAP_W, MAP_H, CELL, CELL_WATER, CELL_LAND, CELL_BRIDGE,
-  WORLD_MIN_X, WORLD_MIN_Z,
+  MAP_W, MAP_H, CELL_LAND, CELL_BRIDGE,
   buildMap, cellToWorld, worldToCell,
 } from './mapdata.js';
-import { ASPHALT_LIFT } from './world/streets.js';
+import * as terrain from './world/terrain.js';
 
 export const G = {
   /* 渲染 */
@@ -19,12 +18,10 @@ export const G = {
 
   /* 地图与几何 */
   map: null,            // buildMap() 结果
-  world3d: null,        // buildCity() 结果
   colliders: null,      // 空间哈希碰撞索引
 
   /* 玩家 */
   player: null,
-  inVehicle: null,      // 当前驾驶的载具对象（null 表示步行）
 
   /* 实体 */
   vehicles: [],         // 玩家可见的载具（含交通车与警车）
@@ -39,6 +36,7 @@ export const G = {
   helis: [],            // 直升机
   assets: {},           // 运行时资源清单
   weather: { kind: 'clear', since: 0, mix: 0 },
+  roadWetness: 0,        // 0..1，渲染与载具共用
   decals: [],           // 弹孔 / 胎痕
 
   /* 数值状态（玩家自身的数值只在 G.player 上，别在这里放镜像） */
@@ -72,6 +70,12 @@ export function isDrivable(cx, cy) {
   return v === CELL_LAND || v === CELL_BRIDGE;
 }
 
+/** 世界坐标处可踩踏的陆地或桥面，包括跨过水格的矢量桥面。 */
+export function isDrivableAt(x, z) {
+  const { cx, cy } = worldToCell(x, z);
+  return isDrivable(cx, cy) || terrain.isStoryBridgeSurface(G.map, x, z);
+}
+
 /** 该格是否为道路 */
 export function isRoad(cx, cy) {
   if (!G.map || cx < 0 || cy < 0 || cx >= MAP_W || cy >= MAP_H) return false;
@@ -84,175 +88,26 @@ export function isWater(cx, cy) {
   return G.map.cells[cy * MAP_W + cx] === 0;
 }
 
-/**
- * 取某格的地面海拔（米）。
- * 水面返回 0；越界返回 0。
- */
+/** 取当前游戏地图某格的海拔（米）。 */
 export function groundHeight(cx, cy) {
-  if (!G.map || cx < 0 || cy < 0 || cx >= MAP_W || cy >= MAP_H) return 0;
-  return G.map.height[cy * MAP_W + cx] ?? 0;
+  return terrain.groundHeight(G.map, cx, cy);
 }
 
-/** 地形细分：city.js 的 groundPatch 每格 2×2 子格（TERRAIN_SUBDIV，两边必须一致） */
-const TERRAIN_SUBDIV = 2;
-
-function cellKind(cx, cy) {
-  if (!G.map || cx < 0 || cy < 0 || cx >= MAP_W || cy >= MAP_H) return -1;
-  return G.map.cells[cy * MAP_W + cx];
-}
-
-function isGap(kind) {
-  return kind === CELL_WATER || kind === -1;
-}
-
-function isDeck(kind) {
-  return kind === CELL_BRIDGE || kind === CELL_LAND;
-}
-
-function terrainHeightInCell(fx, fz, cx, cz) {
-  let kind = cellKind(cx, cz);
-  const gap = kind === CELL_WATER || kind < 0;
-  if (gap || kind === CELL_BRIDGE) {
-    const bx = Math.floor(fx - 1e-6), bz = Math.floor(fz - 1e-6);
-    if (bx !== cx || bz !== cz) {
-      const back = cellKind(bx, bz);
-      const onEdge = bx === cx || bz === cz;
-      // 水边归桥，陆桥共边归陆；两侧有陆地的对角不抢。
-      if ((gap && back === CELL_BRIDGE && (onEdge ||
-        (cellKind(bx, cz) !== CELL_LAND && cellKind(cx, bz) !== CELL_LAND))) ||
-        (kind === CELL_BRIDGE && onEdge && back === CELL_LAND)) {
-        cx = bx;
-        cz = bz;
-        kind = back;
-      }
-    }
-  }
-
-  const h00 = groundHeight(cx, cz);
-  let h10 = groundHeight(cx + 1, cz);
-  let h01 = groundHeight(cx, cz + 1);
-  let h11 = groundHeight(cx + 1, cz + 1);
-  if (kind === CELL_BRIDGE) {
-    const west = cellKind(cx - 1, cz), east = cellKind(cx + 1, cz);
-    const south = cellKind(cx, cz - 1), north = cellKind(cx, cz + 1);
-    const waterX = isGap(west) || isGap(east);
-    const waterZ = isGap(south) || isGap(north);
-    const eastDeck = isDeck(east), northDeck = isDeck(north);
-
-    // 有水的轴是横断面；仍平手时看桥邻居数，再看哪一轴的高度差更大。
-    let alongX = waterZ;
-    if (waterX === waterZ) {
-      const linksX = Number(west === CELL_BRIDGE) + Number(east === CELL_BRIDGE);
-      const linksZ = Number(south === CELL_BRIDGE) + Number(north === CELL_BRIDGE);
-      if (linksX !== linksZ) {
-        alongX = linksX > linksZ;
-      } else {
-        const dx = Math.max(eastDeck ? Math.abs(h10 - h00) : 0,
-          isDeck(west) ? Math.abs(groundHeight(cx - 1, cz) - h00) : 0);
-        const dz = Math.max(northDeck ? Math.abs(h01 - h00) : 0,
-          isDeck(south) ? Math.abs(groundHeight(cx, cz - 1) - h00) : 0);
-        alongX = dx >= dz;
-      }
-    }
-
-    // 横断面抄同一站的桥/陆高度，跨向纵坡保留。对角是水时优先抄同列。
-    const clipX = !alongX && waterX, clipZ = alongX && waterZ;
-    if (clipX && northDeck) h11 = h01;
-    else if (clipZ && eastDeck) h11 = h10;
-    else if (isGap(cellKind(cx + 1, cz + 1))) {
-      h11 = clipX || clipZ ? h00 : northDeck ? h01 : eastDeck ? h10 : h00;
-    } else if (isGap(north) && eastDeck) h11 = h10;
-    if (clipX || isGap(east)) h10 = h00;
-    if (clipZ || isGap(north)) h01 = h00;
-  }
-
-  // 共享边归到西/南格时，fx-cx 略大于 1，夹回 1，避免算进水格。
-  const u = Math.min(1, Math.max(0, fx - cx));
-  const v = Math.min(1, Math.max(0, fz - cz));
-  const N = TERRAIN_SUBDIV;
-  const gx = u * N, gz = v * N;
-  const si = Math.min(N - 1, Math.max(0, Math.floor(gx)));
-  const sj = Math.min(N - 1, Math.max(0, Math.floor(gz)));
-  const fu = gx - si, fv = gz - sj;
-  const u0 = si / N, v0 = sj / N, u1 = (si + 1) / N, v1 = (sj + 1) / N;
-  // 同一子格的四个角共享双线性采样，随后按实际三角面插值。
-  const a0 = h00 + (h10 - h00) * u0, a1 = h00 + (h10 - h00) * u1;
-  const b0 = h01 + (h11 - h01) * u0, b1 = h01 + (h11 - h01) * u1;
-  const p10 = a1 + (b1 - a1) * v0, p01 = a0 + (b0 - a0) * v1;
-  let h;
-  if (fu + fv <= 1) {
-    const p00 = a0 + (b0 - a0) * v0;
-    h = p00 * (1 - fu - fv) + p10 * fu + p01 * fv;
-  } else {
-    const p11 = a1 + (b1 - a1) * v1;
-    h = p10 * (1 - fv) + p01 * (1 - fu) + p11 * (fu + fv - 1);
-  }
-  return Number.isFinite(h) ? h : 0;
-}
-
-/**
- * 世界坐标处的地面海拔（米）。
- *
- * 与 city.js 的 groundPatch 渲染网格逐三角形一致：每格细分 2×2 子格，
- * 每个子四边形切成 (a,c,b) 与 (b,c,d) 两个三角形，
- * a=(i,j), b=(i+1,j), c=(i,j+1), d=(i+1,j+1)（子格索引）。
- * 因此查询结果与看到的坡面零误差（误差只来自浮点）。
- *
- * 桥面高度已由 mapdata.js 写成连续坡道，不再需要特殊分支。
- */
+/** 取当前游戏地图的地形海拔（米）。 */
 export function terrainHeightAt(x, z) {
-  if (!G.map) return 0;
-  const fx = (x - WORLD_MIN_X) / CELL;
-  const fz = (z - WORLD_MIN_Z) / CELL;
-  return terrainHeightInCell(fx, fz, Math.floor(fx), Math.floor(fz));
+  return terrain.terrainHeightAt(G.map, x, z);
 }
 
-/**
- * 地表高度（含街道剖面抬升）。
- * 地形之上的沥青/人行道由 city.js 铺设：路面 +0.02 m，人行道 +0.10 m。
- * 车辆与角色踩的是这一层，不是裸地形。
- */
+/** 取角色和载具踩踏的地表高度（含道路抬升）。 */
 export function surfaceHeightAt(x, z) {
-  if (!G.map) return 0;
-  const fx = (x - WORLD_MIN_X) / CELL;
-  const fz = (z - WORLD_MIN_Z) / CELL;
-  const cx = Math.floor(fx), cz = Math.floor(fz);
-  const base = terrainHeightInCell(fx, fz, cx, cz);
-  if (cx < 0 || cz < 0 || cx >= MAP_W || cz >= MAP_H) return base;
-  const i = cz * MAP_W + cx;
-  if (G.map.cells[i] === CELL_BRIDGE) return base + ASPHALT_LIFT;
-  // 30 m 栅格边缘：任一 3×3 邻格是道路就按沥青抬升，避免车轮四角跨在
-  // 沥青/人行道两侧时被 8 cm 高差掀起。
-  let nearRoad = false;
-  for (let dy = -1; dy <= 1 && !nearRoad; dy++) {
-    for (let dx = -1; dx <= 1; dx++) {
-      const nx = cx + dx, ny = cz + dy;
-      if (nx < 0 || ny < 0 || nx >= MAP_W || ny >= MAP_H) continue;
-      if (G.map.road[ny * MAP_W + nx] === 1) { nearRoad = true; break; }
-    }
-  }
-  return nearRoad ? base + ASPHALT_LIFT : base;
+  return terrain.surfaceHeightAt(G.map, x, z);
 }
 
-/**
- * 该格与其四邻的高度差（米）。用于判断「太陡走不上去」。
- */
+/** 当前格与其四邻的最大高度差（米）。 */
 export function slopeAt(cx, cy) {
-  const h = groundHeight(cx, cy);
-  let max = 0;
-  for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
-    const nh = groundHeight(cx + dx, cy + dy);
-    max = Math.max(max, Math.abs(nh - h));
-  }
-  return max;
+  return terrain.slopeAt(G.map, cx, cy);
 }
 
-/* ---------- 碰撞查询的复用缓冲（避免每帧分配数组/Set） ---------- */
-const _queryOut = [];
-const _querySeen = new Set();
-/** 查询重入计数器：dev 环境下重复进入说明调用方没读完结果就再次查询 */
-let _queryDepth = 0;
-let _queryReentryWarned = false;
 const _isDevEnv = typeof location !== 'undefined' &&
   /^(localhost|127\.0\.0\.1)$/.test(location.hostname);
 
@@ -263,6 +118,10 @@ const _isDevEnv = typeof location !== 'undefined' &&
 export function buildColliderIndex(colliders) {
   const CELL_SIZE = 30;
   const buckets = new Map();
+  const _queryOut = [];
+  const _querySeen = new Set();
+  let _queryDepth = 0;
+  let _queryReentryWarned = false;
   // 桶键：(i + 4096) * 8192 + (j + 4096)，无冲突且可逆
   const key = (i, j) => (i + 4096) * 8192 + (j + 4096);
 
@@ -283,7 +142,7 @@ export function buildColliderIndex(colliders) {
 
   /**
    * 返回与圆 (x,z,r) 相交的候选碰撞体。
-   * 结果数组是复用的模块级缓冲：调用方**必须**在用完后才发起下一次查询。
+   * 每个索引复用自己的结果数组，调用方须在同一索引再次查询前用完结果。
    */
   function query(x, z, r) {
     if (_isDevEnv && _queryDepth > 0 && !_queryReentryWarned) {

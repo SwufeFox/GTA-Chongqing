@@ -390,6 +390,16 @@
             tone(t, { type: 'sine', freq: 95, freqEnd: 60, dur: 0.05, gain: 0.10 * v });
         },
 
+        doorOpen: function (t, v) {
+            noise(t, { type: 'bandpass', freq: 2200, q: 2.8, dur: 0.040, gain: 0.20 * v });
+            noise(t + 0.035, { type: 'bandpass', freq: 620, freqEnd: 410, q: 2.8, dur: 0.12, gain: 0.11 * v });
+        },
+        doorClose: function (t, v) {
+            tone(t, { type: 'triangle', freq: 116, freqEnd: 49, dur: 0.09, gain: 0.24 * v });
+            noise(t + 0.008, { type: 'bandpass', freq: 1000, freqEnd: 490, q: 1.0, dur: 0.075, gain: 0.27 * v });
+            noise(t + 0.024, { type: 'bandpass', freq: 2450, q: 3.3, dur: 0.034, gain: 0.12 * v });
+        },
+
         /* 近战挥拳 / 击打 */
         hit: function (t, v) {
             noise(t, { type: 'bandpass', freq: 520, freqEnd: 180, q: 1.2, dur: 0.11, gain: 0.36 * v });
@@ -579,7 +589,7 @@
         var throttle = clamp01(throttle01);
         if (!engine) { engine = createEngine(); }
         var st = gameState();
-        var vt = vType || (st && st.inVehicle && st.inVehicle.type) || 'sedan';
+        var vt = vType || (st && st.player && st.player.inVehicle && st.player.inVehicle.type) || 'sedan';
         var baseMin = 46, baseSpan = 96, harm = 1.51;
         if (vt === 'moto') {
             baseMin = 74; baseSpan = 155; harm = 1.48;

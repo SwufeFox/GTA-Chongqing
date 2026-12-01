@@ -296,7 +296,6 @@ export function boardVehicle(player, best, opts = {}) {
   best.vx *= 0.35;
   best.vz *= 0.35;
   player.inVehicle = best;
-  G.inVehicle = best;
   player.obj.visible = false;
   G.audio?.sfx('engine_start');
   G.audio?.startRadio(G.radioIndex);

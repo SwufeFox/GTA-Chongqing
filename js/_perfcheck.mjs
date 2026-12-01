@@ -52,7 +52,7 @@ globalThis.localStorage = {
 };
 
 const THREE = await import('../vendor/three.module.js');
-const { buildMap } = await import('./mapdata.js');
+const { buildMap, START_WORLD } = await import('./mapdata.js');
 const { G, buildColliderIndex } = await import('./state.js');
 const { buildCity } = await import('./city.js');
 const { buildStreetProps } = await import('./props.js');
@@ -72,7 +72,8 @@ const map = buildMap();
 G.map = map;
 const scene = new THREE.Scene();
 G.scene = scene;
-const city = buildCity(scene, map, { quality: 'high' });
+const playerPosition = { ...START_WORLD };
+const city = buildCity(scene, map, { quality: 'high', playerPos: playerPosition });
 G.city = city;
 G.colliders = buildColliderIndex(city.colliders.concat(buildStreetProps(scene, map, city.colliders) || []));
 G.roadnet = buildRoadNetwork(map);
@@ -82,10 +83,10 @@ initAtmosphere(scene);
 const lane = G.roadnet.lanes && G.roadnet.lanes.length
   ? G.roadnet.lanes[Math.floor((G.roadnet.lanes.length || 1) * 0.4)]
   : { ax: 0, az: 0 };
-G.player = {
+G.player = Object.assign(playerPosition, {
   x: lane.ax, z: lane.az, y: 0, vx: 0, vz: 0,
   inVehicle: null, alive: true, health: 100, angle: 0, ads: false, weapon: 'fists',
-};
+});
 G.time = 0;
 G.timeOfDay = 21.5;
 G.camera = { position: new THREE.Vector3(lane.ax, 3, lane.az) };

@@ -53,6 +53,19 @@ globalThis.localStorage = {
 
 const t0 = Date.now();
 
+const { createVehicleModel, applyVehicleModelLOD, applyVehicleDoorPose, disposeVehicleModel } = await import('./render/vehicle-model.js');
+const standalone = createVehicleModel({ kind: 'truck', length: 7, width: 2.6, color: 0x222222, roof: 0xeeeeee, isPolice: true });
+const parts = standalone.userData.vparts;
+if (standalone.parent || !parts.sirenGroup || parts.decals.length !== 1) {
+  throw new Error('未初始化载具系统时应能独立创建重型警车网格');
+}
+applyVehicleModelLOD(standalone, false, 12, 70, 0);
+if (parts.glass.visible || parts.lights.visible || !parts.wheels.visible || !parts.sirenGroup.visible) {
+  throw new Error('中距警车的白天 LOD 异常');
+}
+applyVehicleModelLOD(standalone, false, 22, 70, 0);
+if (!parts.lights.visible) throw new Error('夜间 LOD 缺少中距车灯');
+
 const THREE = await import('../vendor/three.module.js');
 const { G } = await import('./state.js');
 const veh = await import('./vehicles.js');
@@ -157,6 +170,39 @@ for (const kind of KINDS) {
   /* (v) 玻璃顶点色（窗框 / 除霜线） */
   if (!ud.glass.geometry.attributes.color) fail(`${kind}: 玻璃缺顶点色（窗框/除霜线）`);
 
+  if (kind === 'moto') {
+    if (ud.doors) fail('moto: 不应生成车门');
+  } else if (ud.doors?.length !== 2) fail(`${kind}: 前门缺失`);
+  else {
+    const [left, right] = ud.doors;
+    const body = ud.doorLayers.find((layer) => layer.mesh === bodyMeshes[0]);
+    const glass = ud.doorLayers.find((layer) => layer.mesh === ud.glass);
+    const closed = left.userData.handle.clone().add(left.position);
+    if (left.visible || right.visible || !body || !glass || body.mesh.geometry.drawRange.count !== Infinity) {
+      fail(`${kind}: 合上的前门应随车身合批`);
+    } else {
+      applyVehicleDoorPose(g, 1, 1);
+      left.updateMatrix();
+      const opened = left.userData.handle.clone().applyMatrix4(left.matrix);
+      if (!left.visible || left.rotation.y >= 0 || right.rotation.y !== 0 ||
+          opened.z > closed.z - 0.35 || body.mesh.geometry.drawRange.count !== body.fixedCount) {
+        fail(`${kind}: 左前门应向外打开并移出车身开口`);
+      }
+      if (body.slices[0].geometry.index !== body.mesh.geometry.index) fail(`${kind}: 车门应共用车身索引缓冲`);
+      applyVehicleModelLOD(g, false, 12, 180, 0);
+      applyVehicleDoorPose(g, -1, 0.5);
+      if (left.rotation.y !== 0 || right.rotation.y !== 0.56 || glass.slices[1].visible || !body.slices[1].visible) {
+        fail(`${kind}: 远距离右前门角度或分级异常`);
+      }
+      applyVehicleModelLOD(g, false, 12, 0, 0);
+      if (!glass.slices[1].visible || right.rotation.y !== 0.56) fail(`${kind}: 接近车门时应恢复玻璃并保留角度`);
+      applyVehicleDoorPose(g, -1, 0);
+      if (right.visible || right.rotation.y !== 0 || body.mesh.geometry.drawRange.count !== Infinity) {
+        fail(`${kind}: 关门后应恢复车身合批和门把手位置`);
+      }
+    }
+  }
+
   rows.push({
     kind,
     body: bodyTris,
@@ -170,6 +216,21 @@ for (const kind of KINDS) {
     ratio: wheelRatio,
   });
 }
+
+const repainted = veh.createVehicle('sedan', 0, 0);
+repainted.parked = true;
+repainted.doorSide = -1;
+repainted.doorOpen = 0.75;
+veh.updateVehicle(repainted, 1 / 60);
+const old = repainted.mesh;
+if (old.userData.vparts.doors[1].rotation.y <= 0) fail('停放车辆应动画打开车门');
+old.removeFromParent();
+repainted.mesh = null;
+repainted.color = 0xb4212c;
+const fresh = veh.vehicleMesh(repainted);
+if (fresh.userData.vparts.doors[1].rotation.y !== old.userData.vparts.doors[1].rotation.y ||
+    !fresh.userData.vparts.doors[1].visible) fail('换漆重建网格后应保留门的位置和可见度');
+disposeVehicleModel(old);
 
 const ms = Date.now() - t0;
 console.log('kind        body  lights  wheel  wheel#  track  bodyHalf  decals   wR   ratio');

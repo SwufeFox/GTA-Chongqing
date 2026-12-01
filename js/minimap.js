@@ -285,6 +285,25 @@ export function buildMinimapBase(map, city = null) {
 /* ------------------------------------------------------------
    雷达
    ------------------------------------------------------------ */
+function drawGuidedRoute(ctx, points, scale, offsetX, offsetY, lineWidth) {
+  if (!points?.length) return;
+  ctx.save();
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(baseX(points[0]) * scale + offsetX, baseY(points[1]) * scale + offsetY);
+  for (let i = 2; i < points.length; i += 2) {
+    ctx.lineTo(baseX(points[i]) * scale + offsetX, baseY(points[i + 1]) * scale + offsetY);
+  }
+  ctx.strokeStyle = 'rgba(4,10,18,0.82)';
+  ctx.lineWidth = lineWidth * 2.35;
+  ctx.stroke();
+  ctx.strokeStyle = '#ffd23d';
+  ctx.lineWidth = lineWidth;
+  ctx.stroke();
+  ctx.restore();
+}
+
 function drawMinimapMarkers(ctx, size, px, py, viewScale, K) {
   const worldToMini = (wx, wz) => [baseX(wx), baseY(wz)];
   const marker = (wx, wz, color, radius, stroke = true) => {
@@ -302,7 +321,9 @@ function drawMinimapMarkers(ctx, size, px, py, viewScale, K) {
 
   const p = G.player;
   const gps = G.gpsTarget || G.jobMarker || null;
-  if (gps) {
+  const guide = G.currentObjective?.guide;
+  if (guide?.points.length) drawGuidedRoute(ctx, guide.points, 1, 0, 0, 2 / viewScale);
+  else if (gps && (!guide || Math.hypot(gps.x - p.x, gps.z - p.z) < 75)) {
     const [gx, gy] = worldToMini(gps.x, gps.z);
     ctx.strokeStyle = 'rgba(61,240,255,0.42)';
     ctx.lineWidth = 4 / viewScale;
@@ -328,6 +349,7 @@ function drawMinimapMarkers(ctx, size, px, py, viewScale, K) {
   }
 
   for (const m of G.markers) marker(m.x, m.z, m.color || '#ffd23d', 4.2);
+  if (guide?.footpath && p.inVehicle) marker(guide.goal.x, guide.goal.z, '#3df0ff', 4.2);
   if (G.jobMarker && G.jobMarker !== gps) marker(G.jobMarker.x, G.jobMarker.z, '#ffd23d', 5.2);
   if (gps && gps !== G.jobMarker) {
     const [gx, gy] = worldToMini(gps.x, gps.z);
@@ -798,6 +820,7 @@ export function drawBigMap(canvas) {
   const dy = L.mapY + L.mapH / 2 - view.cy * k;
   ctx.imageSmoothingEnabled = true;
   ctx.drawImage(baseCanvas, 0, 0, BASE_W, BASE_H, dx, dy, BASE_W * k, BASE_H * k);
+  drawGuidedRoute(ctx, G.currentObjective?.guide?.points, k, dx, dy, 2);
 
   const boxes = [];
   drawRiverLabels(ctx, L, boxes);

@@ -3,7 +3,7 @@
    每一单都发生在路上：抢车、取钱、调包、尾行、拆车、劫人、停电、推账。
    ============================================================ */
 
-/* 目标类型: goto|pickup|drop|destroy|destroyVeh|chase|tail|escort|survive|waves|interact|steal */
+/* 目标类型: goto|access|pickup|drop|destroy|destroyVeh|chase|tail|escort|survive|waves|interact|steal */
 
 import { STORY_ANCHORS } from './mapdata.js';
 
@@ -37,7 +37,7 @@ export const CHAPTERS = [
     dialogueOut: [{ who: '周哥', text: '停好。今晚别再停在别人眼皮底下。' }],
     objectives: [
       { type: 'steal', label: '抢一辆车', ...at('spawn') },
-      { type: 'goto', label: '开回十八梯', ...at('spawn'), radius: 3.0, requiresVehicle: true },
+      { type: 'goto', label: '开回十八梯交车', ...at('spawn'), radius: 3.0, requiresVehicle: true, driveMetres: 5 },
     ],
   },
   {
@@ -47,26 +47,34 @@ export const CHAPTERS = [
     subtitle: 'HOT MONEY',
     district: 'nanshan',
     start: { ...at('spawn') },
-    brief: '周哥说南岸货场有箱零件，你当零件拿。从十八梯过长江，货场在南山顶上。拿走那包黑钱，回程过桥回十八梯。',
+    brief: '过江去南岸货场。正门能开车进去，侧梯只通行人。取到周哥要的黑钱，甩开警察，回十八梯花街交货。',
     reward: 800,
     dialogueIn: [
-      { who: '周哥', text: '南岸货场，侧门。说是零件，你当零件拿。' },
-      { who: '阿岚', text: '零件会开枪吗。' },
-      { who: '周哥', text: '会。过长江上南山，拿到就走，别在卷帘门前数。' },
+      { who: '周哥', text: '南岸货场，卸货台底下有个包。' },
+      { who: '阿岚', text: '走正门？' },
+      { who: '周哥', text: '赶时间就走正门。想避开看门的，从侧梯下去。拿完回花街，我只收没带尾巴的货。' },
     ],
     dialogueOut: [
-      { who: '周哥', text: '钱是热的。过桥回十八梯，别存银行，也别跟雀儿吹。' },
+      { who: '周哥', text: '包放柜台底下。花街这边人多，别把钱掏出来。' },
       { who: '阿岚', text: '我没说。' },
     ],
+    site: 'hotMoney',
+    checkpointLayout: 1,
     objectives: [
-      { type: 'goto', label: '开到南岸货场', ...at('studio'), radius: 3.0,
-        comms: [{ at: 0.1, who: '周哥', text: '过长江，上南山。货场在南山顶，侧门虚掩着。' }] },
-      { type: 'destroy', label: '干掉两个看门的', ...at('studio'), radius: 6, count: 2,
-        twist: '卷帘门一开，不是零件，是一包热钱。里面有人开枪。',
-        comms: [{ at: 0.15, who: '周哥', text: '两个看门的。速战，别把钱打漏。' }] },
-      { type: 'pickup', label: '拿走货场黑钱', ...at('studio'), radius: 2.6, item: '货场黑钱' },
-      { type: 'drop', label: '把黑钱送回十八梯', ...at('spawn'), radius: 3.0, crimeOnComplete: { kind: 'gunshot', force: true },
-        comms: [{ at: 0.2, who: '阿岚', text: '钱在车上。过长江走桥，回十八梯。' }] },
+      { type: 'goto', label: '过江到南岸货场', ...at('studio'), point: 'arrival', reach: 72,
+        navigation: { crossing: 0 },
+        comms: [{ at: 0.1, who: '周哥', text: '从重庆长江大桥过江。货场在坡下，认卸货棚和门灯。' }] },
+      { type: 'access', label: '从正门或侧梯进货场', ...at('studio'), point: 'arrival', security: true,
+        entries: [
+          { id: 'front', label: '正门', point: 'front', reach: 3.8, color: '#ffbd67' },
+          { id: 'side', label: '侧梯', point: 'side', reach: 2.6, onFoot: true, color: '#66d2c0' },
+        ] },
+      { type: 'interact', label: '在卸货台取包', ...at('studio'), point: 'cargo', reach: 2.8,
+        onFoot: true, hold: 0.85, security: true, item: '货场黑钱' },
+      { type: 'drop', label: '到十八梯花街交包', ...at('spawn'), point: 'drop', reach: 2.9,
+        onFoot: true, hold: 0.7, requiresClearWanted: true,
+        navigation: { crossing: 1, parking: 'dropRoad', walk: 'dropWalk', parkLabel: '在凤凰台路停车，步行去花街' },
+        comms: [{ at: 0.08, who: '周哥', text: '车随你换。甩掉尾巴，回渝中后在凤凰台路下车，沿巷子走到花街。' }] },
     ],
   },
   {
@@ -95,7 +103,7 @@ export const CHAPTERS = [
       // 撞停之后才知道第一箱是空的，真货在另一辆接应车上
       { type: 'destroyVeh', label: '截停接应车', ...at('radio', -6, -8), radius: 6, count: 1,
         twist: '第一箱是假钞，只剩废纸。真货在巷口那辆接应车上，刚起步，正往江边去。' },
-      { type: 'drop', label: '把真货送到雾都电台', ...at('radio'), radius: 3.0,
+      { type: 'drop', label: '把真货交给铁梅', ...at('radio'), radius: 3.0, onFoot: true, hold: 0.65,
         comms: [{ at: 0.2, who: '铁梅', text: '别去别的台。过嘉陵江回沙坪坝，进巷子，送到我这儿。' }] },
     ],
   },
@@ -127,8 +135,8 @@ export const CHAPTERS = [
       // 图纸到手才发现还有一份副本留在车上
       { type: 'destroyVeh', label: '打掉备份车', ...at('ropeway', 4, 12), radius: 6, count: 1,
         twist: '图纸只有一半。另一半在车尾箱，别让备份车开走。' },
-      { type: 'drop', label: '送到江北机修厂', ...at('depot'), radius: 3.0,
-        comms: [{ at: 0.15, who: '麦雅', text: '从桥头回观音桥，厂门留半扇。开进来，别停门口。' }] },
+      { type: 'drop', label: '在机修厂门外交图纸', ...at('depot'), radius: 3.0, onFoot: true, hold: 0.65,
+        comms: [{ at: 0.15, who: '麦雅', text: '从桥头回观音桥。车停厂门外，下来把图纸交我。' }] },
     ],
   },
   {
@@ -228,7 +236,7 @@ export const CHAPTERS = [
       { type: 'goto', label: '冲上老君洞塔', ...at('transmitter'), radius: 3.2,
         comms: [{ at: 0.15, who: '周哥', text: '闸口过了，往山顶走。变电站就在塔下。' }] },
       { type: 'destroy', label: '解决三个守卫', ...at('transmitter'), radius: 5, count: 3 },
-      { type: 'interact', label: '拉下总闸', ...at('transmitter'), radius: 6, hold: 1.5 },
+      { type: 'interact', label: '拉下总闸', ...at('transmitter'), reach: 3.5, onFoot: true, hold: 1.5 },
       // 全城真黑灯 45 秒（blackout 必须挂在这一段上）
       { type: 'survive', label: '停电里撑过四十五秒', ...at('transmitter'), radius: 8, seconds: 45, failWhenDead: true, blackout: true,
         twist: '总闸砸下，全城灯灭。护送账本的车趁黑甩掉警网。你的车灯还亮着。',
@@ -277,7 +285,7 @@ export const CHAPTERS = [
         comms: [{ at: 0.15, who: '陈铎', text: '从十八梯往解放碑走。楼里看得见你，别停。' }] },
       { type: 'goto', label: '开到朝天门航务塔下', ...at('coastguard'), radius: 3.2,
         comms: [{ at: 0.15, who: '麦雅', text: '过了解放碑往朝天门，塔在江边。' }] },
-      { type: 'interact', label: '把账本推上去', ...at('coastguard'), radius: 5, hold: 3,
+      { type: 'interact', label: '把账本推上去', ...at('coastguard'), reach: 3.5, onFoot: true, hold: 3,
         comms: [
           { at: 0.08, who: '麦雅', text: '推上去了。陈铎要按掉的东西，现在在线上。' },
         ] },

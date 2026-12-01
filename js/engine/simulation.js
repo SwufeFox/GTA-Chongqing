@@ -1,0 +1,150 @@
+const TRAFFIC_PERIOD = 0.25;
+const PED_PERIOD = 0.5;
+const PAINT_PERIOD = 0.1;
+const ATMOSPHERE_PERIOD = 0.1;
+
+export function createSimulation(game, systems) {
+  let trafficElapsed = TRAFFIC_PERIOD;
+  let pedElapsed = PED_PERIOD;
+  let paintElapsed = PAINT_PERIOD;
+  let atmosphereElapsed = ATMOSPHERE_PERIOD;
+  let lastDispatchWanted = 0;
+
+  function advanceEnvironment(dt, live) {
+    game.time += dt;
+    game.timeOfDay = (game.timeOfDay + dt / 1440) % 24;
+    const wetness = systems.updateEnvironment(dt, game.timeOfDay, !!game.blackout);
+    if (live) game.roadWetness = wetness;
+    atmosphereElapsed += dt;
+    if (atmosphereElapsed >= ATMOSPHERE_PERIOD) {
+      systems.updateAtmosphere(atmosphereElapsed, game.timeOfDay);
+      atmosphereElapsed = 0;
+    }
+  }
+
+  function advanceWasted(dt) {
+    const slowed = dt * 0.22;
+    advanceEnvironment(slowed, false);
+    systems.updateBullets(slowed);
+    systems.updateEffects(slowed);
+    systems.updatePeds(slowed);
+    for (const vehicle of game.vehicles) {
+      if (vehicle.destroyed && !(vehicle.fireFuse > 0)) continue;
+      systems.updateVehicle(vehicle, slowed, null);
+    }
+    game.wasted.t += dt;
+    if (game.wasted.t >= game.wasted.dur) systems.finishWasted(game.wasted);
+  }
+
+  function updateArrest(player, dt) {
+    const speed = player.inVehicle ? Math.abs(player.inVehicle.speed) : Math.hypot(player.vx, player.vz);
+    if (game.wanted === 1 && speed < 1.2) {
+      for (const vehicle of game.vehicles) {
+        if (!vehicle.isPolice || vehicle.destroyed) continue;
+        if (Math.hypot(vehicle.x - player.x, vehicle.z - player.z) < 6 && Math.abs(vehicle.speed) < 3
+            && systems.policeCanSeePlayer(vehicle, player)) {
+          systems.arrest('他们拉开车门把你按在车盖上。');
+          return;
+        }
+      }
+    }
+
+    if (!player.inVehicle && player.alive && player.health <= 25) {
+      let close = 0;
+      for (const ped of game.npcs) {
+        if (ped.isCop && !ped.dead && Math.hypot(ped.x - player.x, ped.z - player.z) < 8
+            && systems.policeCanSeePlayer(ped, player)) close++;
+      }
+      if (close >= 2) {
+        game.arrestTimer = (game.arrestTimer || 0) + dt;
+        if (game.arrestTimer >= 2) {
+          game.arrestTimer = 0;
+          systems.arrest('你流了太多血，几只枪口顶住了你的后颈。');
+        }
+        return;
+      }
+    }
+    game.arrestTimer = 0;
+  }
+
+  function advance(dt) {
+    if (game.mode === 'wasted' && game.wasted) {
+      advanceWasted(dt);
+      return;
+    }
+    if (game.mode === 'cutscene') systems.tickDialogue(dt);
+    if (game.mode !== 'play' && game.mode !== 'cutscene' && game.mode !== 'brief') return;
+
+    advanceEnvironment(dt, true);
+    if (game.mode !== 'play') return;
+
+    const player = game.player;
+    const wasDriving = !!player.inVehicle;
+    if (!wasDriving) systems.updatePlayer(player, dt);
+    if (game.mode !== 'play') return;
+
+    if (player.inVehicle) {
+      const vehicle = player.inVehicle;
+      systems.driveVehicle(vehicle, dt);
+      if (player.inVehicle === vehicle) {
+        player.x = vehicle.x;
+        player.y = vehicle.y;
+        player.z = vehicle.z;
+        player.angle = vehicle.angle;
+        if (wasDriving) systems.updatePlayer(player, dt);
+        if (player.inVehicle && !player.exiting) systems.updateDriveBy(player);
+      }
+    }
+    if (game.mode !== 'play') return;
+
+    systems.updateBullets(dt);
+    systems.updateEffects(dt);
+    systems.updatePeds(dt);
+    systems.despawnFarPeds();
+    pedElapsed += dt;
+    if (pedElapsed >= PED_PERIOD) {
+      systems.maintainPedDensity(game.wanted >= 5 ? 10 : game.wanted >= 4 ? 14 : game.wanted >= 2 ? 24 : 42);
+      pedElapsed = 0;
+    }
+    systems.updatePickups(dt);
+
+    trafficElapsed += dt;
+    if (trafficElapsed >= TRAFFIC_PERIOD) {
+      let target = game.wanted >= 5 ? 8 : game.wanted >= 4 ? 12 : game.wanted >= 2 ? 20 : 28;
+      if (game.timeOfDay >= 22 || game.timeOfDay < 6) target = Math.round(target * 0.6);
+      systems.spawnTraffic(target);
+      trafficElapsed = 0;
+    }
+    for (const vehicle of game.vehicles) {
+      if (vehicle === player.inVehicle || (vehicle.destroyed && vehicle.expired)) continue;
+      systems.updateVehicle(vehicle, dt, null);
+    }
+    systems.resolveVehicleCollisions();
+    systems.despawnFarVehicles();
+    systems.updatePolice(dt);
+    if (game.mode !== 'play') return;
+
+    systems.updateStreetMarkers();
+    systems.updateStreetCash(dt);
+    paintElapsed += dt;
+    if (paintElapsed >= PAINT_PERIOD) {
+      systems.updatePaint(paintElapsed);
+      paintElapsed = 0;
+    }
+    systems.checkPedImpacts();
+    systems.updateWanted(dt);
+    if (game.wanted > lastDispatchWanted) systems.dispatchWanted(game.wanted);
+    lastDispatchWanted = game.wanted;
+    systems.updateJobs(dt);
+    systems.updateMission(dt);
+    if (game.mode === 'play') updateArrest(player, dt);
+  }
+
+  return {
+    syncDispatch(wanted) { lastDispatchWanted = wanted; },
+    step(dt) {
+      advance(dt);
+      game.onSimStep?.(dt);
+    },
+  };
+}

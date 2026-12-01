@@ -60,6 +60,8 @@ const state = await import('./state.js');
 const { G, terrainHeightAt, surfaceHeightAt, buildColliderIndex } = state;
 const { ASPHALT_LIFT } = await import('./world/streets.js');
 const { buildRoadNetwork } = await import('./world/roadnet.js');
+const { storyBridgeHeightAt } = await import('./world/storybridge.js');
+const terrain = await import('./world/terrain.js');
 
 let failures = 0;
 const check = (name, cond, extra = '') => {
@@ -174,8 +176,8 @@ for (let s = 0; s < 1800; s++) {
   const th = terrainHeightAt(x, z);
   const sh = surfaceHeightAt(x, z);
   if (!Number.isFinite(th) || !Number.isFinite(sh)) stepFails++;
-  if (sh < th) stepFails++;                  // 街道抬升不能是负数
-  if (sh - th > 0.1001) stepFails++;         // 也不能超过人行道抬升
+  const bridge = storyBridgeHeightAt(map, x, z, terrain.terrainHeightAt);
+  if (bridge === undefined ? sh < th || sh - th > 0.1001 : Math.abs(sh - bridge - ASPHALT_LIFT) > 1e-6) stepFails++;
   if (s % 300 === 0) {
     // 定期校验 query 仍复用同一缓冲
     const r = G.colliders.query(x, z, 10);
@@ -209,7 +211,17 @@ check('车上不回复', riding.health === 10, `${riding.health}`);
 
 /* ---------- (v) 检查点带血量 ---------- */
 console.log('\n== (v) 检查点 hp / step ==');
-const { captureCheckpoint, restoreCheckpoint } = await import('./mission/checkpoint.js');
+const { createCheckpoints } = await import('./mission/checkpoint.js');
+const { AMMO_CEIL, PROPERTIES } = await import('./economy.js');
+const { createVehicle, removeVehicle } = await import('./vehicles.js');
+const { boardVehicle } = await import('./street.js');
+const { clearWanted } = await import('./wanted.js');
+const { clearPursuit, reapPursuitWrecks } = await import('./police.js');
+const { beginObjective, clearObjective, stopActivity, snapToRoad } = await import('./jobs.js');
+const checkpoints = createCheckpoints(G, {
+  ammoLimits: AMMO_CEIL, placePlayer, createVehicle, removeVehicle, boardVehicle,
+  clearWanted, clearPursuit, beginObjective, clearObjective, stopActivity, snapToRoad,
+});
 G.roadnet = net;
 G.ammo = { pistol: 7 };
 G.chapterIndex = 3;
@@ -228,7 +240,7 @@ const fakeChapter = { objectives: [
   { type: 'goto', cx: 59, cy: 58, label: '去 B' },
 ] };
 G.mission = { chapter: fakeChapter, step: 1, index: 3, timer: 0, done: false, checkpoint: null };
-const cp = captureCheckpoint(1);
+const cp = checkpoints.capture(1);
 check('captureCheckpoint 存了 hp=100', cp && cp.hp === 100, `${cp?.hp}`);
 check('检查点保留 step=1', cp?.step === 1, `${cp?.step}`);
 
@@ -236,7 +248,7 @@ checkpointPlayer.health = 3;
 checkpointPlayer.angle = 0;
 placePlayer(checkpointPlayer, rx + 120, rz + 120);
 G.mission.step = 0;
-const restored = restoreCheckpoint();
+const restored = checkpoints.restore();
 check('restoreCheckpoint 成功', restored === true);
 check('重试后血量 100', checkpointPlayer.health === 100, `${checkpointPlayer.health}`);
 check('重试后 step 回到 1', G.mission.step === 1, `${G.mission.step}`);
@@ -244,9 +256,26 @@ check('重试后站回检查点', Math.hypot(checkpointPlayer.x - cp.x, checkpoi
   `${checkpointPlayer.x.toFixed(1)},${checkpointPlayer.z.toFixed(1)}`);
 check('恢复检查点时网格面向存档方向', Math.abs(checkpointPlayer.obj.rotation.y - cp.angle) < 1e-9);
 
+const parkedX = rx + 3.25, parkedZ = rz - 1.75;
+const parked = createVehicle('sports', parkedX, parkedZ, 0.67, { occupants: 0 });
+parked.parked = true;
+G.vehicles.push(parked);
+boardVehicle(checkpointPlayer, parked, { silent: true });
+const drivingCheckpoint = checkpoints.capture(1);
+check('驾驶检查点保留实际车身位置和朝向', drivingCheckpoint.x === parkedX
+  && drivingCheckpoint.z === parkedZ && drivingCheckpoint.angle === parked.angle);
+checkpointPlayer.inVehicle = null;
+parked.driver = null;
+parked.parked = true;
+const firstRestore = checkpoints.restore();
+check('恢复时接管原停车位的车，不额外生成一辆', firstRestore && checkpointPlayer.inVehicle === parked
+  && G.vehicles.length === 1 && checkpointPlayer.x === parkedX && checkpointPlayer.z === parkedZ);
+const secondRestore = checkpoints.restore();
+check('重复恢复驾驶检查点时玩家只有一个驾驶席', secondRestore && checkpointPlayer.inVehicle?.type === 'sports'
+  && G.vehicles.length === 1 && G.vehicles.filter((vehicle) => vehicle.driver === 'player').length === 1);
+
 /* ---------- (vi) 追捕残骸回收 ---------- */
 console.log('\n== (vi) 追捕残骸回收 ==');
-const { reapPursuitWrecks } = await import('./police.js');
 const wreck = (x, extra = {}) => ({
   isPolice: true, destroyed: true, driver: 'pursuit', x, z: 0, burnTimer: 0, mesh: null, ...extra,
 });
@@ -278,6 +307,65 @@ check('通缉中：80 米外 / 已烧完的残骸被回收', G.vehicles.length =
 G.wanted = 0;
 reapPursuitWrecks(atOrigin);
 check('随后清零：最后一辆也回收', G.vehicles.length === 0, `${G.vehicles.length} 辆`);
+
+console.log('\n== (vii) 固定步长的输入与插值 ==');
+const { createFixedStep } = await import('./engine/fixed-step.js');
+const stepEvents = [];
+const stepLength = 1 / 60;
+const frame = createFixedStep({
+  step: () => stepEvents.push('step'),
+  capture: () => stepEvents.push('capture'),
+  consumeInput: () => stepEvents.push('input'),
+});
+check('高刷新率帧保留下一模拟步的输入', frame.advance(stepLength * 0.5) === 0 && stepEvents.length === 0);
+const steps = frame.advance(stepLength * 2);
+check('补两步时只消费一次按键并保留最后两帧的插值', steps === 2
+  && stepEvents.join(' ') === 'step input capture step' && Math.abs(frame.alpha - 0.5) < 1e-9);
+stepEvents.length = 0;
+check('长卡顿最多补五步，下一帧可正常推进', frame.advance(1) === 5 && frame.alpha === 0
+  && stepEvents.join(' ') === 'step input step step step capture step' && frame.advance(stepLength) === 1);
+
+console.log('\n== (viii) 旧存档迁移与检查点存取 ==');
+const { createSaveStore } = await import('./save.js');
+const { CHAPTERS } = await import('./missions.js');
+const { RADIO_STATIONS } = await import('./mapdata.js');
+const storageData = new Map([
+  ['wuchen.save.v1', JSON.stringify({ v: 1, chapterIndex: 0, money: 350, ammo: { pistol: 7 }, x: 12, z: 34 })],
+  ['wuchen.save.v2', '{'],
+]);
+const storage = { getItem: (key) => storageData.get(key) ?? null, setItem: (key, value) => storageData.set(key, value) };
+const getStorage = () => storage;
+const catalog = { chapters: CHAPTERS, stationCount: RADIO_STATIONS.length, ammoLimits: AMMO_CEIL, properties: PROPERTIES };
+const oldGame = {};
+const oldSave = createSaveStore(oldGame, getStorage, catalog);
+check('v2 损坏时从 v1 恢复旧进度并迁移', oldSave.hasSave() && oldSave.loadGame()
+  && oldGame.money === 350 && oldGame.savedPlayer.x === 12 && oldGame.ammo.pistol === 7
+  && JSON.parse(storageData.get('wuchen.save.v2')).v === 2);
+oldGame.mission = { checkpoint: { ...cp, chapter: 0, veh: 'sports' } };
+const newGame = {};
+const newSave = createSaveStore(newGame, getStorage, catalog);
+check('新会话从 v2 读回目标步、载具和位置', oldSave.saveGame() && newSave.loadGame()
+  && newGame.savedCheckpoint?.step === 1 && newGame.savedCheckpoint.veh === 'sports'
+  && newGame.savedCheckpoint.x === cp.x && newGame.savedCheckpoint.z === cp.z);
+
+const yard = CHAPTERS[1];
+const home = { x: -406, z: 711 };
+const search = { x: -594, z: 3428, stars: 1, radius: 57 };
+oldGame.chapterIndex = yard.index;
+oldGame.mission.checkpoint = { ...cp, ...home, chapter: yard.index, step: 3, layout: yard.checkpointLayout,
+  approach: 'front', witnessed: true, search };
+const reloaded = oldSave.saveGame() && newSave.loadGame();
+const savedSearch = newGame.savedCheckpoint?.search;
+check('货场检查点存读后保留路线、交付位置和最后目击圈', reloaded
+  && newGame.savedCheckpoint?.approach === 'front' && newGame.savedCheckpoint.witnessed
+  && newGame.savedCheckpoint.step === 3 && newGame.savedCheckpoint.x === home.x
+  && newGame.savedCheckpoint.z === home.z && savedSearch?.x === search.x && savedSearch.z === search.z
+  && savedSearch.stars === search.stars && savedSearch.radius === search.radius);
+
+oldGame.mission.checkpoint.layout = 0;
+delete oldGame.mission.checkpoint.search;
+check('旧货场存档保留任务步以便恢复时迁移位置', oldSave.saveGame() && newSave.loadGame()
+  && newGame.savedCheckpoint?.layout === 0 && newGame.savedCheckpoint.step === 3);
 
 console.log(failures === 0 ? '\n全部通过\n' : `\n${failures} 项失败\n`);
 process.exit(failures === 0 ? 0 : 1);

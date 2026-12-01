@@ -63,15 +63,21 @@ globalThis.localStorage = {
 
 /* ---------- 跑测试 ---------- */
 const THREE = await import('../vendor/three.module.js');
-const { buildMap } = await import('./mapdata.js');
+const {
+  buildMap, START_WORLD, CELL, CELL_LAND, MAP_W, WORLD_MIN_X, WORLD_MIN_Z, WORLD_MAX_X, WORLD_MAX_Z,
+} = await import('./mapdata.js');
 const { buildCity } = await import('./city.js');
 const { buildRoadNetwork } = await import('./world/roadnet.js');
+const { G, buildColliderIndex, circleVsBox, lineOfSight } = await import('./state.js');
+const { terrainHeightAt, surfaceHeightAt } = await import('./world/terrain.js');
+const { createRoadGuide, updateRoadGuide } = await import('./mission/road-guide.js');
 
 let fail = 0;
 const ok = (n, c, e = '') => { if (c) console.log(`  ok   ${n}${e ? '  ' + e : ''}`); else { console.log(`  FAIL ${n} ${e}`); fail++; } };
 
 console.log('\n== 构建城市 ==');
 const map = buildMap();
+G.player = { x: WORLD_MIN_X + CELL * 5, z: WORLD_MIN_Z + CELL * 5 };
 const scene = new THREE.Scene();
 const t0 = Date.now();
 let city;
@@ -105,6 +111,75 @@ for (const [id, lm] of Object.entries(city.landmarks)) {
   ok(`${id} 有坐标`, Number.isFinite(lm.x) && Number.isFinite(lm.z));
 }
 
+console.log('\n== 货场与十八梯 ==');
+const { hotMoney, bridge } = city.storySites;
+const { arrival, front, side, cargo, drop, dropRoad, dropWalk, guards } = hotMoney;
+const p = (x, z) => ({ x, z });
+const index = buildColliderIndex(city.colliders);
+function clearPath(path, radius) {
+  if (!path.every(({ x, z }) => Number.isFinite(x) && Number.isFinite(z))) return false;
+  for (let k = 1; k < path.length; k++) {
+    const a = path[k - 1], b = path[k];
+    const length = Math.hypot(b.x - a.x, b.z - a.z);
+    const steps = Math.ceil(length / 0.35);
+    let previous = surfaceHeightAt(map, a.x, a.z);
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps, x = a.x + (b.x - a.x) * t, z = a.z + (b.z - a.z) * t;
+      const y = surfaceHeightAt(map, x, z);
+      if (Math.abs(y - previous) > 0.2 || index.query(x, z, radius).some((b) => circleVsBox(x, z, radius, b))) return false;
+      previous = y;
+    }
+  }
+  return true;
+}
+const westDoor = p(-632, 3457);
+ok('货车正门与装货坪畅通', clearPath([arrival, front, cargo], 1.25));
+ok('西侧人行入口绕过围墙通往货物', clearPath([arrival, p(-594, 3423), p(-632, 3423), westDoor, side, p(-623, 3457), cargo], 0.45));
+ok('西门的矮挡墩留人行净空并挡住车身', !clearPath([westDoor, side, p(-623, 3457)], 0.91));
+ok('凤凰台路可经侧巷步行抵达十八梯交接点', clearPath([dropRoad, ...dropWalk], 0.45));
+ok('花街子街也可步行抵达十八梯交接点', clearPath([p(-387.3, 722.8), p(-391, 721), p(-397, 717), p(-402, 714), drop], 0.45));
+for (const [id, x, z] of [['studio', -631.35, 3457], ['market', -425.7, 709.1]]) {
+  const height = surfaceHeightAt(map, x, z);
+  const ray = new THREE.Raycaster(new THREE.Vector3(x, height + 0.25, z), new THREE.Vector3(0, -1, 0), 0, 0.5);
+  const drawn = ray.intersectObject(city.landmarks[id].mesh, false)[0]?.point.y;
+  ok(`${id} 台阶网格与落脚高度一致`, Math.abs(height - drawn) < 0.003);
+}
+ok('两个守卫站位都在货场正门内', guards.length === 2 && clearPath([guards[0], guards[1]], 0.45));
+function sees(a, b) {
+  return lineOfSight(a.x, surfaceHeightAt(map, a.x, a.z) + 1.7, a.z,
+    b.x, surfaceHeightAt(map, b.x, b.z) + 1.7, b.z);
+}
+const oldColliders = G.colliders;
+G.colliders = index;
+ok('正门可见，西侧人行路线有实体遮挡', guards.every((guard) => sees(guard, front) && !sees(guard, westDoor)));
+G.colliders = oldColliders;
+const nearbyLane = ({ x, z }) => net.nearestLane(x, z);
+const yardLane = nearbyLane(arrival), marketLane = nearbyLane(dropRoad);
+const northRamp = nearbyLane(bridge.approachA), southRamp = nearbyLane(bridge.approachB);
+ok('货场和十八梯停车点接到真实车道', yardLane.dist < 2 && yardLane.lane.seg.road.id === 'way/810332196'
+  && marketLane.dist < 3.2 && marketLane.lane.seg.road.id === 'way/1017606351');
+ok('重庆长江大桥连通两岸引道', northRamp.dist < 2 && southRamp.dist < 2
+  && net.route(northRamp.lane.to, southRamp.lane.from)?.some(({ seg }) => bridge.osmWayIds.includes(seg.road.id)));
+const bridgeMiddle = [{ x: -1345, z: 1324 }, { x: -1325, z: 1324 }];
+for (const [i, start, target, path] of [[0, START_WORLD, arrival, null], [1, arrival, dropRoad, dropWalk]]) {
+  const guide = createRoadGuide(net, target, bridge.osmWayIds[i], path);
+  updateRoadGuide(guide, { ...start, inVehicle: null });
+  const { points } = guide;
+  const mid = bridgeMiddle[i];
+  let across = false;
+  for (let k = 2; k < points.length; k += 2) {
+    const ax = points[k - 2], az = points[k - 1], dx = points[k] - ax, dz = points[k + 1] - az;
+    const t = Math.max(0, Math.min(1, ((mid.x - ax) * dx + (mid.z - az) * dz) / (dx * dx + dz * dz)));
+    if (Math.hypot(mid.x - ax - dx * t, mid.z - az - dz * t) < 9) across = true;
+  }
+  ok(i === 0 ? '去程指引经过南向桥面' : '返程指引经过北向桥面', across
+    && points.at(-2) === target.x && points.at(-1) === target.z);
+}
+const bridgeRay = new THREE.Raycaster(new THREE.Vector3(-1353, 500, 1279), new THREE.Vector3(0, -1, 0));
+const bridgeRoadMeshes = city.group.children.flatMap((chunk) => chunk.children.filter((mesh) => mesh.name.startsWith('road#')));
+const bridgeY = bridgeRay.intersectObjects(bridgeRoadMeshes, false)[0]?.point.y;
+ok('桥面网格与行驶高度一致', Math.abs(bridgeY - surfaceHeightAt(map, -1353, 1279)) < 0.06);
+
 console.log('\n== 随机路点 ==');
 const rp = city.randomRoadPoint();
 ok('randomRoadPoint 有坐标', rp && Number.isFinite(rp.x) && Number.isFinite(rp.z));
@@ -135,6 +210,49 @@ scene.traverse((o) => {
 });
 console.log(`  网格数 ${meshes}，三角形约 ${Math.round(tris / 1000)}k`);
 ok('网格数 < 308（draw call 预算）', meshes < 308, `${meshes}`);
+
+console.log('\n== 独立场景 ==');
+function groundMesh(world, { x, z }) {
+  const column = Math.floor((x - WORLD_MIN_X) / (CELL * 30));
+  const row = Math.floor((z - WORLD_MIN_Z) / (CELL * 30));
+  return world.group.getObjectByName(`ground#${column},${row}`);
+}
+ok('独立建城不设置游戏地图', G.map === null);
+const spawnGround = groundMesh(city, START_WORLD);
+ok('独立城市从出生点加载', spawnGround && !groundMesh(city, G.player));
+
+G.map = map;
+const otherMap = {
+  ...map,
+  height: Float32Array.from(map.height, (_, i) => 30 + 8 * (i % MAP_W)),
+  cells: new Uint8Array(map.cells.length).fill(CELL_LAND),
+  dist: new Int16Array(map.dist.length).fill(-1),
+  roads: [], railways: [], buildings: [], water: [], landcover: [],
+};
+const tracked = { ...START_WORLD };
+const other = buildCity(new THREE.Scene(), otherMap, { quality: 'low', playerPos: tracked, deferChunks: true });
+ok('第二个场景不替换游戏地图', G.map === map);
+const otherGround = groundMesh(other, tracked);
+if (spawnGround && otherGround) {
+  const original = spawnGround.geometry.attributes.position;
+  const alternate = otherGround.geometry.attributes.position;
+  const x = alternate.getX(0), z = alternate.getZ(0);
+  ok('两个场景的地形网格各自取样', Math.abs(alternate.getY(0) - terrainHeightAt(otherMap, x, z)) < 0.002
+    && Math.abs(original.getY(0) - terrainHeightAt(map, x, z)) < 0.002
+    && Math.abs(original.getY(0) - alternate.getY(0)) > 1);
+} else {
+  ok('两个场景的地形网格各自取样', false, '出生点附近缺少地形');
+}
+const landmark = other.landmarks.market;
+const snap = (v) => Math.round(v / 3) * 3;
+ok('街区细节仍按 3 m 对齐取样', Math.abs(landmark.y - terrainHeightAt(otherMap, snap(landmark.x), snap(landmark.z))) < 1e-6);
+
+tracked.x = WORLD_MAX_X - CELL * 5;
+tracked.z = WORLD_MAX_Z - CELL * 5;
+other.update(0, 12);
+ok('指定跟踪对象触发附近地形加载', groundMesh(other, tracked) && !groundMesh(other, START_WORLD));
+ok('独立城市持续留在出生点', groundMesh(city, START_WORLD) === spawnGround && !groundMesh(city, tracked));
+other.dispose();
 
 console.log('\n== dispose ==');
 let e2 = null;

@@ -298,7 +298,7 @@ export function updateBullets(dt) {
         // 命中车辆：OBB 精确盒判定，且跳过玩家自己乘坐的车
         if (!hit) {
           for (const v of G.vehicles) {
-            if (v.destroyed || v === G.inVehicle) continue;
+            if (v.destroyed || v === G.player?.inVehicle) continue;
             const vy = v.y ?? 0;
             if (b.y < vy - 0.1 || b.y > vy + 2.2) continue;
             const dx = v.x - b.x, dz = v.z - b.z;
@@ -362,8 +362,8 @@ export function updateBullets(dt) {
           }
         }
         // 敌对子弹命中玩家载具（OBB 精确判定）
-        if (!hit && G.inVehicle) {
-          const v = G.inVehicle;
+        if (!hit && p?.inVehicle) {
+          const v = p.inVehicle;
           const vy = v.y ?? terrainHeightAt(v.x, v.z);
           if (b.y >= vy - 0.1 && b.y <= vy + 2.2 &&
               circleVsOBB(b.x, b.z, 0.22, v.x, v.z, v.spec.len * 0.5, v.spec.wid * 0.5, v.angle)) {

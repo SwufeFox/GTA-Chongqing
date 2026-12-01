@@ -55,7 +55,7 @@ globalThis.localStorage = {
 };
 
 const assert = await import('node:assert/strict');
-const { buildMap, MAP_W, MAP_H, CELL, CELL_LAND, WORLD_MIN_X, WORLD_MIN_Z } = await import('./mapdata.js');
+const { buildMap, MAP_W, MAP_H, CELL, CELL_LAND, WORLD_MIN_X, WORLD_MIN_Z, START_WORLD } = await import('./mapdata.js');
 const state = await import('./state.js');
 const { G, terrainHeightAt, surfaceHeightAt, buildColliderIndex } = state;
 const { ASPHALT_LIFT } = await import('./world/streets.js');
@@ -122,6 +122,8 @@ console.log('\n== (iii) 路网连通与寻路 ==');
 const net = buildRoadNetwork(map);
 check('节点数为正', net.nodes.length > 0, `${net.nodes.length}`);
 check('路段数为正', net.segments.length > 0, `${net.segments.length}`);
+const localAtSpawn = net.lanesWithin(START_WORLD.x, START_WORLD.z, 30, []);
+check('十八梯街口附近有可进入的连通车道', localAtSpawn.length >= 2, `${localAtSpawn.length} 条`);
 {
   const seen = new Uint8Array(net.nodes.length);
   const stack = [0];
@@ -184,7 +186,7 @@ check('1800 步高度查询全部有限且在合理区间', stepFails === 0, `${
 
 /* ---------- (iv) 脱战回血只升不降 ---------- */
 console.log('\n== (iv) 脱战回血只升不降 ==');
-const { regenHealth } = await import('./player.js');
+const { createPlayer, placePlayer, regenHealth } = await import('./player.js');
 G.time = 400;
 const calm = { alive: true, inVehicle: null, speed: 0, lastDamageAt: -999 };
 const full = { ...calm, health: 100 };
@@ -215,12 +217,12 @@ G.wanted = 0;
 G.heat = 0;
 G.vehicles = [];
 G.npcs = [];
-const fakePlayer = {
-  x: rx, z: rz, y: 0, armor: 37, inVehicle: null, health: 12, weapon: 'pistol',
-  vx: 2, vz: 3, vy: 0, speed: 0, angle: 0, entering: null,
-  obj: { visible: false, position: { set() {} } },
-};
-G.player = fakePlayer;
+const checkpointPlayer = createPlayer();
+checkpointPlayer.angle = 0.62;
+checkpointPlayer.armor = 37;
+checkpointPlayer.health = 12;
+placePlayer(checkpointPlayer, rx, rz);
+G.player = checkpointPlayer;
 const fakeChapter = { objectives: [
   { type: 'goto', cx: 58, cy: 58, label: '去 A' },
   { type: 'goto', cx: 59, cy: 58, label: '去 B' },
@@ -230,16 +232,17 @@ const cp = captureCheckpoint(1);
 check('captureCheckpoint 存了 hp=100', cp && cp.hp === 100, `${cp?.hp}`);
 check('检查点保留 step=1', cp?.step === 1, `${cp?.step}`);
 
-fakePlayer.health = 3;
-fakePlayer.x = rx + 120;
-fakePlayer.z = rz + 120;
+checkpointPlayer.health = 3;
+checkpointPlayer.angle = 0;
+placePlayer(checkpointPlayer, rx + 120, rz + 120);
 G.mission.step = 0;
 const restored = restoreCheckpoint();
 check('restoreCheckpoint 成功', restored === true);
-check('重试后血量 100', fakePlayer.health === 100, `${fakePlayer.health}`);
+check('重试后血量 100', checkpointPlayer.health === 100, `${checkpointPlayer.health}`);
 check('重试后 step 回到 1', G.mission.step === 1, `${G.mission.step}`);
-check('重试后站回检查点', Math.hypot(fakePlayer.x - cp.x, fakePlayer.z - cp.z) < 1e-9,
-  `${fakePlayer.x.toFixed(1)},${fakePlayer.z.toFixed(1)}`);
+check('重试后站回检查点', Math.hypot(checkpointPlayer.x - cp.x, checkpointPlayer.z - cp.z) < 1e-9,
+  `${checkpointPlayer.x.toFixed(1)},${checkpointPlayer.z.toFixed(1)}`);
+check('恢复检查点时网格面向存档方向', Math.abs(checkpointPlayer.obj.rotation.y - cp.angle) < 1e-9);
 
 /* ---------- (vi) 追捕残骸回收 ---------- */
 console.log('\n== (vi) 追捕残骸回收 ==');

@@ -84,6 +84,13 @@ function buildLinkPath(link) {
   link.cum = cum;
   link.length = length;
   link.angle = Math.atan2(pts[1][1] - pts[0][1], pts[1][0] - pts[0][0]);
+  let turn = Math.abs(Math.atan2(Math.sin(link.outAngle - link.inAngle), Math.cos(link.outAngle - link.inAngle)));
+  for (let i = 1; i < pts.length - 1; i++) {
+    const a = pts[i - 1], b = pts[i], c = pts[i + 1];
+    const ax = b[0] - a[0], az = b[1] - a[1], bx = c[0] - b[0], bz = c[1] - b[1];
+    turn = Math.max(turn, Math.abs(Math.atan2(ax * bz - az * bx, ax * bx + az * bz)));
+  }
+  if (turn > 0.15) link.radius = Math.max(2.5, Math.min(12, length / turn));
   return link;
 }
 
@@ -96,11 +103,28 @@ export function buildRoadNetwork(map) {
     .filter((road) => DRIVABLE.has(road.highway) && !road.tunnel)
     .filter((road) => Array.isArray(road.centerline) && road.centerline.length >= 2);
 
+  const pointKey = (p) => `c${Math.round(p[0] * 10)},${Math.round(p[1] * 10)}`;
+  const endpointLayers = new Map();
+  // A bridge and its approach can change layer where both OSM ways end.
+  // Interior crossings still keep their own layers.
+  for (const road of roads) {
+    const level = Number(road.layer) || 0;
+    const points = road.centerline;
+    for (const end of [points[0], points[points.length - 1]]) {
+      const key = pointKey(end);
+      const levels = endpointLayers.get(key);
+      if (levels === undefined) endpointLayers.set(key, level);
+      else if (levels instanceof Set) levels.add(level);
+      else if (levels !== level) endpointLayers.set(key, new Set([levels, level]));
+    }
+  }
+
   /* ---------- 1. 统计每个 OSM 节点的使用次数 ---------- */
   const keyOf = (road, i) => {
-    const p = road.centerline[i];
+    const key = pointKey(road.centerline[i]);
     const layer = Number(road.layer) || 0;
-    return `c${Math.round(p[0] * 10)},${Math.round(p[1] * 10)}@${layer}`;
+    const ends = endpointLayers.get(key);
+    return ends instanceof Set && ends.has(layer) ? key : `${key}@${layer}`;
   };
   const usage = new Map();
   for (const road of roads) {
@@ -248,19 +272,21 @@ export function buildRoadNetwork(map) {
     const base = [];
     for (let i = 0; i < seg.pts.length; i += 2) base.push([seg.pts[i], seg.pts[i + 1]]);
     const directions = seg.oneway ? [1] : [1, -1];
+    let forward = null;
     for (const dir of directions) {
       const ordered = dir > 0 ? base : base.slice().reverse();
       const shifted = offsetPolyline(ordered, LANE_OFFSET);
       const { cum, length } = cumulative(shifted);
       const start = shifted[0], end = shifted[shifted.length - 1];
       const angle = tangent(shifted, 0).angle;
-      lanes.push({
+      const lane = {
         id: lanes.length,
         seg,
         dir,
         ax: start[0], az: start[1],
         bx: end[0], bz: end[1],
         angle,
+        endAngle: tangent(shifted, shifted.length - 1).angle,
         length,
         pts: flatten(shifted),
         cum,
@@ -268,7 +294,11 @@ export function buildRoadNetwork(map) {
         to: dir > 0 ? seg.to : seg.from,
         spur: false,
         noTraffic: false,
-      });
+        reverseId: forward?.id ?? null,
+      };
+      if (forward) forward.reverseId = lane.id;
+      else forward = lane;
+      lanes.push(lane);
     }
   }
   for (const lane of lanes) lane.spur = nodes[lane.to]?.deg <= 1;
@@ -298,7 +328,7 @@ export function buildRoadNetwork(map) {
           dir: out.dir,
           ax: lane.bx, az: lane.bz,
           bx: out.ax, bz: out.az,
-          inAngle: lane.angle,
+          inAngle: lane.endAngle,
           outAngle: out.angle,
           angle: lane.angle,
           from: lane.to,
@@ -308,6 +338,7 @@ export function buildRoadNetwork(map) {
           uTurn,
           noTraffic: uTurn,
           next: out,
+          reverseId: null,
           pts: null,
           cum: null,
           length: 0,
@@ -324,14 +355,14 @@ export function buildRoadNetwork(map) {
 
   /* ---------- 6. 车道空间哈希（60 m 桶，查询只扫邻近桶） ---------- */
   const laneHash = new Map();
-  const laneSegments = [];
   function addLaneSegment(lane, ax, az, bx, bz, t0, t1) {
-    const item = { lane, ax, az, bx, bz, t0, t1, index: laneSegments.length };
-    laneSegments.push(item);
     const cx0 = Math.floor(Math.min(ax, bx) / HASH_CELL);
     const cx1 = Math.floor(Math.max(ax, bx) / HASH_CELL);
     const cz0 = Math.floor(Math.min(az, bz) / HASH_CELL);
     const cz1 = Math.floor(Math.max(az, bz) / HASH_CELL);
+    const dx = bx - ax, dz = bz - az;
+    const item = { lane, ax, az, dx, dz, t0, t1, cx0, cz0,
+      length: Math.hypot(dx, dz) || 1, lengthSquared: dx * dx + dz * dz };
     for (let cx = cx0; cx <= cx1; cx++) {
       for (let cz = cz0; cz <= cz1; cz++) {
         const key = hashKey(cx, cz);
@@ -355,27 +386,33 @@ export function buildRoadNetwork(map) {
   function queryLaneSegments(x, z, radius, visit) {
     const r = Math.max(1, Math.ceil(radius / HASH_CELL));
     const cx = Math.floor(x / HASH_CELL), cz = Math.floor(z / HASH_CELL);
-    const seen = new Set();
+    const minX = cx - r, minZ = cz - r;
     for (let i = -r; i <= r; i++) {
+      const bx = cx + i;
       for (let j = -r; j <= r; j++) {
-        const bucket = laneHash.get(hashKey(cx + i, cz + j));
+        const bz = cz + j;
+        const bucket = laneHash.get(hashKey(bx, bz));
         if (!bucket) continue;
         for (const item of bucket) {
-          if (seen.has(item.index)) continue;
-          seen.add(item.index);
+          // 只处理线段与查询区域相交的第一个桶，保持查询顺序且无需 Set。
+          if (bx !== Math.max(minX, item.cx0) || bz !== Math.max(minZ, item.cz0)) continue;
           visit(item);
         }
       }
     }
   }
 
+  const segmentHit = { d2: 0, t: 0, px: 0, pz: 0 };
   function projectToSegment(item, x, z) {
-    const dx = item.bx - item.ax, dz = item.bz - item.az;
-    const len2 = dx * dx + dz * dz;
-    let t = len2 > 1e-9 ? ((x - item.ax) * dx + (z - item.az) * dz) / len2 : 0;
+    const { dx, dz, lengthSquared } = item;
+    let t = lengthSquared > 1e-9 ? ((x - item.ax) * dx + (z - item.az) * dz) / lengthSquared : 0;
     t = t < 0 ? 0 : t > 1 ? 1 : t;
     const px = item.ax + dx * t, pz = item.az + dz * t;
-    return { d2: (x - px) ** 2 + (z - pz) ** 2, t, px, pz };
+    segmentHit.d2 = (x - px) ** 2 + (z - pz) ** 2;
+    segmentHit.t = t;
+    segmentHit.px = px;
+    segmentHit.pz = pz;
+    return segmentHit;
   }
 
   /** 点到最近车道中线的距离（米）。热路径专用：只扫邻近桶。 */
@@ -391,6 +428,21 @@ export function buildRoadNetwork(map) {
       radius *= 4;
     }
     return best === Infinity ? Infinity : Math.sqrt(best);
+  }
+
+  const lanesSeen = new Set();
+  function lanesWithin(x, z, radius, result) {
+    result.length = 0;
+    lanesSeen.clear();
+    if (!Number.isFinite(x) || !Number.isFinite(z)) return result;
+    const limit = radius * radius;
+    queryLaneSegments(x, z, radius, (item) => {
+      const { lane } = item;
+      if (lane.isLink || lanesSeen.has(lane.id) || projectToSegment(item, x, z).d2 > limit) return;
+      lanesSeen.add(lane.id);
+      result.push(lane);
+    });
+    return result;
   }
 
   const projHit = { t: 0, off: 0, x: 0, z: 0, ux: 1, uz: 0 };
@@ -459,10 +511,9 @@ export function buildRoadNetwork(map) {
       if (lanesOnly && lane.isLink) return;
       const hit = projectToSegment(item, x, z);
       let d = hit.d2;
-      if (hasHeading) {
-        const dx = item.bx - item.ax, dz = item.bz - item.az;
-        const len = Math.hypot(dx, dz) || 1;
-        if ((dx * hx + dz * hz) / len < 0.2) d *= 9;
+      if (d >= best) return;
+      if (hasHeading && (item.dx * hx + item.dz * hz) / item.length < 0.2) {
+        d *= 9;
       }
       if (d < best) {
         best = d; bestItem = item; bestT = hit.t; bestPx = hit.px; bestPz = hit.pz;
@@ -600,7 +651,7 @@ export function buildRoadNetwork(map) {
 
   return {
     nodes, segments, lanes, links, laneNext, adj,
-    nearestNode, nearestLane, laneFor, laneDistance, laneProject,
+    nearestNode, nearestLane, laneFor, laneDistance, laneProject, lanesWithin,
     route, randomTrip, randomLane, isGreen,
     halfW: MAP_W * CELL / 2,
     halfH: MAP_H * CELL / 2,

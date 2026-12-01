@@ -16,8 +16,9 @@ import { Input, clamp, damp, dampAngle, formatMoney, makeRng } from './core.js';
 import { START_CELL, START_WORLD, LANDMARKS, RADIO_STATIONS, DISTRICTS, MAP_W, MAP_H, CELL } from './mapdata.js';
 import { buildCity } from './city.js';
 import { createPlayer, placePlayer, updatePlayer, updateDriveBy, damagePlayer, revivePlayer, setWeapon, WEAPONS, startRoll } from './player.js';
-import { createVehicle, spawnTraffic, updateVehicle, despawnFarVehicles, resolveVehicleCollisions, removeVehicle } from './vehicles.js';
+import { createVehicle, spawnTraffic, updateVehicle, despawnFarVehicles, resolveVehicleCollisions, removeVehicle, VEHICLE_TYPES } from './vehicles.js';
 import { spawnPed, updatePeds, despawnFarPeds, maintainPedDensity, disposePed } from './npc.js';
+import { obbVsAABB } from './physics.js';
 import { initCombat, spawnBullet, updateBullets, updateEffects, damageNpc, clearDecals } from './combat.js';
 import {
   raiseStars, reportCrime, updateWanted, clearWanted, wantedPressure,
@@ -39,6 +40,8 @@ import { setWeather } from './world/weather.js';
 import { QUALITY_PRESETS, loadTier, saveTier, stepTier, fxPreset } from './quality.js';
 import { createGradePass, applyGradePreset } from './render/grade-pass.js';
 import { createContactShadows } from './render/contact.js';
+import { cameraClearFraction } from './render/camera-obstruction.js';
+import { createRenderMotion } from './render/motion.js';
 import { createLightPools } from './render/lightpools.js';
 import { buildMinimapBase, drawMinimap, drawBigMap, attachMapControls } from './minimap.js';
 import { saveGame, loadGame, hasSave } from './save.js';
@@ -69,7 +72,7 @@ renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.16;
 
 const scene = new THREE.Scene();
-const camera = new THREE.PerspectiveCamera(62, (window.innerWidth || 1280) / (window.innerHeight || 720), 0.4, 6000);
+const camera = new THREE.PerspectiveCamera(62, (window.innerWidth || 1280) / (window.innerHeight || 720), 0.24, 6000);
 let camDistCur;
 
 const composer = new EffectComposer(renderer);
@@ -226,11 +229,13 @@ function updateDynamicLights(dtReal) {
   const h = ((G.timeOfDay % 24) + 24) % 24;
   const night = (h >= 18 || h <= 6.5) ? 1.0 : 0.25;
   if (v && v.headlights && !v.destroyed) {
-    const c = Math.cos(v.angle), s = Math.sin(v.angle);
-    const hy = (v.y ?? terrainHeightAt(v.x, v.z)) + (v.type === 'moto' ? 0.95 : 0.85);
+    const pose = v.mesh?.position || v;
+    const angle = v.mesh ? -v.mesh.rotation.y : v.angle;
+    const c = Math.cos(angle), s = Math.sin(angle);
+    const hy = (pose.y ?? terrainHeightAt(pose.x, pose.z)) + (v.type === 'moto' ? 0.95 : 0.85);
     const fx = (v.len || 4.2) * 0.42;
-    carHeadSpot.position.set(v.x + c * fx, hy, v.z + s * fx);
-    const ax = v.x + c * 22, az = v.z + s * 22;
+    carHeadSpot.position.set(pose.x + c * fx, hy, pose.z + s * fx);
+    const ax = pose.x + c * 22, az = pose.z + s * 22;
     carHeadSpot.target.position.set(ax, terrainHeightAt(ax, az) + 0.1, az);
     carHeadSpot.intensity = G.blackout ? 18 : 11 * night;
   } else {
@@ -246,7 +251,8 @@ function updateDynamicLights(dtReal) {
   if (bestCop) {
     const phase = Math.floor(G.time * 4.5) % 2;
     policeFlashLight.color.setHex(phase === 0 ? 0xff2850 : 0x2e88ff);
-    policeFlashLight.position.set(bestCop.x, (bestCop.y ?? terrainHeightAt(bestCop.x, bestCop.z)) + 1.9, bestCop.z);
+    const pose = bestCop.mesh?.position || bestCop;
+    policeFlashLight.position.set(pose.x, (pose.y ?? terrainHeightAt(pose.x, pose.z)) + 1.9, pose.z);
     policeFlashLight.intensity = 5.5 * clamp(1 - bestD / 52, 0.2, 1);
   } else {
     policeFlashLight.intensity = 0;
@@ -345,6 +351,10 @@ let player = null;
 let contactShadows = null;   // render/contact.js 的实例（buildWorld 里创建）
 let lightPools = null;       // render/lightpools.js 的实例（夜间路灯光池）
 const cameraTarget = new THREE.Vector3();
+const cameraAnchor = new THREE.Vector3();
+const cameraGoal = new THREE.Vector3();
+const renderMotion = createRenderMotion();
+let capturedMode;
 let camYaw = Math.PI * 0.75;
 let camAutoHold = 0;     // 鼠标输入后暂停自动回正的剩余时间（秒）
 let camPitch = 0.22;
@@ -536,14 +546,64 @@ function restoreSavedSettings() {
   syncSettingsUI();
 }
 
+function spawnClear(x, z, radius) {
+  const cell = worldToCell(x, z);
+  if (!isDrivable(cell.cx, cell.cy)) return false;
+  for (const box of G.colliders.query(x, z, radius)) {
+    if (Math.abs(x - box.x) < box.hw + radius && Math.abs(z - box.z) < box.hd + radius) return false;
+  }
+  return true;
+}
+
+function parkNearRoad(type, origin, offsets, headlights = false) {
+  const net = G.roadnet;
+  const nearest = net.nearestLane(origin.x, origin.z);
+  if (!nearest) return;
+  const { x, z, ux, uz } = net.laneProject(nearest.lane, origin.x, origin.z);
+  const angle = Math.atan2(uz, ux);
+  const spec = VEHICLE_TYPES[type];
+  const halfLength = spec.len * 0.5 + 0.12, halfWidth = spec.wid * 0.5 + 0.12;
+  const radius = Math.hypot(halfLength, halfWidth);
+  for (const forward of offsets) {
+    for (const shoulder of [1.8, 0]) {
+      const px = x + ux * forward - uz * shoulder;
+      const pz = z + uz * forward + ux * shoulder;
+      const cell = worldToCell(px, pz);
+      if (!isDrivable(cell.cx, cell.cy) || Math.hypot(px - origin.x, pz - origin.z) > 28) continue;
+      const y = surfaceHeightAt(px, pz);
+      if (G.colliders.query(px, pz, radius).some((box) => y < box.h && obbVsAABB(px, pz, halfLength, halfWidth, angle, box))) continue;
+      if (G.vehicles.some((v) => Math.hypot(px - v.x, pz - v.z) < 4.6)) continue;
+      const v = createVehicle(type, px, pz, angle, { y, headlights, occupants: 0 });
+      v.parked = true;
+      G.vehicles.push(v);
+      return;
+    }
+  }
+}
+
+function seedParkedVehicles() {
+  // 把两辆车停在教学单的交车圈外，抢车后还要开回十八梯。
+  const approach = [15, 21, -18, 18, -24, 24];
+  parkNearRoad('sports', spawnPoint, approach, true);
+  parkNearRoad('moto', spawnPoint, approach, true);
+  const curb = [5.5, -5.5, 10, -10, 15, -15];
+  for (const [id, type] of [['club', 'muscle'], ['studio', 'suv'], ['hospital', 'ambulance']]) {
+    const landmark = LANDMARKS.find((point) => point.id === id);
+    if (landmark) parkNearRoad(type, landmark, curb);
+  }
+}
+
 function buildWorld() {
   const map = initMap();
   /* 资产清单：异步读取，绝不阻塞建城；缺失时只有一条警告，全部走程序生成几何 */
   const assetsReady = loadManifest('assets/manifest.json');
   player = createPlayer();
   G.player = player;
+  player.angle = Math.PI;
+  player.aimAngle = Math.PI;
+  placePlayer(player, START_WORLD.x, START_WORLD.z);
 
-  city = buildCity(scene, map, { quality: 'high', playerPos: player });
+  city = buildCity(scene, map, { quality: 'high', playerPos: player, deferChunks: true });
   G.city = city;
 
   // 建城后报一次资产状态（清单为空时 loaded=0，不影响任何构建步骤）
@@ -572,57 +632,22 @@ function buildWorld() {
   scene.add(player.obj);
 
   // 出生点：十八梯街口（OSM 真实锚点，道路旁）
-  const startRoad = { x: START_WORLD.x, z: START_WORLD.z };
-  const clear = (px, pz, r = 1.6) => {
-    const list = G.colliders.query(px, pz, r);
-    for (const b of list) {
-      if (px > b.x - b.hw - r && px < b.x + b.hw + r &&
-          pz > b.z - b.hd - r && pz < b.z + b.hd + r) return false;
-    }
-    return true;
-  };
-  let px = startRoad.x, pz = startRoad.z;
-  if (!clear(px, pz, 1.4)) {
+  let px = START_WORLD.x, pz = START_WORLD.z;
+  if (!spawnClear(px, pz, 1.4)) {
     outer:
     for (let r = 2; r <= 24; r += 2) {
       for (let a = 0; a < 16; a++) {
         const ang = (a / 16) * Math.PI * 2;
-        const nx = startRoad.x + Math.cos(ang) * r;
-        const nz = startRoad.z + Math.sin(ang) * r;
-        if (clear(nx, nz, 1.4)) { px = nx; pz = nz; break outer; }
+        const nx = START_WORLD.x + Math.cos(ang) * r;
+        const nz = START_WORLD.z + Math.sin(ang) * r;
+        if (spawnClear(nx, nz, 1.4)) { px = nx; pz = nz; break outer; }
       }
     }
   }
   placePlayer(player, px, pz);
-  player.angle = Math.PI;
-  player.aimAngle = Math.PI;
   spawnPoint = { x: px, z: pz };
 
-  // 停在平坦路缘的跑车与特色载具，开局即可抢车或骑摩托穿街
-  const parkSpot = (type, x, z, ang, opts = {}) => {
-    if (!clear(x, z, 1.8) || !isDrivable(x, z)) return;
-    const pv = createVehicle(type, x, z, ang, { driver: null, speed: 0, ...opts });
-    pv.parked = true;
-    pv.y = terrainHeightAt(x, z);
-    G.vehicles.push(pv);
-  };
-  const carX = startRoad.x + 4.8, carZ = startRoad.z - 1.5;
-  parkSpot('sports', carX, carZ, -Math.PI * 0.5, { headlights: true });
-  parkSpot('moto', startRoad.x + 12.2, startRoad.z - 2.2, -Math.PI * 0.5, { headlights: true });
-  const musLm = LANDMARKS.find((l) => l.id === 'club');
-  const suvLm = LANDMARKS.find((l) => l.id === 'studio');
-  if (musLm) parkSpot('muscle', musLm.x + 4.5, musLm.z, 0);
-  if (suvLm) parkSpot('suv', suvLm.x - 4.0, suvLm.z, Math.PI * 0.5);
-  const hosp = LANDMARKS.find((l) => l.id === 'hospital');
-  if (hosp) {
-    const hw = cellToWorld(hosp.cx, hosp.cy);
-    for (const [ox, oz, ang] of [[15, 0, Math.PI * 0.5], [-15, 0, -Math.PI * 0.5], [0, 15, 0], [0, -15, Math.PI]]) {
-      if (clear(hw.x + ox, hw.z + oz, 2.0) && isDrivable(hw.x + ox, hw.z + oz)) {
-        parkSpot('ambulance', hw.x + ox, hw.z + oz, ang);
-        break;
-      }
-    }
-  }
+  seedParkedVehicles();
 
   buildMinimapBase(map, city);
   seedStreetCash(24);
@@ -642,9 +667,9 @@ function buildWorld() {
 function updateCamera(dt) {
   if (!player) return;
 
-  const t = player.inVehicle ? player.inVehicle : player;
-  const tx = t.x, tz = t.z;
-  const ty = player.inVehicle ? terrainHeightAt(tx, tz) : player.y;
+  const vehicle = player.inVehicle;
+  const pose = vehicle ? (vehicle.mesh?.position || vehicle) : player.obj.position;
+  const tx = pose.x, ty = pose.y, tz = pose.z;
 
   // 指针锁定（默认）或未锁定时按住右键拖动，鼠标直接转视角
   const locked = document.pointerLockElement === canvas;
@@ -715,64 +740,36 @@ function updateCamera(dt) {
   const back = camDistance * Math.cos(camPitch);
   const up = camDistance * Math.sin(camPitch);
 
-  let cx = tx + shX + Math.sin(activeYaw) * back;
-  let cz = tz + shZ + Math.cos(activeYaw) * back;
-  let cy = ty + camHeight + up;
-
-  // 相机不能穿墙：沿视线采样，被挡就把距离截断
-  let allowed = camDistance;
-  if (G.colliders) {
-    const dx = cx - (tx + shX), dz = cz - (tz + shZ);
-    const steps = 14;
-    for (let s = 1; s <= steps; s++) {
-      const f = s / steps;
-      const px = tx + shX + dx * f, pz = tz + shZ + dz * f;
-      const py = ty + camHeight + up * f;
-      let blocked = false;
-      const list = G.colliders.query(px, pz, 0.75);
-      for (const b of list) {
-        if (px > b.x - b.hw && px < b.x + b.hw &&
-            pz > b.z - b.hd && pz < b.z + b.hd &&
-            py < b.h) { blocked = true; break; }
-      }
-      if (blocked) { allowed = camDistance * Math.max(0, (s - 1) / steps); break; }
-    }
-  }
-
-  // 拉近是立即的（否则缓动途中会穿墙），回弹才缓动
-  if (allowed < camDistCur) camDistCur = allowed;
-  else camDistCur = damp(camDistCur, allowed, 3.5, dt);
-  camDistCur = Math.max(0.9, camDistCur);
-
-  const back2 = camDistCur * Math.cos(camPitch);
-  const up2 = camDistCur * Math.sin(camPitch);
-  const fx = tx + shX + Math.sin(activeYaw) * back2;
-  const fz = tz + shZ + Math.cos(activeYaw) * back2;
-  // 贴墙时适度抬高相机视角，避免遮挡主角同时不显得生硬
-  const tight = 1 - Math.min(1, camDistCur / wantDist);
-  let fy = ty + camHeight + up2 + tight * tight * 1.35;
-
-  const terrainAtCam = terrainHeightAt(fx, fz);
-  if (fy < terrainAtCam + 0.9) fy = terrainAtCam + 0.9;
-
-  camera.position.set(fx, fy, fz);
+  const lookY = ty + (inVeh ? 1.8 : (ads ? 1.56 : 1.45));
+  cameraAnchor.set(tx, lookY, tz);
+  cameraGoal.set(tx + shX + Math.sin(activeYaw) * back, ty + camHeight + up,
+    tz + shZ + Math.cos(activeYaw) * back);
 
   // 镜头震动（开枪后坐 / 撞车 / 爆炸）
   if (G.camShake > 0) {
     const s = G.camShake * 0.35;
-    camera.position.x += (Math.random() - 0.5) * s;
-    camera.position.y += (Math.random() - 0.5) * s * 0.7;
-    camera.position.z += (Math.random() - 0.5) * s;
+    cameraGoal.x += (Math.random() - 0.5) * s;
+    cameraGoal.y += (Math.random() - 0.5) * s * 0.7;
+    cameraGoal.z += (Math.random() - 0.5) * s;
     G.camShake = Math.max(0, G.camShake - dt * 2.8);
   }
+
+  // 拉近立即生效，障碍移开后再缓动回弹。
+  const allowed = camDistance * cameraClearFraction(cameraAnchor, cameraGoal, G.colliders);
+  camDistCur = Math.min(allowed, damp(camDistCur, allowed, 3.5, dt));
+  camera.position.lerpVectors(cameraAnchor, cameraGoal, camDistCur / camDistance);
 
   // 看向玩家胸口/车顶稍上方（ADS 带右肩偏移，驾驶转向时轻微前瞻）
   const lookAhead = inVeh ? clamp((player.inVehicle.steerCur || 0) * speedRatio * 0.55, -0.65, 0.65) : 0;
   const laX = Math.cos(activeYaw) * lookAhead;
   const laZ = -Math.sin(activeYaw) * lookAhead;
-  const lookY = ty + (inVeh ? 1.8 : (ads ? 1.56 : 1.45));
   cameraTarget.set(tx + shX + laX, lookY, tz + shZ + laZ);
+  if (camera.position.distanceToSquared(cameraTarget) < 1e-5) {
+    cameraTarget.x -= Math.sin(activeYaw);
+    cameraTarget.z -= Math.cos(activeYaw);
+  }
   camera.lookAt(cameraTarget);
+  return !inVeh && (camera.position.x - tx) ** 2 + (camera.position.z - tz) ** 2 < 0.68 ** 2;
 }
 
 /* ============================================================
@@ -883,9 +880,9 @@ G.ejectBurningPlayer = (v) => {
   G.inVehicle = null;
   player.entering = null;
   player.obj.visible = true;
-  player.x = ex;
-  player.z = ez;
-  player.y = surfaceHeightAt(ex, ez);
+  player.angle = Math.atan2(ex - v.x, ez - v.z);
+  placePlayer(player, ex, ez);
+  renderMotion.clear();
   player.vx = (ex - v.x) * 2.8;
   player.vz = (ez - v.z) * 2.8;
   player.vy = 3.2;
@@ -1063,7 +1060,7 @@ let cutAngle = 0;
 function updateCutsceneCamera(dt) {
   cutAngle += dt * 0.12;
   const px = player.x, pz = player.z;
-  const py = player.obj ? player.obj.position.y : terrainHeightAt(px, pz);
+  const py = player.y;
   // 只有两个机位：0 开场（中景越肩），1 收尾（更近的低角度）
   const shot = cutSceneHalf;
   const rWant = shot === 1 ? 2.9 : 3.9;
@@ -1072,28 +1069,11 @@ function updateCutsceneCamera(dt) {
   const lookYOff = shot === 1 ? 1.24 : 1.05;
   const dirX = Math.sin(cutAngle + yawOff);
   const dirZ = Math.cos(cutAngle + yawOff);
-  let allowed = rWant;
-  if (G.colliders) {
-    for (let s = 1; s <= 10; s++) {
-      const f = s / 10;
-      const sx = px + dirX * rWant * f;
-      const sz = pz + dirZ * rWant * f;
-      const sy = py + camYOff;
-      for (const b of G.colliders.query(sx, sz, 0.65)) {
-        if (sx > b.x - b.hw - 0.35 && sx < b.x + b.hw + 0.35 &&
-            sz > b.z - b.hd - 0.35 && sz < b.z + b.hd + 0.35 && sy < b.h) {
-          allowed = Math.max(1.3, rWant * ((s - 1) / 10));
-          s = 99;
-          break;
-        }
-      }
-    }
-  }
-  const cx = px + dirX * allowed;
-  const cz = pz + dirZ * allowed;
-  const cy = Math.max(py + camYOff, terrainHeightAt(cx, cz) + 0.85);
-  camera.position.set(cx, cy, cz);
-  camera.lookAt(px, py + lookYOff, pz);
+  cameraAnchor.set(px, py + lookYOff, pz);
+  cameraGoal.set(px + dirX * rWant, py + camYOff, pz + dirZ * rWant);
+  const fraction = cameraClearFraction(cameraAnchor, cameraGoal, G.colliders);
+  camera.position.lerpVectors(cameraAnchor, cameraGoal, fraction);
+  camera.lookAt(px - dirX * 0.01, py + lookYOff, pz - dirZ * 0.01);
 }
 
 /** 每帧推进过场（在 loop 里调用） */
@@ -1520,6 +1500,7 @@ function resetRunState() {
   clearWanted();
   clearPursuit();
   detachVehicle();
+  renderMotion.clear();
 
   if (briefTimer) { clearTimeout(briefTimer); briefTimer = null; }
   G.pendingChapter = null;
@@ -1588,6 +1569,7 @@ function resetRun() {
   G.npcs.length = 0;
   for (let i = G.vehicles.length - 1; i >= 0; i--) removeVehicle(G.vehicles[i]);
   G.vehicles.length = 0;
+  seedParkedVehicles();
 
   /* 血迹：逻辑表与 40 个实例一起清掉 */
   clearDecals();
@@ -1609,9 +1591,9 @@ function resetRun() {
 
   /* 玩家：回到出生点、满血、空手 */
   if (spawnPoint) {
-    placePlayer(player, spawnPoint.x, spawnPoint.z);
     player.angle = Math.PI;
     player.aimAngle = Math.PI;
+    placePlayer(player, spawnPoint.x, spawnPoint.z);
   }
   player.recoil = 0;
   player.punchTimer = 0;
@@ -2179,22 +2161,19 @@ function bindUI() {
         v.brake = 0.25;
         player.inVehicle = null;
         G.inVehicle = null;
-        player.x = ex;
-        player.z = ez;
+        player.angle = Math.atan2(ex - v.x, ez - v.z);
+        placePlayer(player, ex, ez);
+        renderMotion.clear();
         if (Math.abs(v.speed) > 9) {
           player.vx = Math.cos(a) * v.speed * 0.55;
           player.vz = Math.sin(a) * v.speed * 0.55;
           G.camShake = Math.max(G.camShake || 0, 0.35);
           damagePlayer(player, 8, combatCtx, 'crash');
-        } else {
-          player.vx = player.vz = 0;
         }
         player.obj.visible = true;
-        player.y = surfaceHeightAt(player.x, player.z);
-        player.grounded = true;
         Audio?.stopRadio();
         Audio?.sfx('ui');
-      } else if (!player.entering) {
+      } else if (!player.entering && !player.roll) {
         const targetCar = findStealableVehicle(player, G.vehicles);
         if (targetCar) {
           const doorDot = (player.x - targetCar.x) * Math.sin(targetCar.angle)
@@ -2362,7 +2341,8 @@ function stepInner(dt) {
 
   if (G.mode !== 'play') return;
 
-  updatePlayer(player, dt, Input, camera, canvas, combatCtx);
+  const wasDriving = !!player.inVehicle;
+  if (!wasDriving) updatePlayer(player, dt, Input, camera, canvas, combatCtx);
   // 玩家可能在 updatePlayer 里被打死 → 本步不再继续推进世界
   if (G.mode !== 'play') return;
 
@@ -2372,9 +2352,13 @@ function stepInner(dt) {
     const steer = (Input.down('KeyD', 'ArrowRight') ? 1 : 0) - (Input.down('KeyA', 'ArrowLeft') ? 1 : 0);
     const boost = Input.down('ShiftLeft', 'ShiftRight');
     updateVehicle(v, dt, { controls: { throttle, steer, brake: 0, handbrake: Input.down('Space'), boost } });
-    player.x = v.x; player.z = v.z; player.angle = v.angle; player.y = v.y;
-    updateDriveBy(player, Input, camera, canvas, combatCtx);
+    if (player.inVehicle === v) {
+      player.x = v.x; player.z = v.z; player.angle = v.angle; player.y = v.y;
+      if (wasDriving) updatePlayer(player, dt, Input, camera, canvas, combatCtx);
+      updateDriveBy(player, Input, camera, canvas, combatCtx);
+    }
   }
+  if (G.mode !== 'play') return;
 
   updateBullets(dt);
   updateEffects(dt);
@@ -2520,11 +2504,26 @@ function syncRadioSignal() {
   return s;
 }
 
+function captureMotion() {
+  capturedMode = G.mode;
+  if (capturedMode !== 'play' && capturedMode !== 'wasted') return;
+  renderMotion.capture(player.obj);
+  if (player.obj.visible) for (const joint of player.renderJoints) renderMotion.capture(joint);
+  for (const vehicle of G.vehicles) renderMotion.capture(vehicle.mesh);
+  for (const ped of G.npcs) renderMotion.capture(ped.mesh);
+}
+
+function blendMotion(alpha) {
+  if (G.mode !== capturedMode || (G.mode !== 'play' && G.mode !== 'wasted')) return;
+  renderMotion.blend(player.obj, alpha);
+  if (player.obj.visible) for (const joint of player.renderJoints) renderMotion.blend(joint, alpha);
+  for (const vehicle of G.vehicles) renderMotion.blend(vehicle.mesh, alpha);
+  for (const ped of G.npcs) renderMotion.blend(ped.mesh, alpha);
+}
+
 /** 渲染与每帧一次的呈现：只读世界状态，dtReal 只用于平滑/补偿。 */
-function render(dtReal, simSteps) {
+function render(dtReal, simSteps, alpha) {
   syncRadioSignal();
-  // 本帧一步都没跑：位置就是上一次模拟的结果，不该再插值
-  if (simSteps === 0) G.renderAlpha = 1;
   // 引擎音是逐帧的参数斜坡（setTargetAtTime）：放渲染侧，
   // 一帧跑多个模拟步时不该把同一个值重复推给音频线程。
   if (G.mode === 'play' && player?.inVehicle) {
@@ -2548,8 +2547,6 @@ function render(dtReal, simSteps) {
   updateJobToasts(dtReal);
   updateStreetHints(dtReal);
 
-  updateDynamicLights(dtReal);
-  updateOccupants();
   // 雨丝位置由 uTime 推进，必须逐渲染帧更新（雾层本体仍是 10 Hz）
   if (G.mode === 'play' || G.mode === 'cutscene' || G.mode === 'brief' || G.mode === 'wasted') {
     updateAtmosphereRain();
@@ -2557,7 +2554,6 @@ function render(dtReal, simSteps) {
   // 调色颗粒需要时间；接地阴影跟着车/人走（每帧写实例缓冲，无分配）
   const gu = gradePass.uniforms.uTime;
   gu.value = (gu.value + dtReal) % 1000;
-  contactShadows?.update(dtReal, G);
   // 路灯光池：亮度跟 city 的 lampK（白天为 0 时整组隐藏），湿路时加反光条
   if (lightPools) {
     const wk = G.weather ? G.weather.kind : 'clear';
@@ -2568,11 +2564,23 @@ function render(dtReal, simSteps) {
   bloomToneAcc += dtReal;
   if (bloomToneAcc > 0.3) { bloomToneAcc = 0; syncBloomTone(); }
 
-  // 过场自己控制镜头，别被游戏相机覆盖；暂停/面板里相机也保持不动
-  if (G.mode === 'play' || G.mode === 'wasted' || G.mode === 'title') updateCamera(dtReal);
   if (G.mode !== 'title' && G.mode !== 'ending') updateHUD(dtReal);
+  city?.streamFrame?.();
+  blendMotion(alpha);
+  const wasVisible = player.obj.visible;
 
-  composer.render();
+  try {
+    updateDynamicLights(dtReal);
+    updateOccupants();
+    contactShadows?.update(dtReal, G);
+    if ((G.mode === 'play' || G.mode === 'wasted' || G.mode === 'title') && updateCamera(dtReal)) {
+      player.obj.visible = false;
+    }
+    composer.render();
+  } finally {
+    player.obj.visible = wasVisible;
+    renderMotion.restore();
+  }
 
   // 边沿输入已在第一步之后清掉；endFrame 顺手清视角增量。
   // 本帧一步都没跑（>60 fps 的屏幕）时不能清 pressed/clicked/wheel，
@@ -2596,6 +2604,7 @@ function loop() {
   acc += frameDt;
   let steps = 0;
   while (acc >= STEP && steps < MAX_STEPS) {
+    if (acc - STEP < STEP || steps === MAX_STEPS - 1) captureMotion();
     step(STEP);
     // 一个渲染帧只允许第一步看到边沿输入：同一帧的第 2、3 步若再看到
     // Input.pressed / mouse.clicked，会重复起跳、开火、切枪（点一下打两枪）。
@@ -2605,13 +2614,8 @@ function loop() {
   }
   if (steps === MAX_STEPS) acc = 0;   // 追不上就丢掉积压，而不是越补越慢
 
-  /* 渲染插值权重：0 → 刚好落在上一步，<1 → 落在两步之间（绝不用 >= 1 的值） */
-  G.renderAlpha = acc / STEP;
-  if (!(G.renderAlpha >= 0)) G.renderAlpha = 0;
-  else if (G.renderAlpha > 0.999) G.renderAlpha = 0.999;
-
   autoDegrade(frameDt);
-  render(frameDt, steps);
+  render(frameDt, steps, clamp(acc / STEP, 0, 1));
 }
 
 /* ============================================================
@@ -2799,8 +2803,13 @@ window.NBGame = {
     return { yaw: camYaw, pitch: camPitch };
   },
   teleport: (x, z) => {
-    if (player.inVehicle) { player.inVehicle.x = x; player.inVehicle.z = z; }
     placePlayer(player, x, z);
+    const v = player.inVehicle;
+    if (v) {
+      v.x = x; v.y = player.y; v.z = z;
+      v.mesh?.position.set(x, v.y, z);
+    }
+    renderMotion.clear();
   },
   cellToWorld,
   setTime: (h) => {
@@ -2821,7 +2830,7 @@ window.NBGame = {
     warp(cx, cy) {
       const w = cellToWorld(cx, cy);
       placePlayer(player, w.x, w.z);
-      player.y = surfaceHeightAt(w.x, w.z);
+      renderMotion.clear();
       return { x: w.x, z: w.z };
     },
 
@@ -2830,7 +2839,7 @@ window.NBGame = {
       const lm = city?.landmarks?.[id];
       if (!lm) return null;
       placePlayer(player, lm.x + 6, lm.z + 6);
-      player.y = surfaceHeightAt(player.x, player.z);
+      renderMotion.clear();
       return { x: player.x, z: player.z };
     },
 

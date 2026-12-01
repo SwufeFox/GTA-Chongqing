@@ -19,7 +19,7 @@ import * as THREE from '../vendor/three.module.js';
 import { loftX } from './shapes.js';
 import { obbVsAABB, obbVsOBB } from './physics.js';
 import { MAP_W, MAP_H, CELL_BRIDGE } from './mapdata.js';
-import { G, resolveCollisions, worldToCell, isDrivable, isRoad, terrainHeightAt, surfaceHeightAt, slopeAt } from './state.js';
+import { G, worldToCell, isDrivable, isRoad, terrainHeightAt, surfaceHeightAt } from './state.js';
 import { clamp, lerp, normAngle, angleDiff, makeRng, randRange, randInt, pick, Input, TAU, damp } from './core.js';
 import { spawnPed, spawnPedCar } from './npc.js';
 
@@ -60,8 +60,7 @@ const WHEEL_R_BY_KIND = {
   truck: 0.50,
   moto: 0.32,
 };
-/* 车身倾角只跟随「路面」：四角采样先夹到中心 ±0.12 m（路缘 0.13 m 的量级），
-   再由这两个上限兜底。见 updateVehiclePose 的四轮贴地段。 */
+/* 拟合四角的路面倾角，并剔除台阶、路缘等局部高度突变。 */
 const MAX_CORNER_STEP = 0.12;
 const MAX_ROLL = 0.12;    // 6.9°
 const MAX_PITCH = 0.16;   // 9.2°：重庆最陡的街约 15% = 8.5°
@@ -83,6 +82,9 @@ const PARKED_OFFSET = 5.2;     // 距路面中线：车道 2.5、路面半宽 6�
 const PARKED_GAP = 3.0;        // 与其它车的最小间隙（另加车身长度的一半）
 const PARKED_EVERY = 0.35;     // 补车间隔（秒），避免每帧扫路网
 const PARKED_TYPES = ['sedan', 'taxi', 'van', 'sports', 'muscle', 'suv', 'moto', 'ambulance', 'sedan'];
+const TRAFFIC_DESPAWN_RADIUS = 165;
+const TRAFFIC_SPAWN_RADIUS = TRAFFIC_DESPAWN_RADIUS - 12;
+const trafficLanes = [];
 
 const rng = makeRng(0x5EED17);
 
@@ -1787,7 +1789,7 @@ export function vehicleMesh(v) {
 
 /** 玩家输入 → 控制量 */
 function readPlayerControls(v, ctx) {
-  if (ctx.controls) {
+  if (ctx?.controls) {
     const c = ctx.controls;
     v.throttle = c.throttle || 0;
     v.steer = c.steer || 0;
@@ -1797,7 +1799,7 @@ function readPlayerControls(v, ctx) {
     return;
   }
   if (v.ctrlMode === 'external') return;         // 外部自己写 v.throttle / v.steer
-  const input = ctx.input || Input;
+  const input = ctx?.input || Input;
   if (!input) return;
   const up = input.down('KeyW', 'ArrowUp');
   const dn = input.down('KeyS', 'ArrowDown');
@@ -1826,7 +1828,6 @@ function groundRestY(v) {
 /** 载具每帧更新 */
 export function updateVehicle(v, dt, ctx) {
   if (!v || dt <= 0) return;
-  ctx = ctx || {};
   const spec = v.spec;
 
   // 驾驶员变更检测（AI 弃车跑掉）
@@ -1904,13 +1905,12 @@ export function updateVehicle(v, dt, ctx) {
     v.boosting = v.type === 'moto' && !!v.boost && v.throttle > 0 && !v.handbrake;
   } else if (v.driver === 'ai') {
     // 远处的 AI 车降频更新（性能）
-    const pl = ctx.player || G.player;
-    if (pl && ctx.lod !== false) {
-      const d = Math.hypot(v.x - pl.x, v.z - pl.z);
+    const pl = ctx?.player || G.player;
+    if (pl && ctx?.lod !== false) {
       /* 路口里（连接段 / 正在进弯）的车不降频：圆弧半径只有 2.5–3.5 m，
          0.1 s 一步的降频积分根本转不过来，实测被甩到 6 m 外。v.hot 由
          aiControl 每次更新时写好，最多旧 0.25 s。 */
-      if (d > FAR_LOD && !v.hot) {
+      if (!v.hot && Math.hypot(v.x - pl.x, v.z - pl.z) > FAR_LOD) {
         v.lodAcc += dt;
         if (v.lodAcc < 0.25) return;
         /* 远处车攒够 0.25 s 才更新一次。但转向 / 转向速率是按 dt 积分的，
@@ -2027,23 +2027,28 @@ export function updateVehicle(v, dt, ctx) {
 
   /* ---------- 位移与山城坡度控制 ---------- */
   const nx = v.x + v.vx * dt, nz = v.z + v.vz * dt;
+  const dest = worldToCell(nx, nz);
   let offRoad = false;
   let steepBlocked = false;
+  let surfaceY;
   if (G.map) {
-    const checkPts = [
-      [nx, nz],
-      [nx + c2 * spec.len * 0.42, nz + s2 * spec.len * 0.42],
-      [nx - c2 * spec.len * 0.42, nz - s2 * spec.len * 0.42],
-    ];
-    for (const [px, pz] of checkPts) {
-      const cell = worldToCell(px, pz);
-      if (!isDrivable(cell.cx, cell.cy)) { offRoad = true; break; }
+    const noseX = c2 * spec.len * 0.42, noseZ = s2 * spec.len * 0.42;
+    offRoad = !isDrivable(dest.cx, dest.cy);
+    if (!offRoad) {
+      const front = worldToCell(nx + noseX, nz + noseZ);
+      offRoad = !isDrivable(front.cx, front.cy);
     }
     if (!offRoad) {
+      const rear = worldToCell(nx - noseX, nz - noseZ);
+      offRoad = !isDrivable(rear.cx, rear.cy);
+    }
+    if (!offRoad && (nx !== v.x || nz !== v.z)) {
       // 坡度按「抬升 / 实际走的距离」算，而不是按格子高度差一刀切
       const run = Math.hypot(nx - v.x, nz - v.z);
-      const slope = (surfaceHeightAt(nx, nz) - surfaceHeightAt(v.x, v.z)) / Math.max(0.2, run);
-      if (slope > 0.8) steepBlocked = true;
+      const destY = surfaceHeightAt(nx, nz), startY = surfaceHeightAt(v.x, v.z);
+      const slope = (destY - startY) / Math.max(0.2, run);
+      steepBlocked = slope > 0.8;
+      surfaceY = steepBlocked ? startY : destY;
     }
   }
   if (offRoad) {
@@ -2056,7 +2061,6 @@ export function updateVehicle(v, dt, ctx) {
   } else {
     v.x = nx; v.z = nz;
     /* 越野惩罚：离开柏油路（非路、非桥）就掉速掉耐久 */
-    const dest = worldToCell(nx, nz);
     const onBridge = G.map?.cells?.[dest.cy * MAP_W + dest.cx] === CELL_BRIDGE;
     if (!isRoad(dest.cx, dest.cy) && !onBridge) {
       v.vx *= 0.985;
@@ -2079,6 +2083,7 @@ export function updateVehicle(v, dt, ctx) {
           if (!h) continue;
           v.x += h.nx * h.depth;
           v.z += h.nz * h.depth;
+          surfaceY = undefined;
           moved = true;
           const vn = v.vx * h.nx + v.vz * h.nz;
           if (vn < 0) {
@@ -2111,7 +2116,8 @@ export function updateVehicle(v, dt, ctx) {
   }
 
   /* ---------- 重新分解（碰撞后） ---------- */
-  const c3 = Math.cos(v.angle), s3 = Math.sin(v.angle);
+  const c3 = v.angle === aNew ? c2 : Math.cos(v.angle);
+  const s3 = v.angle === aNew ? s2 : Math.sin(v.angle);
   fwd = v.vx * c3 + v.vz * s3;
   lat = -v.vx * s3 + v.vz * c3;
   v.speed = fwd;
@@ -2136,7 +2142,9 @@ export function updateVehicle(v, dt, ctx) {
        台阶细节（花坛、基座、桥唇、陡坎）整体掀起来：
        一侧轮压在 0.13 m 人行道上、另一侧在沥青上时，raw roll 只有约 4°，
        实测却会歪到 20–25°，说明某个角采到了比路缘高得多的东西。 */
-    const restY = Math.max(surfaceHeightAt(v.x, v.z), (hFL + hFR + hBL + hBR) * 0.25);
+    const mean = (hFL + hFR + hBL + hBR) * 0.25;
+    surfaceY ??= surfaceHeightAt(v.x, v.z);
+    const restY = Math.max(surfaceY, mean);
     v.y = clamp(damp(v.y, restY, 14, dt), restY - 0.03, restY + 0.03);
     /* 拟合平面 → 剔除偏离平面超过 MAX_CORNER_STEP 的角 → 重拟合。
        注意不能「夹到四角均值 ±0.12」：真实 15% 的纵坡在 3.7 m 轴距上
@@ -2144,37 +2152,28 @@ export function updateVehicle(v, dt, ctx) {
        （实测 15% 纵坡只剩 3.7°）。偏离**平面**才是台阶细节的特征：
        真正的坡四角本来就在一个平面上，残差≈0；某个轮压在花坛/桥唇/
        陡坎上时，那个角的残差会是半米级。 */
-    const plane = (a, b, c, d) => {
-      const mean = (a + b + c + d) * 0.25;
-      const dLong = ((a + b) - (c + d)) * 0.25 / halfL;   // 每米纵向梯度
-      const dLat = ((b + d) - (a + c)) * 0.25 / halfW;    // 每米横向梯度
-      return { mean, dLong, dLat };
-    };
-    let pf = plane(hFL, hFR, hBL, hBR);
-    const predFL = pf.mean + pf.dLong * halfL - pf.dLat * halfW;
-    const predFR = pf.mean + pf.dLong * halfL + pf.dLat * halfW;
-    const predBL = pf.mean - pf.dLong * halfL - pf.dLat * halfW;
-    const predBR = pf.mean - pf.dLong * halfL + pf.dLat * halfW;
-    let cFL = hFL, cFR = hFR, cBL = hBL, cBR = hBR;
-    const off = (h, p) => h - p;
-    const bad = (h, p) => Math.abs(off(h, p)) > MAX_CORNER_STEP;
-    if (bad(hFL, predFL) || bad(hFR, predFR) || bad(hBL, predBL) || bad(hBR, predBR)) {
-      cFL = clamp(hFL, predFL - MAX_CORNER_STEP, predFL + MAX_CORNER_STEP);
-      cFR = clamp(hFR, predFR - MAX_CORNER_STEP, predFR + MAX_CORNER_STEP);
-      cBL = clamp(hBL, predBL - MAX_CORNER_STEP, predBL + MAX_CORNER_STEP);
-      cBR = clamp(hBR, predBR - MAX_CORNER_STEP, predBR + MAX_CORNER_STEP);
-      pf = plane(cFL, cFR, cBL, cBR);
+    let dLong = ((hFL + hFR) - (hBL + hBR)) * 0.25 / halfL;
+    let dLat = ((hFR + hBR) - (hFL + hBL)) * 0.25 / halfW;
+    const predFL = mean + dLong * halfL - dLat * halfW;
+    const predFR = mean + dLong * halfL + dLat * halfW;
+    const predBL = mean - dLong * halfL - dLat * halfW;
+    const predBR = mean - dLong * halfL + dLat * halfW;
+    if (Math.abs(hFL - predFL) > MAX_CORNER_STEP || Math.abs(hFR - predFR) > MAX_CORNER_STEP ||
+        Math.abs(hBL - predBL) > MAX_CORNER_STEP || Math.abs(hBR - predBR) > MAX_CORNER_STEP) {
+      const cFL = clamp(hFL, predFL - MAX_CORNER_STEP, predFL + MAX_CORNER_STEP);
+      const cFR = clamp(hFR, predFR - MAX_CORNER_STEP, predFR + MAX_CORNER_STEP);
+      const cBL = clamp(hBL, predBL - MAX_CORNER_STEP, predBL + MAX_CORNER_STEP);
+      const cBR = clamp(hBR, predBR - MAX_CORNER_STEP, predBR + MAX_CORNER_STEP);
+      dLong = ((cFL + cFR) - (cBL + cBR)) * 0.25 / halfL;
+      dLat = ((cFR + cBR) - (cFL + cBL)) * 0.25 / halfW;
     }
-    const frontH = pf.mean + pf.dLong * halfL, rearH = pf.mean - pf.dLong * halfL;
-    const leftH = (cFL + cBL) * 0.5, rightH = (cFR + cBR) * 0.5;
     /* 终值再夹一道：坡地上的极限倾角。重庆最陡的街约 15%（8.5°），
        俯仰留到 0.16 rad（9.2°）让陡坡读得出来；侧倾 0.12 rad（6.9°）
        —— 横坡不会有 15%，超过这个量只可能是轮下的台阶细节。 */
-    const rawPitch = Math.atan2(pf.dLong * 2 * halfL, 2 * halfL);
-    const rawRoll = -Math.atan2(pf.dLat * 2 * halfW, 2 * halfW);
+    const rawPitch = Math.atan2(dLong * 2 * halfL, 2 * halfL);
+    const rawRoll = -Math.atan2(dLat * 2 * halfW, 2 * halfW);
     v.pitch = clamp(damp(v.pitch, rawPitch, 10, dt), -MAX_PITCH, MAX_PITCH);
     v.terrainRoll = clamp(damp(v.terrainRoll || 0, rawRoll, 10, dt), -MAX_ROLL, MAX_ROLL);
-    void frontH; void rearH;
   }
 
   /* ---------- 三段车损视觉与起火倒计时（<60% 水汽 / <35% 黑烟 / <18% 起火 3.5 秒爆炸） ---------- */
@@ -2204,7 +2203,7 @@ export function updateVehicle(v, dt, ctx) {
     }
   }
 
-  updateVehicleVisual(v, dt, lat, longitudinalAccel);
+  updateVehicleVisual(v, dt, lat, longitudinalAccel, surfaceY);
   /* 引擎声由 main.js 渲染侧独占驱动（GTA 式按档位算转速）：本模块不再自动
      setEngine —— 两处每帧各写一次会让引擎音互相拉扯。audioApi() 仍保留给
      显式调用方 / 测试使用。 */
@@ -2215,20 +2214,7 @@ function kickVehicleImpact(v, speed) {
   v.impactTime = IMPACT_SHAKE_TIME;
 }
 
-function updateVehiclePose(v, dt, lat, longitudinalAccel) {
-  /* 渲染插值：记下这一步开始前的位姿，网格位置用 prev→cur 按 G.renderAlpha 插值。
-     物理/查询始终读 v.x / v.z / v.angle 的当前值。 */
-  const prevX = v.renderX ?? v.x;
-  const prevZ = v.renderZ ?? v.z;
-  const prevAngle = v.renderAngle ?? v.angle;
-  v.renderX = v.x;
-  v.renderZ = v.z;
-  v.renderAngle = v.angle;
-  const alpha = G.renderAlpha ?? 1;
-  const rx = prevX + (v.x - prevX) * alpha;
-  const rz = prevZ + (v.z - prevZ) * alpha;
-  const rAngle = prevAngle + angleDiff(v.angle, prevAngle) * alpha;
-
+function updateVehiclePose(v, dt, lat, longitudinalAccel, surfaceY) {
   /* 侧倾 / 俯仰都从实际加速度推：横向加速度把车身压向弯外（负号 = 外倾），
      纵向加速度让车头在加速时抬起、刹车时下沉。 */
   const latAccel = lat * Math.abs(v.speed);
@@ -2251,7 +2237,7 @@ function updateVehiclePose(v, dt, lat, longitudinalAccel) {
     v.bodyRoll *= 1 - k;
     v.loadPitch *= 1 - k;
     v.speed = 0; v.vx = 0; v.vz = 0;
-  } else if (!v.destroyed && G.map && v.y - surfaceHeightAt(v.x, v.z) > 1.2) {
+  } else if (!v.destroyed && G.map && v.y - (surfaceY ?? surfaceHeightAt(v.x, v.z)) > 1.2) {
     v.upsideTimer = (v.upsideTimer || 0) + dt;
     if (v.upsideTimer > 1.2) { v.upsideTimer = 0; v.rightTimer = 3; }
   } else {
@@ -2268,11 +2254,8 @@ function updateVehiclePose(v, dt, lat, longitudinalAccel) {
   const roadJitter = Math.abs(v.speed) > 1.5
     ? Math.sin((G.time || 0) * 24 + v.x * 0.7) * Math.min(0.014, Math.abs(v.speed) * 0.0005)
     : 0;
-  v.mesh.position.set(rx, v.y + shake + roadJitter, rz);
-  v.mesh.rotation.order = 'YZX';
-  v.mesh.rotation.y = -rAngle;
-  v.mesh.rotation.z = v.pitch + v.loadPitch;
-  v.mesh.rotation.x = (v.bodyRoll || 0) + (v.terrainRoll || 0);
+  v.mesh.position.set(v.x, v.y + shake + roadJitter, v.z);
+  v.mesh.rotation.set((v.bodyRoll || 0) + (v.terrainRoll || 0), -v.angle, v.pitch + v.loadPitch, 'YZX');
 }
 
 /* 车轮实例矩阵的复用缓冲（避免每帧分配） */
@@ -2283,9 +2266,9 @@ const _wheelP = new THREE.Vector3();
 const _wheelS = new THREE.Vector3(1, 1, 1);
 
 /* ---------- 视觉：车轮正转、转向、刹车灯、警灯/雷达、排气管回火、刹车印 ---------- */
-function updateVehicleVisual(v, dt, lat, longitudinalAccel) {
+function updateVehicleVisual(v, dt, lat, longitudinalAccel, surfaceY) {
   if (!v.mesh) return;
-  updateVehiclePose(v, dt, lat, longitudinalAccel);
+  updateVehiclePose(v, dt, lat, longitudinalAccel, surfaceY);
   const ud = v.mesh.userData.vparts;
   if (!ud) return;
 
@@ -2415,23 +2398,26 @@ function updateVehicleVisual(v, dt, lat, longitudinalAccel) {
 
 /* ============================================================
    交通 AI
+   ============================================================ */
+
 /** 前方最近车辆间距（用于避让） */
 function forwardGap(v) {
   const c = Math.cos(v.angle), s = Math.sin(v.angle);
   let gap = 60;
   for (const o of G.vehicles) {
     if (o === v || o.destroyed) continue;
-    if (o.parked) continue;                     // 路边停放车不在车道上，不当障碍
     /* 立交 / 桥下：同一水平位置但不在同一层，不算前车。
        山城桥多，少了这一条，桥下车会为桥上（或反过来）的车排队刹车。 */
     if (Math.abs((o.y ?? 0) - (v.y ?? 0)) > 2.2) continue;
     const dx = o.x - v.x, dz = o.z - v.z;
+    if (Math.abs(dx) > 26 || Math.abs(dz) > 26) continue;
+    const lateral = Math.abs(-dx * s + dz * c);
+    // 路边停放车只在车身占到当前车道时影响跟车。
+    if (lateral > (o.parked ? (o.wid + v.wid) * 0.5 + 0.2 : 3.4)) continue;
     const d = Math.hypot(dx, dz);
     if (d > 26 || d < 0.05) continue;
     const dot = (dx * c + dz * s) / d;
     if (dot < 0.5) continue;                    // 不在正前方
-    const lateral = Math.abs(-dx * s + dz * c);
-    if (lateral > 3.4) continue;                // 不同车道
     /* 横穿 / 对向的车不当「前车」：它们在路口里挡住去路是暂时的，
        按前车减速会让两个方向的队列互相刹死（实测会在路口永久锁死）。
        只有同向行驶（车头夹角 < 60°）的才算前车。 */
@@ -2445,37 +2431,19 @@ function forwardGap(v) {
 
 /* ---------------- 路口「不堵箱」 ---------------- */
 
-/**
- * 出口车道头段是不是已经堵住了（含路障车 / 停摆残骸）。
- * 判据：把出口车道起点 40 m 内的车投到这条车道上，只要有一辆落在
- * t <= (v.len + 6) / length（也就是「我开进去就会顶到它」的位置）且
- * |speed| < 2，或者它本身是路障 / 停放残骸，就算堵住。
- * 零分配：只读 G.vehicles，不建数组。
- */
-function exitOccupied(v, exitLane, reachT) {
-  const L = exitLane;
-  const dx = L.bx - L.ax, dz = L.bz - L.az;
-  const l2 = dx * dx + dz * dz || 1;
-  const len = L.length || 1;
+/** 检查出口第一段车道是否有停住的车；弯路按实际折线投影。 */
+function exitOccupied(v, lane) {
+  const length = v.len + 6;
   for (const o of G.vehicles) {
     if (o === v || o.destroyed) continue;
-    /* 别的楼层的车不挡我的出口（桥 / 高架上下重叠时否则会误判堵死） */
-    if (Math.abs((o.y ?? 0) - (v.y ?? 0)) > 2.2) continue;
-    /* 只在出口车道起始段附近找：先把整条车道包进一个 40 m 的粗筛 */
-    const ddx = o.x - L.ax, ddz = o.z - L.az;
-    if (ddx * ddx + ddz * ddz > 1600) continue;
-    let t = (ddx * dx + ddz * dz) / l2;
-    if (t > reachT) continue;
-    /* 横向：不在自己这条车道上的车不算（对向 / 横穿的车不挡我的出口） */
-    const off = Math.abs(-ddx * dz + ddz * dx) / Math.sqrt(l2);
-    if (off > 3.4) continue;
-    if (o.roadblock || o.parked) return true;       // 路障 / 停放残骸
-    /* 正在等出口的车不算「堵死」：否则「A 等 B、B 等 C」会级联成整个路网锁死
-       （实测：15 辆车被扣住、最长 58 s、均速 7.9 → 5.2）。 */
-    if (o.boxBlocked) continue;
-    if (Math.abs(o.speed ?? 0) < 0.8) return true;
+    if (!o.roadblock && !o.parked && (o.boxBlocked || Math.abs(o.speed) >= 0.8)) continue;
+    const dx = o.x - lane.ax, dz = o.z - lane.az;
+    if (dx * dx + dz * dz > 24 ** 2) continue;
+    const point = G.roadnet.laneProject(lane, o.x, o.z);
+    const along = point.t * lane.length;
+    if (along < 0 || along > length || Math.abs(point.off) > 3.4) continue;
+    if (Math.abs(o.y - surfaceHeightAt(point.x, point.z)) <= 2.2) return true;
   }
-  void len;
   return false;
 }
 
@@ -2544,11 +2512,11 @@ function laneBlocked(lane) {
   const n = Math.max(2, Math.ceil(lane.length / 4));
   const pts = lane.pts;
   const cum = lane.cum;
+  let k = 1;
   for (let i = 0; i <= n; i++) {
     let x, z;
     if (pts && cum) {
       const s = (i / n) * lane.length;
-      let k = 1;
       while (k < cum.length - 1 && cum[k] < s) k++;
       const segLen = cum[k] - cum[k - 1] || 1;
       const t = clamp((s - cum[k - 1]) / segLen, 0, 1);
@@ -2569,16 +2537,26 @@ function laneBlocked(lane) {
   return lane._blk;
 }
 
-function nextLaneOptions(net, cur, allowFallback) {
-  const out = [];
-  for (const o of net.laneNext[cur.id] || []) {
-    const target = o.isLink ? o.next : o;
+function bestNextLane(net, cur, allowFallback) {
+  let best = null, bestScore = -Infinity;
+  const options = net.laneNext[cur.id];
+  if (!options) return null;
+  for (const option of options) {
+    const target = option.isLink ? option.next : option;
     if (!target || target.isLink) continue;
-    if (!allowFallback && (o.noTraffic || target.spur)) continue;
+    if (!allowFallback && option.noTraffic) continue;
     if (target.spur || laneBlocked(target)) continue;   // 死胡同 / 压进楼里的路：交通车不去
-    out.push({ lane: target, straight: Math.cos(angleDiff(target.angle, cur.angle)) });
+    const straight = Math.cos(angleDiff(target.angle, cur.endAngle ?? cur.angle));
+    const score = straight * 1.6 + rng() * 1.1;
+    if (score > bestScore) { bestScore = score; best = target; }
   }
-  return out;
+  return best;
+}
+
+function reverseLane(net, lane) {
+  if (lane.reverseId === null) return null;
+  if (lane.reverseId !== undefined) return net.lanes[lane.reverseId];
+  return net.lanes.find((other) => other.seg === lane.seg && other.dir !== lane.dir);
 }
 
 /**
@@ -2590,49 +2568,33 @@ function nextLaneOptions(net, cur, allowFallback) {
 function planTrip(v, net) {
   const from = v.lane;
   if (!from) { v.trip = null; return; }
-  const endDeg = (net.nodes[from.to] || {}).deg || 0;
+  const endDeg = net.nodes[from.to]?.deg || 0;
   if (endDeg <= 1) {
     /* 已经开进死胡同（生成在这条路上 / 被撞进来）：只能掉头出去。
        掉头走的是 roadnet 给的那条掉头连接段（半径 2.5 m 的半圆），
        而且必须龟速 —— 这是唯一允许走掉头弧的情形。 */
-    const uLink = (net.laneNext[from.id] || []).find((l) => l.isLink && l.uTurn);
-    const uLane = uLink ? uLink.next
-      : net.lanes.find((l) => l.seg === from.seg && l.dir !== from.dir);
+    const uLink = net.laneNext[from.id]?.find((l) => l.isLink && l.uTurn);
+    const uLane = uLink ? uLink.next : reverseLane(net, from);
     v.trip = uLane ? { route: [uLane], idx: 0 } : null;
     return;
   }
   const want = 3 + Math.floor(rng() * 4);       // 3..6 段
-  const route = [];
+  let route;
   let cur = from;
   for (let k = 0; k < want; k++) {
-    const options = nextLaneOptions(net, cur, false);
-    if (!options.length) break;
     // 偏好直行（cos 越大越可能），再加一点随机
-    let best = null, bestScore = -Infinity;
-    for (const o of options) {
-      const score = o.straight * 1.6 + rng() * 1.1;
-      if (score > bestScore) { bestScore = score; best = o.lane; }
-    }
+    const best = bestNextLane(net, cur, false);
     if (!best) break;
-    route.push(best);
+    (route ??= []).push(best);
     cur = best;
   }
   /* 一段都排不出来（例如整条路口都只通向死胡同）：退到「随便能开出去的那条」。
      单段行程是合法的 —— 最后一步允许是掉头，总比原地滑出车道强。 */
-  if (!route.length) {
-    const any = nextLaneOptions(net, from, true);
-    let best = null, bestScore = -Infinity;
-    for (const o of any) {
-      const score = o.straight * 1.6 + rng() * 1.1;
-      if (score > bestScore) { bestScore = score; best = o.lane; }
-    }
-    if (best) route.push(best);
-    else {
-      const uLane = net.lanes.find((l) => l.seg === from.seg && l.dir !== from.dir);
-      if (uLane) route.push(uLane);
-    }
+  if (!route) {
+    const next = bestNextLane(net, from, true) || reverseLane(net, from);
+    if (next) route = [next];
   }
-  v.trip = route.length ? { route, idx: 0 } : null;
+  v.trip = route ? { route, idx: 0 } : null;
 }
 
 /**
@@ -2641,9 +2603,23 @@ function planTrip(v, net) {
  */
 function advanceTrip(v, net) {
   if (!v.lane) return adoptLane(v, net) ? v.lane : null;
+  if (v.lane.isLink && v.lane.next) {
+    // 急弯会再次经过入口附近，驶到出口横截面后才切换车道。
+    const next = v.lane.next;
+    const dx = v.x - next.ax, dz = v.z - next.az;
+    const distance2 = dx * dx + dz * dz;
+    if (distance2 > (v.lane.length + 5) ** 2) return adoptLane(v, net, true) ? v.lane : null;
+    if (distance2 > 2.5 ** 2) return v.lane;
+    const alongExit = dx * Math.cos(next.angle) + dz * Math.sin(next.angle);
+    if (alongExit < -0.10) return v.lane;
+    if (v.trip?.route[v.trip.idx] === next) v.trip.idx++;
+    v.lane = next;
+    return next;
+  }
   const proj = net.laneProject(v.lane, v.x, v.z);
   const p = proj.t;
   const off = Math.abs(proj.off);
+  if (v.boxBlocked && !v.lane.isLink && p >= 0 && p < 1 && off < 3.5) return v.lane;
   /* 死胡同车道的尽头只有一条掉头弧：车会顶着弯道口排队，永远吃不满到 98%
      （实测卡在 p≈0.87、还开始倒车）。这类车道在 80% 就交棒，把最后 20%
      留给掉头弧本身 —— 早点进弧，车才不会在尽头反复起步/倒车。 */
@@ -2653,10 +2629,9 @@ function advanceTrip(v, net) {
      或（被撞 / 堵车推到）退到起点之前 —— 两种情况都说明车已经不在自己的
      车道上，必须重新接管，否则它会一直照着一条过期的中线开车。 */
   if (p < -0.02 || p > endAt) {
-    /* 让车真的开到车道尽头才换：降频的远处车一步能跨好几米，
-       光看投影参数会提前把车「传送」到下一段上，误差会一段段累积。
-       （只在「冲过出口」时这样卡；被撞到起点之前要允许它重投。） */
-    if (p > 0.98 && p <= 1.1 && distToPoint(v.x, v.z, v.lane.bx, v.lane.bz) > 2.0) return v.lane;
+    /* 在本车道内等到真正到达出口才切段。若车在路口被横向挤出车道，
+       允许重新找路，避免继续朝已在侧后方的旧出口开。 */
+    if (p > 0.98 && p <= 1.1 && off <= 3.5 && distToPoint(v.x, v.z, v.lane.bx, v.lane.bz) > 2.0) return v.lane;
     /* 死胡同车道的唯一出路就是尽头那条掉头弧：这里不设「必须开到端点 2.5 m
        内」的护栏 —— 那个护栏是防「连接段↔出口车道」空转的，而掉头弧的起点
        就是本条车道的终点，车本来就该沿这条车道一直开到那里。设了护栏车会
@@ -2664,13 +2639,6 @@ function advanceTrip(v, net) {
     if (v.lane.spur) {
       const uLink = (net.laneNext[v.lane.id] || []).find((l) => l.isLink && l.uTurn);
       if (uLink) { v.lane = uLink; v.trip = { route: [uLink.next], idx: 0 }; return uLink; }
-    }
-    if (v.lane.isLink && v.lane.next) {
-      /* 连接段的末点就是出口车道的起点，走完就接上。 */
-      const nxt = v.lane.next;
-      if (v.trip && v.trip.idx < v.trip.route.length && v.trip.route[v.trip.idx] === nxt) v.trip.idx++;
-      v.lane = nxt;
-      return nxt;
     }
     if (!v.trip || v.trip.idx >= v.trip.route.length) planTrip(v, net);
     const nextLane = v.trip && v.trip.idx < v.trip.route.length ? v.trip.route[v.trip.idx] : null;
@@ -2684,6 +2652,7 @@ function advanceTrip(v, net) {
            一步不挪却把投影参数累加出几十米（实测 off 到 -35 m）。 */
         v.trip.route[v.trip.idx] = link.next;
         v.lane = link;
+        v.turnProgress = 0;
         return link;
       }
       /* 直行：两条车道首尾重合，横向偏差应当接近 0。偏了说明车还没走到
@@ -2771,14 +2740,9 @@ function aimAhead(cur, along, look, a, b) {
   return _aim;
 }
 
-/**
- * 圆弧连接段能稳住的速度：v ≤ R × ω_max。
- * ω_max 取 spec.turn 的 55%（不是 75%）：物理侧的转向是 damp 到目标值的，
- * 留 25% 余量时车会切进弯内 2 m 以上（实测救护车出弯时 off=2.25 m）。
- * 掉头半径只有 2.5 m，再压到 3.0 m/s —— 断头路掉头本来就该是龟速。
- */
+/** 连接段限速以半径和有效转向速度为准，为转向响应和侧滑留出余量。 */
 function arcSpeed(spec, r, uTurn) {
-  const v = r * spec.turn * 0.55;
+  const v = r * spec.turn * 0.40;
   return uTurn ? Math.min(v, 3.0) : Math.max(2.4, v);
 }
 
@@ -2800,7 +2764,7 @@ function aiControl(v, dt, ctx) {
 
   /* 警车追捕：玩家脱离视线一段时间后失去目标，转为巡游 */
   if (v.isPolice && G.wanted > 0) {
-    const p = ctx.player || G.player;
+    const p = ctx?.player || G.player;
     const lost = (G.escapeProgress || 0) > 1.6;
     if (p && !lost) {
       chaseControl(v, p);
@@ -2849,8 +2813,11 @@ function aiControl(v, dt, ctx) {
   const proj = net.laneProject(lane, v.x, v.z);
   const laneLen = lane.length || 1;
   const ux = proj.ux, uz = proj.uz;                   // 所在小段的行进方向
-  const along = clamp(proj.t * laneLen, 0, laneLen);  // 沿线已走的距离
-  const headDiff = angleDiff(Math.atan2(uz, ux), v.angle);
+  const along = lane.isLink ? Math.max(v.turnProgress || 0, clamp(proj.t * laneLen, 0, laneLen))
+    : clamp(proj.t * laneLen, 0, laneLen);
+  v.turnProgress = lane.isLink ? along : 0;
+  const heading = Math.atan2(uz, ux);
+  const headDiff = angleDiff(heading, v.angle);
 
   /* ---- 转向：前视点 + 横向纠偏 ----
      前视点沿「当前车道 → 路口连接段 → 出口车道」的折线取，而且不越过
@@ -2889,7 +2856,7 @@ function aiControl(v, dt, ctx) {
      航向项），并把航向混合权重压低 —— 大偏差时让「指回车道的方位角」说了算。 */
   const aimAngle = Math.atan2(aimZ - v.z, aimX - v.x);
   const headingMix = lane.isLink ? 0 : clamp(Math.abs(proj.off) / 6, 0, 0.5);
-  const want = aimAngle + angleDiff(Math.atan2(uz, ux), aimAngle) * headingMix;
+  const want = aimAngle + angleDiff(heading, aimAngle) * headingMix;
   const diff = angleDiff(want, v.angle);
   const crossTrack = Math.abs(proj.off) < 0.15 ? 0 : proj.off;
   const correction = clamp(-crossTrack * 0.16, -0.6, 0.6);
@@ -2908,12 +2875,11 @@ function aiControl(v, dt, ctx) {
   /* ---- 路口：红灯停，转弯限速 ---- */
   // 连接段在路口里，路口的停止线已经开过了，不再看灯
   const endNode = lane.isLink ? null : net.nodes[lane.to];
+  const stopGap = remain - v.len * 0.5 - (endNode?.deg >= 3 ? LANE_OFFSET + 1.5 : 1.2);
   /* 到红灯停止线还剩多少米（Infinity = 前方没有红灯，不受限制）。
      下面「蠕行回正」要用它：红灯前 6 m 内绝不许蠕行进路口。 */
   let redStopGap = Infinity;
   if (endNode && endNode.deg >= 3 && !net.isGreen(endNode, lane.seg.axis, G.time)) {
-    // 车道已经缩到路口边线，停止线就是车道尽头，再留出车身半长
-    const stopGap = remain - 1.2 - v.len * 0.5;
     redStopGap = stopGap;
     /* 已经越过停止线就不要再刹了 —— 车头已经在路口里，停下来会挡住
        横向车流，也会把「车停路口中央」的样子做出来。让它先过去。 */
@@ -2922,50 +2888,29 @@ function aiControl(v, dt, ctx) {
       target = Math.min(target, allow);
     }
   }
-  /* ---- 路口「不堵箱」：出不去就别进去 ----
-     绿灯（或无信号）不等于可以开进路口：如果出口车道头段已经堵死，
-     开进去只会横在路口里挡住横向车流，然后被挤到 laneT<0（实测最大 2.49 m）。
-     所以接近停止线（remain < 16）时检查出口占用；堵住就按红灯同一套
-     stopGap 公式把车停在停止线后，并且禁止蠕行回正。
-     已经在连接段里的车（已经进场）一律继续走完，不回收、不倒车。 */
+  // 路口留出横向来车的空间，出口有车停着时继续等在进口道。
   let boxBlocked = false;
-  if (!lane.isLink && nextLane && remain < 16) {
-    /* 每 0.3 s 才重算一次：这一步是 O(附近车辆)，不逐帧跑 */
-    if (!(G.time < (v.boxCheckAt || 0))) {
-      v.boxCheckAt = G.time + 0.3;
-      const exitLane = nextLane;
-      const reachT = (v.len + 6) / (exitLane.length || 1);
-      v.boxBlocked = exitOccupied(v, exitLane, reachT);
+  if (!lane.isLink && nextLane && remain < 22) {
+    if (v.boxExit !== nextLane || G.time >= v.boxCheckAt) {
+      v.boxExit = nextLane;
+      v.boxCheckAt = G.time + 0.25;
+      v.boxBlocked = exitOccupied(v, nextLane);
     }
     boxBlocked = !!v.boxBlocked;
+    if (boxBlocked) target = Math.min(target, Math.sqrt(2 * v.spec.brake * 0.6 * Math.max(0, stopGap)));
   } else {
+    v.boxExit = null;
     v.boxBlocked = false;
   }
-  /* 等待上限：一直被堵住也不能永远不进 —— 真实司机堵急了会慢慢往里蹭。
-     超过 6 s 就放行，否则「A 等 B、B 等 C」会把整个路网锁死
-     （实测无上限时 15 辆车被扣、最长 58 s、均速 7.9 → 5.2）。 */
-  if (boxBlocked && !(v.boxWait > 2)) {
-    v.boxWait = (v.boxWait || 0) + dt;
-    const stopGap = remain - 1.2 - v.len * 0.5;
-    if (stopGap > -1.0) {
-      const allow = Math.sqrt(2 * v.spec.brake * 0.6 * Math.max(0, stopGap));
-      target = Math.min(target, allow);
-    }
-  } else if (!boxBlocked) {
-    v.boxWait = 0;
-  }
 
-  if (nextLane) {
-    const turn = Math.abs(angleDiff(nextLane.angle, lane.angle));
-    if (turn > 0.15) {
-      /* 转弯：连接段是圆弧，弯心速度由半径定 —— v ≤ R × ω_max。
-         半径：90° 弯 3.5 m，掉头 2.5 m（见 roadnet 的 JUNCTION_CUT）。
-         提前一个「按 spec.brake 刹得住」的距离开始降速：v² = vc² + 2·a·d。 */
-      const cornerR = turn > 2.5 ? 2.5 : 3.5;
-      const cornerSpeed = arcSpeed(v.spec, cornerR, turn > 2.5);
-      const allow = Math.sqrt(cornerSpeed * cornerSpeed + 2 * v.spec.brake * 0.55 * Math.max(0.5, remain));
-      target = Math.min(target, allow);
-    }
+  const turn = nextLane ? Math.abs(angleDiff(nextLane.angle, lane.endAngle ?? heading)) : 0;
+  if (link && Number.isFinite(link.radius)) {
+    const cornerSpeed = arcSpeed(v.spec, link.radius, link.uTurn);
+    const allow = Math.sqrt(cornerSpeed * cornerSpeed + 2 * v.spec.brake * 0.55 * Math.max(0.5, remain));
+    target = Math.min(target, allow);
+  } else if (!lane.isLink && turn > 0.15) {
+    const cornerSpeed = arcSpeed(v.spec, turn > 2.5 ? 2.5 : 3.5, turn > 2.5);
+    target = Math.min(target, Math.sqrt(cornerSpeed * cornerSpeed + v.spec.brake * 1.1 * Math.max(0.5, remain)));
   }
   if (Math.abs(headDiff) > 0.9) target = Math.min(target, 6);   // 车头还没对准：慢点
   /* 路口连接段是圆弧：能稳住的速度由半径决定。
@@ -2983,7 +2928,7 @@ function aiControl(v, dt, ctx) {
          （实测在直线段上绕到 4.7 m 外），全速更新才能收敛回来。 */
   v.hot = lane.isLink
     || Math.abs(proj.off) > 1.0
-    || (!!nextLane && Math.abs(angleDiff(nextLane.angle, lane.angle)) > 0.3 && remain < 30);
+    || (turn > 0.3 && remain < 30);
 
   /* ---- 前车避让 ---- */
   const gap = forwardGap(v);
@@ -3064,7 +3009,7 @@ function aiControl(v, dt, ctx) {
     v.throttle = revNow > UNSTICK_REV_SPEED ? 0 : -0.55;
     v.brake = revNow > UNSTICK_REV_SPEED + 0.6 ? 0.5 : 0;
     // 目标：沿车道往回走（航向 = 车道方向 + π），倒车时转向取反
-    const backWant = normAngle(Math.atan2(uz, ux) + Math.PI);
+    const backWant = normAngle(heading + Math.PI);
     const backDiff = angleDiff(backWant, v.angle);
     const backCross = Math.abs(proj.off) < 0.15 ? 0 : proj.off;
     v.steer = clamp(-backDiff * 1.8 + clamp(-backCross * 0.09, -0.35, 0.35), -1, 1);
@@ -3207,44 +3152,38 @@ export function spawnTraffic(count = 10) {
 
   const p = G.player;
 
-  /* 只在玩家附近的车道上生成，否则生成的车玩家看不到，还会被立刻回收。
-     死胡同车道不生成：那种车道尽头只能掉头（半径 2.5 m，车长 4.4 m 转不过来）。 */
-  const NEAR = 280;
-  const near = [];
-  for (const lane of net.lanes) {
+  // Use the geometry near the player, including the near end of a long lane.
+  // Keep newly spawned traffic inside the radius used by despawnFarVehicles.
+  const near = trafficLanes;
+  const local = p ? net.lanesWithin(p.x, p.z, TRAFFIC_SPAWN_RADIUS, near) : net.lanes;
+  let eligible = 0;
+  for (const lane of local) {
     if (lane.spur || laneBlocked(lane)) continue;
-    if (!p) { near.push(lane); continue; }
-    const mx = (lane.ax + lane.bx) * 0.5, mz = (lane.az + lane.bz) * 0.5;
-    if (Math.hypot(mx - p.x, mz - p.z) < NEAR) near.push(lane);
+    near[eligible++] = lane;
   }
-  if (!near.length) {
-    // 真实建筑足迹很密，AABB 碰撞盒偶尔会压到路缘，laneBlocked 把附近
-    // 所有车道都判死。这里退一步：先放宽碰撞过滤，再不行就全局取车道；
-    // 车生成后由 resolveVehicleWalls 推出来，总比一辆车都没有强。
-    for (const lane of net.lanes) {
-      if (lane.spur) continue;
-      if (!p) { near.push(lane); continue; }
-      const mx = (lane.ax + lane.bx) * 0.5, mz = (lane.az + lane.bz) * 0.5;
-      if (Math.hypot(mx - p.x, mz - p.z) < NEAR * 2) near.push(lane);
-    }
-  }
-  if (!near.length) {
-    for (const lane of net.lanes) if (!lane.spur) near.push(lane);
-  }
-  if (!near.length) return;
+  near.length = eligible;
+  if (!eligible) return;
 
   let spawned = 0;
   const maxTry = room * 12;
   for (let attempt = 0; attempt < maxTry && spawned < room; attempt++) {
     const lane = near[randInt(rng, 0, near.length - 1)];
-    // 车道两端各留出 12 m，免得一生成就在路口里
-    const t = randRange(rng, 0.15, 0.85);
-    const s = lane.length * t;
+    let lo = lane.length * 0.15, hi = lane.length * 0.85;
+    if (p) {
+      const center = clamp(net.laneProject(lane, p.x, p.z).t * lane.length, lo, hi);
+      lo = Math.max(lo, center - 60);
+      hi = Math.min(hi, center + 60);
+    }
+    const s = randRange(rng, lo, hi);
+    const t = s / lane.length;
     const aim = lanePointAt(lane, s);
     const x = aim.x, z = aim.z;
     const ahead = lanePointAt(lane, Math.min(lane.length, s + 2));
     const angle = Math.atan2(ahead.z - z, ahead.x - x);
-    if (p && Math.hypot(x - p.x, z - p.z) < 12) continue;   // 别生在玩家脸上
+    if (p) {
+      const d2 = (x - p.x) ** 2 + (z - p.z) ** 2;
+      if (d2 < 12 ** 2 || d2 > TRAFFIC_SPAWN_RADIUS ** 2) continue;
+    }
     // 别叠在别的车上
     let crowded = false;
     for (const o of G.vehicles) {
@@ -3291,6 +3230,19 @@ function resolveVehicleWalls(v) {
   }
 }
 
+function settleVehicleCollision(v) {
+  let dy = 0;
+  if (G.map) {
+    const restY = groundRestY(v), oldY = v.y;
+    v.y = clamp(oldY, restY - 0.03, restY + 0.03);
+    dy = v.y - oldY;
+  }
+  if (v.mesh) {
+    const p = v.mesh.position;
+    p.set(v.x, p.y + dy, v.z);
+  }
+}
+
 /**
  * 车与车的碰撞：OBB vs OBB，按质量分配位移与动量。
  * 每帧由主循环调用一次。
@@ -3323,12 +3275,9 @@ export function resolveVehicleCollisions() {
       b.z -= h.nz * h.depth * wb;
       resolveVehicleWalls(a);
       resolveVehicleWalls(b);
-      // 车被顶开：高度立刻跟着新位置接地，别等下一帧才落
-      if (G.map) {
-        const ra = groundRestY(a), rb = groundRestY(b);
-        a.y = clamp(a.y, ra - 0.03, ra + 0.03);
-        b.y = clamp(b.y, rb - 0.03, rb + 0.03);
-      }
+      // 车被顶开后，物理和网格都跟到新位置，保留原来的车身抖动。
+      settleVehicleCollision(a);
+      settleVehicleCollision(b);
 
       // 沿法线的相对速度（B 指向 A）
       const rel = (a.vx - b.vx) * h.nx + (a.vz - b.vz) * h.nz;
@@ -3357,7 +3306,8 @@ export function resolveVehicleCollisions() {
           a.crashCd = b.crashCd = 0.3;
           sfx('crash', { volume: clamp(impact / 14, 0.25, 1) });
           emitSparks((a.x + b.x) / 2, ((a.y ?? 0) + (b.y ?? 0)) * 0.5 + 0.85, (a.z + b.z) / 2, h.nx, h.nz, impact);
-          for (const x of [a, b]) if (x.hp <= 0 && !x.destroyed) detonateVehicle(x);
+          if (a.hp <= 0 && !a.destroyed) detonateVehicle(a);
+          if (b.hp <= 0 && !b.destroyed) detonateVehicle(b);
         }
       }
     }
@@ -3372,7 +3322,7 @@ export function despawnFarVehicles() {
     if (!p) continue;
     // 任务/副业的目标车不回收，否则任务会卡死
     if (v.isFleeing || v.isTailing || v.isTarget || v.isCriminal || v.escort) continue;
-    const far = Math.hypot(v.x - p.x, v.z - p.z) > 165;
+    const far = (v.x - p.x) ** 2 + (v.z - p.z) ** 2 > TRAFFIC_DESPAWN_RADIUS ** 2;
     if (!far) continue;
     if (v.driver === 'ai') { removeVehicle(v); continue; }
     /* 停放车被别车撞开后 parked 标记会被 resolveVehicleCollisions 清掉，

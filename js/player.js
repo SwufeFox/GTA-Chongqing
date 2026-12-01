@@ -4,10 +4,11 @@
 
 import * as THREE from '../vendor/three.module.js';
 import { G, resolveCollisions, worldToCell, isDrivable, terrainHeightAt, surfaceHeightAt, slopeAt } from './state.js';
-import { clamp, damp, dampAngle, normAngle, angleDiff } from './core.js';
+import { clamp, damp, dampAngle } from './core.js';
 import { loftY, roundedBox, mergeGeos } from './shapes.js';
 import { circleVsOBB } from './physics.js';
 import { panicPedsAround } from './npc.js';
+import { createFootGait, poseGroundedFeet, releaseFootContacts, HIP_HEIGHT, THIGH_LENGTH, SHIN_LENGTH } from './world/locomotion.js';
 
 const PLAYER_RADIUS = 0.38;
 /** 可攀爬的最大坡度（rise/run）：tan(50°) ≈ 1.19，再陡就走不上去 */
@@ -17,6 +18,9 @@ const RUN_SPEED = 8.0;
 const AIM_SPEED_MUL = 0.62;
 const _camFwd = new THREE.Vector3();
 const _camRight = new THREE.Vector3();
+const _aimNdc = new THREE.Vector2();
+const _aimRay = new THREE.Raycaster();
+const _riderHeading = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI * 0.5);
 
 /** 武器定义 */
 export const WEAPONS = {
@@ -56,7 +60,7 @@ export function startRoll(p, dx, dz) {
   const nz = len > 1e-6 ? dz / len : Math.cos(p.angle || 0);
   p.roll = { t: 0, dur: ROLL_DURATION, dirX: nx, dirZ: nz };
   p.rollCd = ROLL_COOLDOWN;
-  p.angle = Math.atan2(nx, nz);
+  p.angle = p.aimAngle = Math.atan2(nx, nz);
   return true;
 }
 
@@ -78,6 +82,11 @@ export function stepRoll(p, dt) {
 
 export function createPlayer() {
   const group = new THREE.Group();
+  const rig = new THREE.Group();
+  const upper = new THREE.Group();
+  upper.position.y = HIP_HEIGHT;
+  rig.add(upper);
+  group.add(rig);
 
   /* 真实比例：身高 1.8 米。
      髋 0.90 / 胸 1.30 / 肩 1.45 / 头顶 1.78 */
@@ -414,19 +423,20 @@ export function createPlayer() {
 
   /* 静态零件（躯干 / 头 / 脸 / 头发）先合成，之后每段肢体单独 flush，
      否则四肢会把根部的桶一起带走。 */
-  const staticMeshes = flush(group);
+  const staticMeshes = flush(upper);
+  for (const mesh of staticMeshes) mesh.position.y = -HIP_HEIGHT;
   const staticMesh = (mat) => staticMeshes.find((m) => m.material === mat);
 
   /* --- 腿：髋 / 膝两段，各自同材质合并 --- */
   const legs = [];
   for (const side of [-1, 1]) {
     const leg = new THREE.Group();
-    leg.position.set(side * 0.088, 0.9, 0);
-    group.add(leg);
+    leg.position.set(side * 0.088, HIP_HEIGHT, 0);
+    rig.add(leg);
 
     /* 髋部 + 大腿 + 侧袋/大腿枪套 */
     put(mPants, new THREE.SphereGeometry(0.082, 10, 8), { sy: 1.05, sz: 0.95 });
-    put(mPants, new THREE.CylinderGeometry(0.082, 0.070, 0.40, 12), { y: -0.20 });
+    put(mPants, new THREE.CylinderGeometry(0.082, 0.070, THIGH_LENGTH, 12), { y: -THIGH_LENGTH * 0.5 });
     put(mTrim, roundedBox(0.026, 0.14, 0.11, 0.008, 2), { x: side * 0.076, y: -0.20, z: 0 });
     if (side > 0) {
       put(mLeather, new THREE.CylinderGeometry(0.079, 0.076, 0.035, 12), { y: -0.18 });
@@ -435,38 +445,41 @@ export function createPlayer() {
     flush(leg);
 
     const knee = new THREE.Group();
-    knee.position.y = -0.40;
+    knee.position.y = -THIGH_LENGTH;
     leg.add(knee);
 
     /* 膝球 + 小腿 + 护膝 + 脚踝 */
     put(mPants, new THREE.SphereGeometry(0.068, 10, 8));
-    put(mPants, new THREE.CylinderGeometry(0.068, 0.052, 0.36, 12), { y: -0.18 });
+    put(mPants, new THREE.CylinderGeometry(0.068, 0.052, SHIN_LENGTH, 12), { y: -SHIN_LENGTH * 0.5 });
     put(mLeather, roundedBox(0.095, 0.095, 0.038, 0.016, 2), { y: -0.01, z: 0.062 });
     flush(knee);
 
-    /* 机能战靴 + 踝部护带 + 橡胶大底 + 青色鞋跟反光点 */
-    put(mShoe, roundedBox(0.142, 0.125, 0.16, 0.032, 2), { y: -0.35, z: 0.008 });
-    put(mLeather, new THREE.BoxGeometry(0.148, 0.030, 0.168), { y: -0.312, z: 0.010 });
-    put(mStripe, new THREE.BoxGeometry(0.056, 0.012, 0.014), { y: -0.312, z: 0.092 });
-    put(mShoe, roundedBox(0.152, 0.095, 0.285, 0.038, 3), { y: -0.432, z: 0.052 });
-    put(mLeather, roundedBox(0.158, 0.032, 0.294, 0.012, 2), { y: -0.470, z: 0.052 });
-    put(mStripe, roundedBox(0.158, 0.010, 0.04, 0.003, 1), { y: -0.455, z: -0.088 });
-    /* 鞋底纹路 + 后跟块：抬脚时能看到鞋底的层次 */
-    put(mShoe, new THREE.BoxGeometry(0.150, 0.012, 0.062), { y: -0.488, z: 0.132 });
-    put(mShoe, new THREE.BoxGeometry(0.150, 0.012, 0.052), { y: -0.488, z: 0.024 });
-    put(mShoe, new THREE.BoxGeometry(0.124, 0.020, 0.064), { y: -0.492, z: -0.062 });
-    flush(knee);
+    /* 靴子绕独立踝关节转动，坡面上脚掌能跟随地面。 */
+    const ankle = new THREE.Group();
+    ankle.position.y = -SHIN_LENGTH;
+    knee.add(ankle);
+    put(mShoe, roundedBox(0.142, 0.125, 0.16, 0.032, 2), { y: 0.010, z: 0.008 });
+    put(mLeather, new THREE.BoxGeometry(0.148, 0.030, 0.168), { y: 0.048, z: 0.010 });
+    put(mStripe, new THREE.BoxGeometry(0.056, 0.012, 0.014), { y: 0.048, z: 0.092 });
+    put(mShoe, roundedBox(0.152, 0.095, 0.285, 0.038, 3), { y: -0.072, z: 0.052 });
+    put(mLeather, roundedBox(0.158, 0.032, 0.294, 0.012, 2), { y: -0.110, z: 0.052 });
+    put(mStripe, roundedBox(0.158, 0.010, 0.04, 0.003, 1), { y: -0.095, z: -0.088 });
+    put(mShoe, new THREE.BoxGeometry(0.150, 0.012, 0.062), { y: -0.128, z: 0.132 });
+    put(mShoe, new THREE.BoxGeometry(0.150, 0.012, 0.052), { y: -0.128, z: 0.024 });
+    put(mShoe, new THREE.BoxGeometry(0.124, 0.020, 0.064), { y: -0.132, z: -0.062 });
+    flush(ankle);
 
     legs.push(leg);
     leg.userData.knee = knee;
+    leg.userData.ankle = ankle;
   }
 
   /* --- 手臂：肩 / 肘两段；手是压扁的楔形 + 拇指 --- */
   const arms = [];
   for (const side of [-1, 1]) {
     const arm = new THREE.Group();
-    arm.position.set(side * 0.218, 1.40, 0);
-    group.add(arm);
+    arm.position.set(side * 0.218, 1.40 - HIP_HEIGHT, 0);
+    upper.add(arm);
 
     /* 肩球压扁一点藏进斜肩里，肩线交给躯干；上臂加粗到从正面能看见 */
     put(mJacket, new THREE.SphereGeometry(0.072, 10, 8), { y: -0.020, sy: 0.75 });
@@ -658,6 +671,9 @@ export function createPlayer() {
 
   const p = {
     obj: group,
+    rig, upper, footGait: createFootGait(),
+    renderJoints: [rig, upper, ...legs.flatMap((leg) => [leg, leg.userData.knee, leg.userData.ankle]),
+      ...arms.flatMap((arm) => [arm, arm.userData.elbow])],
     torso: staticMesh(mJacket), head: staticMesh(mSkin),
     hair: staticMesh(mHair), hairBack: staticMesh(mHair),
     arms, legs, gun,
@@ -679,13 +695,11 @@ export function createPlayer() {
     weapon: 'fists',
     fireCooldown: 0,
     hurtCooldown: 0,
-    walkPhase: 0,
     health: 100,
     armor: 0,
     alive: true,
     recoil: 0,
     punchTimer: 0,
-    stepDist: 0,        // 步行累计距离：跨过 0.42 米放一次脚步
     lastDamageAt: -99,
     roll: null,         // { t, dur, dirX, dirZ }：翻滚进行中
     rollCd: 0,
@@ -701,22 +715,38 @@ export function placePlayer(p, x, z) {
   p.x = x; p.z = z; p.vx = 0; p.vz = 0; p.vy = 0;
   p.y = surfaceHeightAt(x, z);
   p.grounded = true;
+  p.aimAngle = p.angle;
+  p.speed = 0;
   p.obj.position.set(x, p.y, z);
+  p.obj.rotation.set(0, p.angle, 0, 'YXZ');
+  releaseFootContacts(p.footGait);
+  p.footGait.blend = 0;
+  p.footGait.run = 0;
+  p.footGait.rootOffset = 0;
+  p.rig.position.set(0, 0, 0);
+  p.rig.rotation.set(0, 0, 0);
+  p.upper.rotation.set(0, 0, 0);
+  p.landSquash = 0;
+  p.jumpBuffer = 0;
+  p.coyoteTimer = 0;
+  for (const leg of p.legs) {
+    leg.rotation.set(0, 0, 0);
+    leg.userData.knee.rotation.x = 0;
+    leg.userData.ankle.rotation.set(0, 0, 0);
+  }
 }
 
 /** 瞄准射线：从相机屏幕中心出发 */
 function computeAimRay(camera, input, canvas) {
   // 指针锁定时鼠标没有位置概念，准心就是屏幕中心（略偏上对应 #crosshair top:47%）
   const locked = typeof document !== 'undefined' && document.pointerLockElement === canvas;
-  const ndc = locked
-    ? new THREE.Vector2(0, 0.06)
-    : new THREE.Vector2(
-        (input.mouse.x / Math.max(1, canvas.width)) * 2 - 1,
-        -(input.mouse.y / Math.max(1, canvas.height)) * 2 + 1
-      );
-  const ray = new THREE.Raycaster();
-  ray.setFromCamera(ndc, camera);
-  return ray;
+  if (locked) _aimNdc.set(0, 0.06);
+  else _aimNdc.set(
+    (input.mouse.x / Math.max(1, canvas.width)) * 2 - 1,
+    -(input.mouse.y / Math.max(1, canvas.height)) * 2 + 1,
+  );
+  _aimRay.setFromCamera(_aimNdc, camera);
+  return _aimRay;
 }
 
 /** 沿瞄准射线步进求准星落点 3D 坐标（依次检测 NPC / 载具 / 建筑 / 地形） */
@@ -778,6 +808,15 @@ export function regenHealth(p, dt) {
   p.health = Math.min(50, p.health + 4 * dt);
 }
 
+function poseAirborneLeg(leg, thigh, shin, dt) {
+  const { knee, ankle } = leg.userData;
+  leg.rotation.set(damp(leg.rotation.x, thigh, 22, dt),
+    damp(leg.rotation.y, 0, 22, dt), damp(leg.rotation.z, 0, 22, dt));
+  knee.rotation.x = damp(knee.rotation.x, shin, 24, dt);
+  ankle.rotation.set(damp(ankle.rotation.x, -0.22, 22, dt),
+    damp(ankle.rotation.y, 0, 22, dt), damp(ankle.rotation.z, 0, 22, dt));
+}
+
 /**
  * 玩家每帧更新
  * @param p    玩家对象
@@ -807,20 +846,31 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
   // 驾驶中：汽车隐藏模型；摩托车保留骑乘坐姿（极速或 Shift 冲刺时前倾俯伏）
   if (p.inVehicle) {
     p.entering = null;
+    releaseFootContacts(p.footGait);
     const v = p.inVehicle;
     if (v.type === 'moto') {
       p.obj.visible = true;
       p.gun.visible = false;
-      const c = Math.cos(v.angle), s = Math.sin(v.angle);
-      const seatY = (v.y ?? surfaceHeightAt(v.x, v.z)) + 0.34;
       const tuck = v.boosting ? 0.24 : clamp(Math.abs(v.speed) / 38, 0, 1) * 0.11;
-      p.obj.position.set(v.x - c * (0.14 - tuck * 0.16), seatY, v.z - s * (0.14 - tuck * 0.16));
-      p.obj.rotation.order = 'YZX';
-      p.obj.rotation.set(tuck, Math.PI * 0.5 - v.angle, -(v.bodyRoll || 0) * 0.85);
+      // 摩托车的座位跟随车身侧倾和悬挂，骑手的重心以胯部为支点。
+      p.obj.position.set(-0.14 + tuck * 0.16, 0.34, 0);
+      if (v.mesh) {
+        p.obj.position.applyQuaternion(v.mesh.quaternion).add(v.mesh.position);
+        p.obj.quaternion.copy(v.mesh.quaternion).multiply(_riderHeading);
+      } else {
+        const c = Math.cos(v.angle), s = Math.sin(v.angle);
+        p.obj.position.set(v.x + c * p.obj.position.x, (v.y ?? surfaceHeightAt(v.x, v.z)) + 0.34, v.z + s * p.obj.position.x);
+        p.obj.rotation.set(0, Math.PI * 0.5 - v.angle, 0, 'YXZ');
+      }
+      p.rig.position.set(0, 0, 0);
+      p.rig.rotation.set(0, 0, 0);
+      p.upper.rotation.set(0.40 + tuck, 0, 0);
       p.legs[0].rotation.set(-0.78, 0, -0.34);
       p.legs[1].rotation.set(-0.78, 0, 0.34);
       p.legs[0].userData.knee.rotation.x = 1.05;
       p.legs[1].userData.knee.rotation.x = 1.05;
+      p.legs[0].userData.ankle.rotation.set(-0.22, 0, 0.22);
+      p.legs[1].userData.ankle.rotation.set(-0.22, 0, -0.22);
       p.arms[0].rotation.set(-1.08 - tuck * 0.65, 0, 0.18);
       p.arms[1].rotation.set(-1.08 - tuck * 0.65, 0, -0.18);
       p.arms[0].userData.elbow.rotation.x = 0.45 + tuck * 0.7;
@@ -831,8 +881,7 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
     return;
   }
   p.obj.visible = true;
-  p.obj.rotation.order = 'XYZ';
-  p.obj.rotation.z = damp(p.obj.rotation.z, 0, 18, dt);
+  const oldX = p.x, oldZ = p.z;
 
   // 平滑跑向较近一侧车门并上车（0.28 秒过渡动画）
   if (p.entering) {
@@ -851,17 +900,21 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
       p.x = ent.startX + (doorX - ent.startX) * ease;
       p.z = ent.startZ + (doorZ - ent.startZ) * ease;
       p.y = surfaceHeightAt(p.x, p.z);
-      p.angle = Math.atan2(doorX - ent.startX, doorZ - ent.startZ);
-      p.walkPhase += 11 * dt;
-      const sw = Math.sin(p.walkPhase);
-      p.legs[0].rotation.x = -sw * 0.85;
-      p.legs[1].rotation.x = sw * 0.85;
-      p.legs[0].rotation.z = 0;
-      p.legs[1].rotation.z = 0;
-      p.arms[0].rotation.x = sw * 0.65;
-      p.arms[1].rotation.x = -sw * 0.65;
-      p.obj.position.set(p.x, p.y + Math.abs(sw) * 0.05, p.z);
-      p.obj.rotation.y = p.angle;
+      p.angle = dampAngle(p.angle, Math.atan2(doorX - ent.startX, doorZ - ent.startZ), 24, dt);
+      p.aimAngle = p.angle;
+      p.obj.position.set(p.x, p.y, p.z);
+      p.obj.rotation.set(0, p.angle, 0, 'YXZ');
+      p.rig.rotation.x = 0;
+      const reach = clamp((k - 0.48) / 0.52, 0, 1);
+      poseGroundedFeet(p, p.x - oldX, p.z - oldZ, dt, true, reach * 0.12);
+      const sw = Math.cos(p.footGait.phase * Math.PI * 2) * p.footGait.blend;
+      p.upper.rotation.set(0.16 + reach * 0.26, 0, 0);
+      for (let i = 0; i < 2; i++) {
+        const arm = p.arms[i];
+        const nearHand = (i === 0) === (sSign < 0);
+        arm.rotation.x = damp(arm.rotation.x, (i === 0 ? sw : -sw) * 0.58 * (1 - reach) - reach * (nearHand ? 1.2 : 0.55), 24, dt);
+        arm.userData.elbow.rotation.x = damp(arm.userData.elbow.rotation.x, 0.38 + reach * 0.27, 22, dt);
+      }
       if (k >= 1) {
         p.entering = null;
         ctx.onEnterVehicle?.(v);
@@ -895,7 +948,6 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
       rdz = Math.cos(p.angle);
     }
     if (startRoll(p, rdx, rdz)) {
-      p.stepDist = 0;
       p.rollVisual = 0;
       rolling = true;
     }
@@ -1052,6 +1104,7 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
   const wasGrounded = p.grounded;
   const groundY = surfaceHeightAt(p.x, p.z);
   if (!p.grounded || p.y > groundY + 0.14) {
+    p.grounded = false;
     p.vy = (p.vy || 0) - 19.5 * dt;
     p.y += p.vy * dt;
     if (p.y <= groundY) {
@@ -1074,65 +1127,68 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
     p.grounded = true;
   }
 
-  /* 脚步：按「走过的距离」而不是动画相位触发，站定 / 滑行时不会连响 */
-  if (p.grounded && !p.inVehicle && !rolling && p.speed > 0.12) {
-    p.stepDist = (p.stepDist || 0) + p.speed * dt;
-    if (p.stepDist >= 0.42) {
-      p.stepDist -= 0.42;
-      ctx?.audio?.sfx('footstep', { volume: clamp(p.speed / 8, 0.2, 1) });
-    }
-  } else if (p.stepDist) {
-    p.stepDist = 0;
-  }
-
   // 朝向：举枪/持枪停顿维持瞄准，否则朝速度方向平滑转向
-  const ray = computeAimRay(camera, input, canvas);
+  const ray = aiming ? computeAimRay(camera, input, canvas) : null;
   const aimTarget = aiming ? computeCrosshairTarget(ray, 160) : null;
   if (aimTarget) {
     p.aimAngle = Math.atan2(aimTarget.x - p.x, aimTarget.z - p.z);
-  } else if (moving) {
+  } else if (moving && p.speed > 0.05 && !rolling) {
     p.aimAngle = Math.atan2(p.vx, p.vz);
   }
-  p.angle = dampAngle(p.angle, p.aimAngle, aiming ? 20 : 14, dt);
+  if (!rolling) p.angle = dampAngle(p.angle, p.aimAngle, aiming ? 20 : 14, dt);
 
-  // 全身平滑状态机动画（下半身走跑/空中独立于上半身瞄准射击）
-  p.walkPhase += p.speed * dt * 3.6;
-  const gait = Math.min(1, p.speed / RUN_SPEED);
-  const phase = p.walkPhase;
-  const sw = Math.sin(phase);
-
-  const kneeL = p.legs[0].userData.knee;
-  const kneeR = p.legs[1].userData.knee;
-  const elbowL = p.arms[0].userData.elbow;
-  const elbowR = p.arms[1].userData.elbow;
-
-  let legLX = 0, legRX = 0, kneeLX = 0.06, kneeRX = 0.06;
-  if (!p.grounded) {
-    // 滞空屈膝姿态
-    const upK = clamp(p.vy / 6.6, -1, 1);
-    legLX = -0.38 - upK * 0.18;
-    legRX = 0.28 - upK * 0.12;
-    kneeLX = 0.85;
-    kneeRX = 0.42;
-  } else if (gait > 0.05) {
-    const legAmp = aiming ? 0.58 : 0.82;
-    legLX = -sw * legAmp * gait;
-    legRX = sw * legAmp * gait;
-    kneeLX = 0.06 + Math.max(0, Math.sin(phase + 1.1)) * (aiming ? 0.85 : 1.15) * gait;
-    kneeRX = 0.06 + Math.max(0, Math.sin(phase + 1.1 + Math.PI)) * (aiming ? 0.85 : 1.15) * gait;
-  } else if (p.landSquash > 0) {
-    const sq = Math.sin((p.landSquash / 0.18) * Math.PI);
-    legLX = legRX = -0.22 * sq;
-    kneeLX = kneeRX = 0.48 * sq;
+  p.obj.position.set(p.x, p.y, p.z);
+  p.obj.rotation.set(0, p.angle, 0, 'YXZ');
+  const feet = p.footGait;
+  let tuck = 0;
+  if (rolling) {
+    releaseFootContacts(feet);
+    const progress = p.rollVisual;
+    const angle = progress * Math.PI * 2;
+    tuck = Math.sin(progress * Math.PI);
+    p.rig.rotation.x = angle;
+    p.rig.position.set(0, HIP_HEIGHT * (1 - Math.cos(angle)) - tuck * 0.16, -HIP_HEIGHT * Math.sin(angle));
+    poseAirborneLeg(p.legs[0], -1.10 * tuck, 1.65 * tuck, dt);
+    poseAirborneLeg(p.legs[1], -1.30 * tuck, 1.80 * tuck, dt);
+  } else {
+    p.rollVisual = 0;
+    p.rig.rotation.x = 0;
+    p.rig.position.z = 0;
+    if (p.grounded) {
+      const landing = Math.sin((p.landSquash / 0.18) * Math.PI) * 0.13;
+      if (poseGroundedFeet(p, p.x - oldX, p.z - oldZ, dt, sprint, landing + (ads ? 0.04 : 0))) {
+        ctx?.audio?.sfx('footstep', { volume: clamp(p.speed / 8, 0.2, 1) });
+      }
+    } else {
+      releaseFootContacts(feet);
+      p.rig.position.y = damp(p.rig.position.y, 0.04, 18, dt);
+      feet.rootOffset = p.rig.position.y;
+      const rise = clamp(p.vy / 6.6, -1, 1);
+      poseAirborneLeg(p.legs[0], -0.38 - rise * 0.18, 0.85, dt);
+      poseAirborneLeg(p.legs[1], 0.28 - rise * 0.12, 0.42, dt);
+    }
   }
 
+  const gait = feet.blend;
+  const sw = Math.cos(feet.phase * Math.PI * 2);
+  const elbowL = p.arms[0].userData.elbow;
+  const elbowR = p.arms[1].userData.elbow;
+  const forwardLean = p.grounded ? (aiming ? 0.11 : gait * (0.07 + feet.run * 0.13)) : 0.10;
+  p.upper.rotation.x = damp(p.upper.rotation.x, rolling ? tuck * 0.98 : forwardLean, 22, dt);
+  p.upper.rotation.y = damp(p.upper.rotation.y, aiming || rolling ? 0 : sw * gait * 0.17, 16, dt);
+  p.upper.rotation.z = damp(p.upper.rotation.z, aiming || rolling ? 0 : sw * gait * 0.035, 16, dt);
+
   let armLX = 0, armRX = 0, armLZ = 0.08, armRZ = -0.08, elbowLX = 0.22, elbowRX = 0.22;
-  if (aiming) {
+  if (rolling) {
+    armLX = -1.4 * tuck; armRX = -1.2 * tuck;
+    elbowLX = 1.1 * tuck; elbowRX = 1.2 * tuck;
+  } else if (aiming) {
     const kick = p.recoil * 0.24;
-    armRX = -1.50 - kick;
+    const pitch = clamp(Math.atan2(aimTarget.y - p.y - 1.38, Math.hypot(aimTarget.x - p.x, aimTarget.z - p.z)), -0.38, 0.38);
+    armRX = -1.50 - kick - pitch;
     armRZ = 0.10;
     elbowRX = 0.12;
-    armLX = -1.15 - kick * 0.4;
+    armLX = -1.15 - kick * 0.4 - pitch * 0.8;
     armLZ = -0.48;
     elbowLX = 0.75;
   } else if (p.punchTimer > 0) {
@@ -1150,6 +1206,9 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
     elbowRX = 0.88;
     armLX = sw * 0.45 * gait;
     elbowLX = 0.28 + Math.max(0, sw) * 0.35 * gait;
+  } else if (!p.grounded) {
+    armLX = -0.46; armRX = 0.21;
+    elbowLX = 0.75; elbowRX = 0.60;
   } else if (gait > 0.05) {
     armLX = sw * 0.55 * gait;
     armRX = -sw * 0.55 * gait;
@@ -1164,13 +1223,6 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
     elbowRX = 0.40;
   }
 
-  p.legs[0].rotation.x = damp(p.legs[0].rotation.x, legLX, 16, dt);
-  p.legs[1].rotation.x = damp(p.legs[1].rotation.x, legRX, 16, dt);
-  p.legs[0].rotation.z = damp(p.legs[0].rotation.z, 0, 16, dt);
-  p.legs[1].rotation.z = damp(p.legs[1].rotation.z, 0, 16, dt);
-  kneeL.rotation.x = damp(kneeL.rotation.x, kneeLX, 16, dt);
-  kneeR.rotation.x = damp(kneeR.rotation.x, kneeRX, 16, dt);
-
   p.arms[0].rotation.x = damp(p.arms[0].rotation.x, armLX, 18, dt);
   p.arms[1].rotation.x = damp(p.arms[1].rotation.x, armRX, 18, dt);
   p.arms[0].rotation.z = damp(p.arms[0].rotation.z, armLZ, 16, dt);
@@ -1180,35 +1232,13 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
 
   p.gun.visible = p.weapon !== 'fists';
 
-  const squashOffset = p.landSquash > 0 ? -Math.sin((p.landSquash / 0.18) * Math.PI) * 0.08 : 0;
-  /* 渲染插值：网格位置按上一步→这一步的真实位移插值（物理/查询仍用当前值） */
-  const alpha = G.renderAlpha ?? 1;
-  const prevX = p.renderX ?? p.x;
-  const prevZ = p.renderZ ?? p.z;
-  const prevAngle = p.renderAngle ?? p.angle;
-  p.renderX = p.x;
-  p.renderZ = p.z;
-  p.renderAngle = p.angle;
-  p.obj.position.y = p.y + (p.grounded ? Math.abs(Math.sin(phase * 2)) * 0.04 * gait : 0) + squashOffset;
-  p.obj.position.x = prevX + (p.x - prevX) * alpha;
-  p.obj.position.z = prevZ + (p.z - prevZ) * alpha;
-  p.obj.rotation.y = prevAngle + angleDiff(p.angle, prevAngle) * alpha;
-  // 身体始终直立地面，仅冲刺时极微前倾；翻滚时绕本地 X 轴整圈翻转
-  if (rolling) {
-    const rp = p.roll ? p.roll.t / p.roll.dur : 1;
-    p.obj.rotation.x = -Math.PI * 2 * rp;
-    p.rollVisual = rp;
-  } else {
-    p.obj.rotation.x = damp(p.obj.rotation.x, (sprint && moving && p.grounded && !aiming) ? 0.08 : 0, 10, dt);
-    p.rollVisual = 0;
-  }
   // 射击
   const w = WEAPONS[p.weapon];
   const wantFire = w.auto ? input.mouse.down : input.mouse.clicked;
   if (wantFire && p.fireCooldown <= 0 && p.alive) {
     if (w.ammo === null || G.ammo[w.ammo] > 0) {
       if (w.ammo !== null) G.ammo[w.ammo]--;
-      fire(p, ray, w, ctx);
+      fire(p, w.ammo === null ? null : (ray ?? computeAimRay(camera, input, canvas)), w, ctx);
       p.fireCooldown = w.rate;
       p.recoil = 1;
     } else {
@@ -1270,7 +1300,6 @@ export function setWeapon(p, name) {
 /** 开火：生成子弹或近战判定 */
 export function fire(p, ray, w, ctx) {
   const py = p.y ?? surfaceHeightAt(p.x, p.z);
-  const dir = ray.ray.direction.clone();
 
   if (w.ammo === null) {
     // 近战：左右交替挥拳 + 第三击重拳位移前冲
@@ -1423,8 +1452,5 @@ export function revivePlayer(p, x, z) {
   p.health = 100;
   p.armor = 0;
   p.alive = true;
-  p.x = x; p.z = z; p.vx = 0; p.vz = 0; p.vy = 0;
-  p.y = surfaceHeightAt(x, z);
-  p.grounded = true;
-  p.obj.position.set(x, p.y, z);
+  placePlayer(p, x, z);
 }

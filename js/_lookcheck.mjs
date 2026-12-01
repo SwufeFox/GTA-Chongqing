@@ -58,13 +58,15 @@ globalThis.localStorage = {
 
 const THREE = await import('../vendor/three.module.js');
 const { buildMap, cellToWorld, START_WORLD } = await import('./mapdata.js');
-const { G, buildColliderIndex } = await import('./state.js');
+const { G, buildColliderIndex, terrainHeightAt } = await import('./state.js');
 const { buildCity, facadeAO } = await import('./city.js');
 const { QUALITY_PRESETS, fxPreset } = await import('./quality.js');
 const { GRADE_PRESETS, GRADE_TINT, GRADE_FRAG, gradeValues } = await import('./render/grade.js');
 const { createContactShadows, contactFade, contactCaps, contactDaylight, CONTACT_RANGE, CAST_CAPS, sunModel,
   CAST_OPACITY, CAST_FLOOR, castAlphaAt, castFloorFade } = await import('./render/contact.js');
 const { createLightPools, poolColor, POOL_RANGE, POOL_CAP, STREAK_CAP } = await import('./render/lightpools.js');
+const { cameraClearFraction } = await import('./render/camera-obstruction.js');
+const { createRenderMotion } = await import('./render/motion.js');
 const { LAMP, DAY } = await import('./art/palette.js');
 
 let failed = 0;
@@ -402,6 +404,42 @@ const cs = createContactShadows(scene, { tier: 'high' });
      真正要守的是这个可读性区间，而不是某个历史常数。 */
   ok(DAY.fogD >= 0.0004 && DAY.fogD <= 0.00095,
     '正午雾密度薄到能看见 1 km 外的山脊', String(DAY.fogD));
+}
+
+/* ---------------- 7. 墙边镜头与连续渲染姿态 ---------------- */
+{
+  const stopWall = buildColliderIndex([{ x: 1.90, z: 0, hw: 0.04, hd: 1, baseY: 2000, h: 2006 }]);
+  const from = { x: 0, y: 2002, z: 0 }, to = { x: 6, y: 2002, z: 0 };
+  const wall = cameraClearFraction(from, to, stopWall);
+  ok(wall > 0.20 && wall < 0.28, '镜头被薄墙拦住并留出近裁剪面间距', String(wall));
+  ok(cameraClearFraction({ ...from, x: 1.7 }, to, stopWall) === 0, '贴墙起步时镜头不会钻进墙');
+  ok(cameraClearFraction({ ...from, x: 1.7 }, from, stopWall) === 1, '镜头能离开墙边');
+  ok(cameraClearFraction({ ...from, y: 2007 }, { ...to, y: 2007 }, stopWall) === 1, '屋顶上方可经过');
+  const ground = terrainHeightAt(START_WORLD.x, START_WORLD.z);
+  const up = { ...START_WORLD, y: ground + 1 };
+  const down = { ...START_WORLD, y: ground - 1 };
+  const hillside = cameraClearFraction(up, down, null);
+  ok(hillside > 0.20 && hillside < 0.24, '地形阻止镜头落到地面以下', String(hillside));
+
+  const motion = createRenderMotion();
+  const mesh = new THREE.Group();
+  mesh.rotation.y = Math.PI - 0.05;
+  motion.capture(mesh);
+  mesh.position.x = 0.2;
+  mesh.rotation.y = -Math.PI + 0.05;
+  const current = mesh.rotation.clone();
+  motion.blend(mesh, 0.25);
+  const first = mesh.position.x;
+  motion.restore();
+  motion.blend(mesh, 0.75);
+  const second = mesh.position.x;
+  const heading = new THREE.Vector3(0, 0, 1).applyQuaternion(mesh.quaternion);
+  motion.restore();
+  ok(first < second && second < 0.2 && heading.z < -0.99, '无新模拟步的渲染继续前进，转向跨过 ±π 不反转');
+  ok(mesh.position.x === 0.2 && mesh.rotation.equals(current), '渲染之后恢复模拟姿态与局部转轴');
+  mesh.rotation.y = -0.4;
+  const forward = new THREE.Vector3(0, 0, 1).applyQuaternion(mesh.quaternion);
+  ok(Math.abs(forward.x - Math.sin(-0.4)) < 1e-9, '下一模拟步只更新偏航仍按预期转向');
 }
 
 /* ---------------- 结果 ---------------- */

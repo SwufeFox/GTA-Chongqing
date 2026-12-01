@@ -3,21 +3,17 @@
    车是 4×2 米的长方体，用圆做碰撞必然车头插进墙、车侧隔 0.8 米剐蹭。
    ============================================================ */
 
-const _axes = [[1, 0], [0, 1]];
-
 /**
  * OBB(中心 c, 半长 hw, 半宽 hd, 朝向 ang) vs AABB(b)
  * 返回把 OBB 推出去的法线与深度，或 null。
  */
 export function obbVsAABB(cx, cz, hw, hd, ang, b) {
+  const dx = b.x - cx, dz = b.z - cz;
+  // 车身在任一世界轴的投影半径至多为 hw + hd。
+  const reach = hw + hd;
+  if (Math.abs(dx) > reach + b.hw || Math.abs(dz) > reach + b.hd) return null;
   const ux = Math.cos(ang), uz = Math.sin(ang);
   const vx = -uz, vz = ux;
-  const dx = b.x - cx, dz = b.z - cz;
-
-  // 快速剔除：中心距超过外接半径就直接跳过
-  const rO = Math.hypot(hw, hd);
-  const rB = Math.hypot(b.hw, b.hd);
-  if (dx * dx + dz * dz > (rO + rB) * (rO + rB)) return null;
 
   let minOverlap = Infinity;
   let nx = 0, nz = 0;
@@ -31,13 +27,13 @@ export function obbVsAABB(cx, cz, hw, hd, ang, b) {
 
     const rOBB = Math.abs(ax * ux + az * uz) * hw + Math.abs(ax * vx + az * vz) * hd;
     const rAABB = Math.abs(ax) * b.hw + Math.abs(az) * b.hd;
-    const dist = Math.abs(ax * dx + az * dz);
-    const overlap = rOBB + rAABB - dist;
+    const projection = ax * dx + az * dz;
+    const overlap = rOBB + rAABB - Math.abs(projection);
     if (overlap <= 0) return null;
     if (overlap < minOverlap) {
       minOverlap = overlap;
       // 法线从 AABB 指向 OBB（把车推离墙）
-      const s = ax * dx + az * dz > 0 ? -1 : 1;
+      const s = projection > 0 ? -1 : 1;
       nx = ax * s; nz = az * s;
     }
   }

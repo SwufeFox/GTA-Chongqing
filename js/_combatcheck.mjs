@@ -76,7 +76,6 @@ const map = buildMap();
 G.map = map;
 const scene = new THREE.Scene();
 G.scene = scene;
-G.renderAlpha = 1;
 G.time = 0;
 G.npcs = [];
 G.vehicles = [];
@@ -443,6 +442,40 @@ ok('FIFO 后正好 40 个', G.decals.length === 40, `${G.decals.length}`);
 ok('实例索引都在 0..39', G.decals.every((d) => d.index >= 0 && d.index < 40));
 combat.clearDecals();
 ok('clearDecals 清空逻辑表', G.decals.length === 0);
+
+/* ---------- 山路步态：坡面上一只脚承重时保持世界坐标 ---------- */
+{
+  const heights = new Float32Array(map.height.length);
+  for (let row = 0; row < MAP_H; row++) heights.fill(row * 3, row * MAP_W, (row + 1) * MAP_W);
+  G.map = { height: heights, cells: new Uint8Array(heights.length).fill(CELL_LAND), road: new Uint8Array(heights.length) };
+  G.npcs = [];
+  const walker = makePlayer();
+  walker.angle = 0;
+  playerApi.placePlayer(walker, 0, 0);
+  const walking = makeInput();
+  walking.axis = () => ({ x: 0, y: -1 });
+  camera.position.set(0, walker.y + 2, -4);
+  camera.lookAt(0, walker.y + 1, 0);
+  const oldSoles = [new THREE.Vector3(), new THREE.Vector3()];
+  const sole = new THREE.Vector3();
+  let groundedPairs = 0;
+  for (let frame = 0; frame < 100; frame++) {
+    playerApi.updatePlayer(walker, 1 / 60, walking, camera, canvas, ctx);
+    for (let i = 0; i < 2; i++) {
+      walker.legs[i].userData.ankle.localToWorld(sole.set(0, -0.142, 0));
+      const residual = Math.abs(sole.y - surfaceHeightAt(sole.x, sole.z));
+      if (frame > 12 && residual < 0.025 && sole.distanceTo(oldSoles[i]) < 0.018) groundedPairs++;
+      oldSoles[i].copy(sole);
+    }
+  }
+  ok('坡上移动时交替脚掌贴地承重', walker.z > 5 && groundedPairs > 38, `${walker.z.toFixed(2)} m / ${groundedPairs} 次贴地`);
+  const punching = makeInput();
+  punching.mouse.clicked = true;
+  let swings = 0;
+  playerApi.updatePlayer(walker, 1 / 60, punching, camera, canvas, { ...ctx, onMelee: () => swings++ });
+  ok('空手点击仍触发挥拳', swings === 1 && walker.punchTimer > 0);
+  G.map = map;
+}
 
 /* ---------- 结果 ---------- */
 const secs = (Date.now() - t0) / 1000;

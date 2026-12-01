@@ -124,9 +124,8 @@ export function restoreCheckpoint() {
   p.armor = clampNum(cp.armor, 0, 100, 0);
   if (cp.ammo) G.ammo = { ...G.ammo, ...sanitizeAmmo(cp.ammo) };
 
-  placePlayer(p, x, z);
   p.angle = angle;
-  p.aimAngle = angle;
+  placePlayer(p, x, z);
   p.health = clampNum(cp.hp, 1, 100, 100);
   p.alive = true;
   p.ads = false;

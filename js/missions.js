@@ -37,7 +37,7 @@ export const CHAPTERS = [
     dialogueOut: [{ who: '周哥', text: '停好。今晚别再停在别人眼皮底下。' }],
     objectives: [
       { type: 'steal', label: '抢一辆车', ...at('spawn') },
-      { type: 'goto', label: '开回十八梯', ...at('spawn'), radius: 3.0 },
+      { type: 'goto', label: '开回十八梯', ...at('spawn'), radius: 3.0, requiresVehicle: true },
     ],
   },
   {

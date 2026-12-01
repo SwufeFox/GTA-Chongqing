@@ -74,7 +74,6 @@ const map = buildMap();
 G.map = map;
 const scene = new THREE.Scene();
 G.scene = scene;
-G.renderAlpha = 1;
 G.time = 0;
 G.vehicles = [];
 G.explosions = [];

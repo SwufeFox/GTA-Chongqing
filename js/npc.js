@@ -5,7 +5,7 @@
 import * as THREE from '../vendor/three.module.js';
 import { loftY, roundedBox } from './shapes.js';
 import { G, resolveCollisions, worldToCell, isDrivable, lineOfSight, surfaceHeightAt, isInViewFrustum } from './state.js';
-import { clamp, damp, dampAngle, angleDiff, randRange, randInt, pick, makeRng } from './core.js';
+import { clamp, damp, dampAngle, randRange, randInt, pick, makeRng } from './core.js';
 import { circleVsOBB } from './physics.js';
 import { nearestSidewalkPoint, walkTarget, isSidewalkPoint } from './world/sidewalks.js';
 import { updateUmbrellas, hashPed } from './world/pedprops.js';
@@ -1889,12 +1889,16 @@ export function updatePeds(dt, ctx) {
 /** 真双腿交替步态 + 双臂反向摆动 + 持枪瞄准平滑过渡 */
 function applyAnimation(ped, dt) {
   const ud = ped.mesh.userData;
-  ped.walkPhase += ped.speed * dt * 2.6;
+  const distance = Math.hypot(ped.x - (ped.poseX ?? ped.x), ped.z - (ped.poseZ ?? ped.z));
+  ped.poseX = ped.x;
+  ped.poseZ = ped.z;
+  const speed = Math.min(distance / dt, FLEE_SPEED);
+  ped.walkPhase += speed * dt * 2.6;
   ped.shootRecoil = damp(ped.shootRecoil || 0, 0, 12, dt);
-  const swing = Math.min(1, ped.speed / FLEE_SPEED);
+  const swing = Math.min(1, speed / FLEE_SPEED);
   const s = Math.sin(ped.walkPhase * 2.4);
   const fleeing = ped.state === 'flee';
-  const idle = ped.state === 'idle' || ped.speed < 0.18;
+  const idle = ped.state === 'idle' || speed < 0.18;
   /* 25% 的闲站路人看手机：右臂抬起 + 轻微含胸低头（纯姿势，没有道具） */
   const phone = ped.state === 'idle' && ped.phone && !ped.isGuard;
 
@@ -1948,19 +1952,8 @@ function applyAnimation(ped, dt) {
 function syncMesh(ped, dt = 0.016) {
   // 贴地：跟随地形高度
   ped.y = damp(ped.y, surfaceHeightAt(ped.x, ped.z), 10, dt);
-  /* 渲染插值：网格位置按上一步→这一步的真实位移插值（物理仍用当前值） */
-  const alpha = G.renderAlpha ?? 1;
-  const px = ped.renderX ?? ped.x;
-  const pz = ped.renderZ ?? ped.z;
-  const pa = ped.renderAngle ?? ped.angle;
-  ped.renderX = ped.x;
-  ped.renderZ = ped.z;
-  ped.renderAngle = ped.angle;
-  const rx = px + (ped.x - px) * alpha;
-  const rz = pz + (ped.z - pz) * alpha;
-  const ry = pa + angleDiff(ped.angle, pa) * alpha;
-  ped.mesh.position.set(rx, ped.y, rz);
-  ped.mesh.rotation.y = ry;
+  ped.mesh.position.set(ped.x, ped.y, ped.z);
+  ped.mesh.rotation.y = ped.angle;
 }
 
 /** 守卫向玩家开火 */

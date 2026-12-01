@@ -251,13 +251,14 @@ export function createContactShadows(scene, opts = {}) {
       for (let i = 0; i < list.length && n < cap; i++) {
         const e = list[i];
         if (!e) continue;
-        const dx = e.x - px, dz = e.z - pz;
+        const pose = e.mesh?.position || e;
+        const dx = pose.x - px, dz = pose.z - pz;
         const d2 = dx * dx + dz * dz;
         if (!(d2 < CONTACT_RANGE * CONTACT_RANGE)) continue;   // 同时挡掉 NaN
         const fade = contactFade(Math.sqrt(d2));
         if (fade <= 0.002) continue;
 
-        const gy = surfaceHeightAt(e.x, e.z);
+        const gy = surfaceHeightAt(pose.x, pose.z);
         if (!Number.isFinite(gy)) continue;
 
         let sx, sz, yaw;
@@ -266,13 +267,13 @@ export function createContactShadows(scene, opts = {}) {
           const wid = e.wid || 1.9;
           sx = wid * 1.32 * scaleMul;
           sz = len * 1.06 * scaleMul;
-          yaw = -e.angle || 0;
+          yaw = e.mesh?.rotation?.y ?? (-e.angle || 0);
         } else {
           sx = 1.0 * scaleMul;
           sz = 1.0 * scaleMul;
           yaw = 0;
         }
-        pos.set(e.x, gy + 0.045, e.z);
+        pos.set(pose.x, gy + 0.045, pose.z);
         euler.set(0, yaw, 0);
         quat.setFromEuler(euler);
         scl.set(sx, 1, sz);
@@ -294,7 +295,8 @@ export function createContactShadows(scene, opts = {}) {
    * 长轴 = 世界 z 经 yaw 旋转后的方向 → yaw = atan2(影子 x, 影子 z)。
    */
   function writeCastOne(idx, e, height, width, length, dirX, dirZ, base, elev, px, pz) {
-    const ddx = e.x - px, ddz = e.z - pz;
+    const pose = e.mesh?.position || e.obj?.position || e;
+    const ddx = pose.x - px, ddz = pose.z - pz;
     const d2 = ddx * ddx + ddz * ddz;
     if (!(d2 < CONTACT_RANGE * CONTACT_RANGE)) return 0;   // 同时挡掉 NaN
     const dist = Math.sqrt(d2);
@@ -302,9 +304,9 @@ export function createContactShadows(scene, opts = {}) {
     if (fade <= 0.002) return 0;
 
     const off = CAST_K * height + length * 0.5;   // 近端 k·height，中心再推半长
-    const ox = e.x + dirX * off, oz = e.z + dirZ * off;
+    const ox = pose.x + dirX * off, oz = pose.z + dirZ * off;
     let gy = surfaceHeightAt(ox, oz);
-    if (!Number.isFinite(gy)) gy = surfaceHeightAt(e.x, e.z);   // 偏到墙上时退回脚下
+    if (!Number.isFinite(gy)) gy = surfaceHeightAt(pose.x, pose.z);
     if (!Number.isFinite(gy)) return 0;
 
     pos.set(ox, gy + 0.04, oz);
@@ -349,8 +351,9 @@ export function createContactShadows(scene, opts = {}) {
       ? (G.weather.kind === 'rain' ? 0.55 : 0.35) : 0;
     const base = day * (1 - wet * 0.45);
 
-    const nv = writeLayer(veh, G.vehicles || [], want.vehicles, true, p.x, p.z, base, 1.0);
-    const np = writeLayer(ped, G.npcs || [], want.peds, false, p.x, p.z, base * 0.8, 0.85);
+    const focus = p.inVehicle?.mesh?.position || p.obj?.position || p;
+    const nv = writeLayer(veh, G.vehicles || [], want.vehicles, true, focus.x, focus.z, base, 1.0);
+    const np = writeLayer(ped, G.npcs || [], want.peds, false, focus.x, focus.z, base * 0.8, 0.85);
 
     const op = 0.42 + 0.16 * day;
     veh.mesh.material.uniforms.uOpacity.value = op;
@@ -370,14 +373,14 @@ export function createContactShadows(scene, opts = {}) {
       // 影子方向 = 背离太阳（sun.x/z 指向太阳）
       const dx = -sun.x, dz = -sun.z;
       cv = writeCast(G.vehicles || [], Math.min(CAST_CAPS.vehicles, G.vehicles ? G.vehicles.length : 0),
-        CAST_HEIGHT.vehicles, 1.2, castLen, CAST_VEH_OFF, dx, dz, castBase, sun.elev, p.x, p.z);
+        CAST_HEIGHT.vehicles, 1.2, castLen, CAST_VEH_OFF, dx, dz, castBase, sun.elev, focus.x, focus.z);
       // 行人：低档也要（tier 只关接触阴影 blob，不关方向影）
       cp = writeCast(G.npcs || [], Math.min(CAST_CAPS.peds, G.npcs ? G.npcs.length : 0),
-        CAST_HEIGHT.peds, 0.9, castLen * 0.85, CAST_PED_OFF, dx, dz, castBase * 0.8, sun.elev, p.x, p.z);
+        CAST_HEIGHT.peds, 0.9, castLen * 0.85, CAST_PED_OFF, dx, dz, castBase * 0.8, sun.elev, focus.x, focus.z);
       // 玩家：坐车里时车已经有影，跳过避免重叠
       if (!p.inVehicle) {
         cpl = writeCastOne(CAST_PLAYER_OFF, p, CAST_HEIGHT.peds, 0.8, castLen * 0.8,
-          dx, dz, castBase * 0.9, sun.elev, p.x, p.z);
+          dx, dz, castBase * 0.9, sun.elev, focus.x, focus.z);
       }
       const total = cv + cp + cpl;
       cast.mesh.count = total;

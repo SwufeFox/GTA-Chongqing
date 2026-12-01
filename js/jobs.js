@@ -1066,6 +1066,7 @@ export function updateObjective(st, dt) {
     case 'goto':
     case 'pickup':
     case 'drop': {
+      if (obj.requiresVehicle && !p.inVehicle) return null;
       const d = Math.hypot(p.x - st.world.x, p.z - st.world.z);
       if (d < st.radiusWorld) {
         if (obj.crimeOnComplete && !st.crimeDone) {

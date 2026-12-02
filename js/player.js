@@ -337,8 +337,9 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
     targetVx *= push;
     targetVz *= push;
   }
-  const accelRate = !p.grounded ? 7 : aiming ? 24 : braking ? (reversing ? 24 : 22) :
-    (sprint ? 15 : 18) * (1 - p.motion.impact * 0.62);
+  const wetSlide = (G.roadWetness > 0.35 && braking) ? (1 - G.roadWetness * 0.12) : 1;
+  const accelRate = (!p.grounded ? 7 : aiming ? 24 : braking ? (reversing ? 24 : 22) :
+    (sprint ? 15 : 18) * (1 - p.motion.impact * 0.62)) * wetSlide;
   const maxDv = accelRate * dt;
   const dvx = targetVx - p.vx, dvz = targetVz - p.vz;
   const dl = Math.hypot(dvx, dvz);

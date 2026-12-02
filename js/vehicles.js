@@ -587,8 +587,13 @@ export function updateVehicle(v, dt, ctx) {
   const pivot = clamp(sp / 1.5, 0, 1);        // 低速起步转向干脆不肉
   const dirSign = fwd0 < -0.15 ? -1 : 1;
   if (v.steerCur === undefined) v.steerCur = 0;
+  /* GTA IV 主销后倾自动回正力矩：松开方向盘且车尾侧滑时，前轮自然顺向滑移方向微幅回正 */
+  let targetSteer = v.steer;
+  if (v.driver === 'player' && Math.abs(v.steer) < 0.05 && sp > 4 && Math.abs(lat0) > 1.5) {
+    targetSteer = clamp(lat0 * 0.09, -0.35, 0.35);
+  }
   const steerRate = (handling?.steerRate ?? 12) * (counterSteer ? 1.5 : 1);
-  v.steerCur = damp(v.steerCur, v.steer, steerRate, dt);
+  v.steerCur = damp(v.steerCur, targetSteer, steerRate, dt);
   const aOld = v.angle;
   const aNew = normAngle(aOld + v.steerCur * spec.turn * turnGain * pivot * dirSign * dt);
 

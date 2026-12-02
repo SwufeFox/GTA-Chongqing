@@ -776,10 +776,15 @@ function updateCamera(dt) {
   const shZ = -Math.sin(activeYaw) * camShoulder;
 
   // 球坐标：绕玩家一圈，pitch 越小越平视
-  const back = camDistance * Math.cos(camPitch);
-  const up = camDistance * Math.sin(camPitch);
+  const effPitch = clamp(camPitch + recoilKick, -0.14, 0.72);
+  const back = camDistance * Math.cos(effPitch);
+  const up = camDistance * Math.sin(effPitch);
 
-  const lookY = ty + (inVeh ? 1.8 : (ads ? 1.56 : 1.45));
+  const landDip = (!inVeh && player.landSquash > 0) ? -Math.sin((player.landSquash / 0.18) * Math.PI) * 0.14 : 0;
+  const recoilKick = (!inVeh && player.recoil > 0.01 && player.weapon !== 'fists')
+    ? player.recoil * (player.weapon === 'shotgun' || player.weapon === 'sniper' ? 0.032 : 0.012)
+    : 0;
+  const lookY = ty + (inVeh ? 1.8 : (ads ? 1.56 : 1.45)) + landDip;
   cameraAnchor.set(tx, lookY, tz);
   cameraGoal.set(tx + shX + Math.sin(activeYaw) * back, ty + camHeight + up,
     tz + shZ + Math.cos(activeYaw) * back);

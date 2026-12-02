@@ -116,12 +116,13 @@ const FRAG = /* glsl */`
  * 灯位可带 { color?: 0xRRGGBB, size?: number }：color 覆盖默认钠灯/LED 混色，
  * size 是圆斑直径（默认沿用沿路拉长的 15/11 m）。
  * @param {THREE.Scene} scene
- * @param {Array<{x:number,z:number,alongX:boolean}>} lamps city.lampSpots 的引用
+ * @param {Array|Function} lamps 固定灯位，或按范围填充结果缓冲的分块查询
  */
 export function createLightPools(scene, lamps) {
-  const base = Array.isArray(lamps) ? lamps : [];
-  // 额外灯位排在前面：光池上限吃紧时先保证夜市摊位的暖色光斑不掉。
-  const list = takePendingSpots().concat(base);
+  // 摊位暖灯优先；道路灯位随分块加载与回收。
+  const fixed = takePendingSpots().concat(Array.isArray(lamps) ? lamps : []);
+  const query = typeof lamps === 'function' ? lamps : null;
+  const nearby = [];
   const tex = makePoolTexture();
 
   const geo = new THREE.PlaneGeometry(1, 1);
@@ -203,11 +204,13 @@ export function createLightPools(scene, lamps) {
 
     const w = Number.isFinite(wet) ? Math.max(0, Math.min(1, wet)) : 0;
     const bright = 0.52 * k * (1 + 0.35 * w);
+    query?.(px, pz, POOL_RANGE, nearby);
+    const count = fixed.length + nearby.length;
 
     // ① 光池
     let n = 0;
-    for (let i = 0; i < list.length && n < POOL_CAP; i++) {
-      const L = list[i];
+    for (let i = 0; i < count && n < POOL_CAP; i++) {
+      const L = i < fixed.length ? fixed[i] : nearby[i - fixed.length];
       const dx = L.x - px, dz = L.z - pz;
       const d2 = dx * dx + dz * dz;
       if (!(d2 < POOL_RANGE * POOL_RANGE)) continue;
@@ -241,14 +244,14 @@ export function createLightPools(scene, lamps) {
     let s = 0;
     if (w > 0.05) {
       const base = 0.16 * w * k;
-      for (let i = 0; i < list.length && s < STREAK_CAP; i++) {
-        const L = list[i];
+      for (let i = 0; i < count && s < STREAK_CAP; i++) {
+        const L = i < fixed.length ? fixed[i] : nearby[i - fixed.length];
         const dx = L.x - px, dz = L.z - pz;
         const d2 = dx * dx + dz * dz;
         if (!(d2 < POOL_RANGE * POOL_RANGE)) continue;
         const f = fade(Math.sqrt(d2));
         if (f <= 0.002) continue;
-        const gy = surfaceHeightAt(L.x, L.z);
+        const gy = Number.isFinite(L.y) ? L.y : surfaceHeightAt(L.x, L.z);
         if (!Number.isFinite(gy)) continue;
         const yaw = Math.atan2(px - L.x, pz - L.z);
         pos.set(L.x, gy + 0.105, L.z);

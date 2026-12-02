@@ -14,7 +14,7 @@ import {
   MAP_W, MAP_H, CELL, CELL_WATER, CELL_LAND, WORLD_MIN_X, WORLD_MIN_Z, WORLD_W, WORLD_H, WALL_STEP,
   DISTRICTS, LANDMARKS, START_WORLD,
 } from '../mapdata.js';
-import { TERRAIN_SUBDIV, bridgeDeckHeightAt, hillsideStairsFor, riverEmbankmentsFor, riverShoreFor, terrainHeightAt as sampleTerrainHeight } from './terrain.js';
+import { TERRAIN_SUBDIV, bridgeDeckHeightAt, hillsideStairsFor, riverEmbankmentsFor, riverShoreFor, surfaceHeightAt as sampleSurfaceHeight, terrainHeightAt as sampleTerrainHeight } from './terrain.js';
 import { LAND_COVER, landCoverForKind } from './land-cover.js';
 import { BANK_SUBDIV, BANK_STEP, RIVER_DISTANCE_SPAN, WATER_SURFACE_LIFT } from './shoreline.js';
 import { DAY, DUSK, NIGHT, BLOOM, EXPOSURE } from '../art/palette.js';
@@ -119,21 +119,23 @@ function growAttribute(buffer, length) {
 }
 
 class GeoBuilder {
-  constructor(textured = true, surface = null) {
-    // Keep world-grid positions at source precision until the geometry is built.
-    this.pos = new Float64Array(0);
+  constructor(textured = true, surface = null, precisePositions = false) {
+    // Roof winding and distant terrain seams read source positions before upload.
+    this.pos = precisePositions ? new Float64Array(0) : new Float32Array(0);
     this.nor = new Float32Array(0);
     this.uv = textured ? new Float32Array(0) : null;
     this.surface = surface === 'ground' ? new Uint8Array(0) : null;
     this.paint = surface === 'road' ? new Uint16Array(0) : null;
     this.facade = surface === 'building' ? new Uint8Array(0) : null;
     this.col = new Float32Array(0);
-    this.idx = [];
+    this.idx = new Uint16Array(0);
+    this.indexCount = 0;
     this.count = 0;
   }
 
-  grow() {
-    const capacity = Math.max(256, Math.ceil(this.count * 1.5));
+  reserveVertices(capacity) {
+    if (this.pos.length >= capacity * 3) return;
+    if (capacity > 65_535 && this.idx instanceof Uint16Array) this.idx = new Uint32Array(this.idx);
     this.pos = growAttribute(this.pos, capacity * 3);
     this.nor = growAttribute(this.nor, capacity * 3);
     this.col = growAttribute(this.col, capacity * 3);
@@ -143,9 +145,13 @@ class GeoBuilder {
     if (this.facade) this.facade = growAttribute(this.facade, capacity);
   }
 
+  reserveIndices(capacity) {
+    if (this.idx.length < capacity) this.idx = growAttribute(this.idx, capacity);
+  }
+
   vertex(x, y, z, nx, ny, nz, u, v, color, plant, rock, silt) {
     const i = this.count * 3;
-    if (i === this.pos.length) this.grow();
+    if (i === this.pos.length) this.reserveVertices(Math.max(256, Math.ceil(this.count * 1.5)));
     this.pos[i] = x;
     this.pos[i + 1] = y;
     this.pos[i + 2] = z;
@@ -169,10 +175,27 @@ class GeoBuilder {
     }
     return this.count++;
   }
-  triangle(a, b, c) { this.idx.push(a, b, c); }
-  quad(a, b, c, d) { this.idx.push(a, b, c, a, c, d); }
+  triangle(a, b, c) {
+    const i = this.indexCount;
+    if (i + 3 > this.idx.length) this.reserveIndices(Math.max(384, Math.ceil((i + 3) * 1.5)));
+    this.idx[i] = a;
+    this.idx[i + 1] = b;
+    this.idx[i + 2] = c;
+    this.indexCount += 3;
+  }
+  quad(a, b, c, d) {
+    const i = this.indexCount;
+    if (i + 6 > this.idx.length) this.reserveIndices(Math.max(384, Math.ceil((i + 6) * 1.5)));
+    this.idx[i] = a;
+    this.idx[i + 1] = b;
+    this.idx[i + 2] = c;
+    this.idx[i + 3] = a;
+    this.idx[i + 4] = c;
+    this.idx[i + 5] = d;
+    this.indexCount += 6;
+  }
   styleFaces(first, style) { this.facade.fill(style, first, this.count); }
-  get empty() { return this.idx.length === 0; }
+  get empty() { return this.indexCount === 0; }
   build() {
     const steps = this.buildSteps();
     let result = steps.next();
@@ -183,12 +206,13 @@ class GeoBuilder {
   *buildSteps() {
     if (this.empty) return null;
     const geo = new THREE.BufferGeometry();
-    const positions = new Float32Array(this.count * 3);
+    const precise = this.pos instanceof Float64Array;
+    const positions = precise ? new Float32Array(this.count * 3) : this.pos.subarray(0, this.count * 3);
     let minX = Infinity, minY = Infinity, minZ = Infinity;
     let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
     for (let first = 0; first < positions.length; first += ATTRIBUTE_BATCH) {
       const last = Math.min(first + ATTRIBUTE_BATCH, positions.length);
-      positions.set(this.pos.subarray(first, last), first);
+      if (precise) positions.set(this.pos.subarray(first, last), first);
       for (let i = first; i < last; i += 3) {
         const x = positions[i], y = positions[i + 1], z = positions[i + 2];
         minX = Math.min(minX, x); minY = Math.min(minY, y); minZ = Math.min(minZ, z);
@@ -205,21 +229,11 @@ class GeoBuilder {
     }
     if (this.paint) geo.setAttribute('roadMarking', new THREE.BufferAttribute(this.paint.subarray(0, this.count * 3), 3));
     if (this.facade) geo.setAttribute('facadeStyle', new THREE.BufferAttribute(this.facade.subarray(0, this.count), 1));
-    geo.setIndex(yield* buildIndex(this.idx, this.count > 65000 ? Uint32Array : Uint16Array));
+    geo.setIndex(new THREE.BufferAttribute(this.idx.subarray(0, this.indexCount), 1));
     geo.boundingBox = new THREE.Box3(new THREE.Vector3(minX, minY, minZ), new THREE.Vector3(maxX, maxY, maxZ));
     geo.boundingSphere = geo.boundingBox.getBoundingSphere(new THREE.Sphere());
     return geo;
   }
-}
-
-function* buildIndex(values, Type) {
-  const array = new Type(values.length);
-  for (let first = 0; first < array.length; first += ATTRIBUTE_BATCH) {
-    const last = Math.min(first + ATTRIBUTE_BATCH, array.length);
-    for (let i = first; i < last; i++) array[i] = values[i];
-    if (last < array.length) yield;
-  }
-  return new THREE.BufferAttribute(array, 1);
 }
 
 const BOX_FACES = [
@@ -422,8 +436,10 @@ export function buildRealCity(scene, map, opts = {}) {
   const lizibaOutline = map.buildings.find((building) => building.id === LIZIBA_BUILDING)?.outline;
   const railNetwork = createRailNetwork(map.transit || [], terrainHeightAtRaw, lizibaOutline);
   const shoreCellsByChunk = new Map();
-  for (const cell of shore?.heightTiles.keys() ?? []) {
+  const fineShoreCounts = new Uint16Array(CHUNK_COLS * CHUNK_ROWS);
+  for (const [cell, heights] of shore?.heightTiles ?? []) {
     const key = chunkIndex(Math.floor((cell % MAP_W) / CHUNK_CELLS), Math.floor(cell / MAP_W / CHUNK_CELLS));
+    if (heights.length === (BANK_SUBDIV + 1) ** 2) fineShoreCounts[key]++;
     let cells = shoreCellsByChunk.get(key);
     if (!cells) shoreCellsByChunk.set(key, cells = []);
     cells.push(cell);
@@ -454,6 +470,7 @@ export function buildRealCity(scene, map, opts = {}) {
 
   const group = new THREE.Group();
   group.name = 'RealCity';
+  group.matrixAutoUpdate = false;
   scene.add(group);
 
   const ownedTextures = [];
@@ -463,7 +480,6 @@ export function buildRealCity(scene, map, opts = {}) {
   const buildingHeights = [];
   const landmarks = {};
   const sitesByChunk = new Map();
-  const lampSpots = [];
 
   // 资产贴图是跨模块共享的缓存对象（city.js 也会改它的 repeat 并在 dispose 时释放）。
   // 这里一律 clone 一份自己用：既不会互相改平铺参数，也不会在关城时把别人的贴图释放掉。
@@ -519,7 +535,7 @@ export function buildRealCity(scene, map, opts = {}) {
   /* 阴影相机：160 m 见方 / 1024² ≈ 每纹素 16 cm，墙体自阴影条纹（shadow acne）
      在这个尺度下会大块出现。加 normalBias 沿法线推一点再采样，
      比单纯放大 bias 更稳（bias 大会让接触阴影脱开）。 */
-  sun.shadow.mapSize.set(1024, 1024);
+  sun.shadow.mapSize.setScalar(quality === 'high' ? 2048 : 1024);
   sun.shadow.camera.left = -90;
   sun.shadow.camera.right = 90;
   sun.shadow.camera.top = 90;
@@ -936,6 +952,7 @@ export function buildRealCity(scene, map, opts = {}) {
     ownedMaterials.push(river.material);
     const water = new THREE.Mesh(waterGeo, river.material);
     water.name = 'Water';
+    water.matrixAutoUpdate = false;
     water.receiveShadow = false;
     group.add(water);
   }
@@ -1289,6 +1306,12 @@ export function buildRealCity(scene, map, opts = {}) {
     const originX = WORLD_MIN_X + cx0 * CELL, originZ = WORLD_MIN_Z + cy0 * CELL;
     const firstVertex = builder.count, vertexColor = [0, 0, 0];
     const detailed = step === TERRAIN_STEP;
+    if (detailed) {
+      const shoreCells = fineShoreCounts[chunkIndex(cx0 / CHUNK_CELLS, cy0 / CHUNK_CELLS)];
+      builder.reserveVertices(firstVertex + nx * nz + shoreCells * (BANK_SUBDIV + 1) ** 2);
+      const subcells = (nx - 1) * (nz - 1) + shoreCells * (BANK_SUBDIV ** 2 - TERRAIN_SUBDIV ** 2);
+      builder.reserveIndices(builder.indexCount + subcells * 6);
+    }
     const heights = new Float32Array(nx * nz);
     for (let j = 0; j < nz; j++) {
       const z = originZ + Math.min(j * step, depth);
@@ -1360,7 +1383,7 @@ export function buildRealCity(scene, map, opts = {}) {
   }
 
   function buildDistantTerrain() {
-    const builder = new GeoBuilder(true, 'ground');
+    const builder = new GeoBuilder(true, 'ground', true);
     const offsets = new Uint32Array(CHUNK_COLS * CHUNK_ROWS + 1);
     for (let cy = 0; cy < CHUNK_ROWS; cy++) {
       for (let cx = 0; cx < CHUNK_COLS; cx++) {
@@ -1371,11 +1394,12 @@ export function buildRealCity(scene, map, opts = {}) {
         const step = shoreCellsByChunk.has(key) ? DISTANT_TERRAIN_STEP / 2 : DISTANT_TERRAIN_STEP;
         const terrain = addTerrainChunk(builder, cx0, cy0, cx1, cy1, step);
         while (!terrain.next().done) { /* The coarse terrain is ready at the first frame. */ }
-        offsets[key + 1] = builder.idx.length;
+        offsets[key + 1] = builder.indexCount;
       }
     }
     const mesh = new THREE.Mesh(builder.build(), matGround);
     mesh.name = 'DistantTerrain';
+    mesh.matrixAutoUpdate = false;
     const index = mesh.geometry.index;
     index.setUsage(THREE.DynamicDrawUsage);
     group.add(mesh);
@@ -2554,7 +2578,8 @@ export function buildRealCity(scene, map, opts = {}) {
     const cy1 = Math.min(MAP_H - 1, cy0 + CHUNK_CELLS - 1);
     const chunkGroup = new THREE.Group();
     chunkGroup.name = `Chunk#${cx},${cy}`;
-    chunk = { cx, cy, cx0, cy0, cx1, cy1, group: chunkGroup, meshes: {}, ready: false, detailed: false };
+    chunkGroup.matrixAutoUpdate = false;
+    chunk = { cx, cy, cx0, cy0, cx1, cy1, group: chunkGroup, meshes: {}, lamps: [], ready: false, detailed: false };
     chunkGroups.set(key, chunk);
     group.add(chunkGroup);
     return chunk;
@@ -2576,6 +2601,7 @@ export function buildRealCity(scene, map, opts = {}) {
     removeChunkMesh(chunk, name);
     const mesh = new THREE.Mesh(geo, chunkMaterials[name]);
     mesh.name = `${name === 'building' ? 'Buildings' : name}#${chunk.cx},${chunk.cy}`;
+    mesh.matrixAutoUpdate = false;
     mesh.castShadow = quality !== 'low' && castsChunkShadow(name);
     mesh.receiveShadow = true;
     chunk.meshes[name] = mesh;
@@ -2610,7 +2636,7 @@ export function buildRealCity(scene, map, opts = {}) {
     const { cx0, cy0, cx1, cy1 } = chunk;
     const builders = {
       ground: chunk.groundBuilder || new GeoBuilder(true, 'ground'),
-      road: new GeoBuilder(true, 'road'), building: new GeoBuilder(true, 'building'), prop: new GeoBuilder(false),
+      road: new GeoBuilder(true, 'road'), building: new GeoBuilder(true, 'building', true), prop: new GeoBuilder(false),
     };
     chunk.groundBuilder = null;
     if (builders.ground.empty) yield* addTerrainChunk(builders.ground, cx0, cy0, cx1, cy1);
@@ -2710,6 +2736,7 @@ export function buildRealCity(scene, map, opts = {}) {
       WORLD_MIN_X + (cx1 + 1) * CELL, WORLD_MIN_Z + (cy1 + 1) * CELL);
     yield* addBankDetails(builders.prop, key);
     // 路灯：沿主干道每 70 m 一盏，只在当前块内
+    const lamps = [];
     for (const { road, a, b } of roads) {
       if (++work % 48 === 0) yield;
       if (road.tunnel || road.bridge || road.layer || !LAMP_ROADS.has(road.highway)) continue;
@@ -2727,7 +2754,7 @@ export function buildRealCity(scene, map, opts = {}) {
         addBox(builders.prop, x - nx * 0.75, y + 6.14, z - nz * 0.75,
           1.6, 0.12, 0.12, '#8d9298', 1, nx, nz);
         addBox(builders.prop, x - nx * 1.5, y + 6.02, z - nz * 1.5, 0.64, 0.14, 0.38, '#ffdca0', 1, nx, nz);
-        if (collectLampSpots && lampSpots.length < 4000) lampSpots.push({ x, z, alongX: Math.abs(dx) > Math.abs(dz) });
+        lamps.push({ x, y: sampleSurfaceHeight(map, x, z), z, alongX: Math.abs(dx) > Math.abs(dz) });
       }
     }
     for (const name of Object.keys(builders)) {
@@ -2735,6 +2762,7 @@ export function buildRealCity(scene, map, opts = {}) {
       if (name === 'ground') chunk.groundBuilder = null;
       builders[name] = null;
       installChunkMesh(chunk, name, geo);
+      if (name === 'prop') chunk.lamps = lamps;
       yield;
     }
     vegetation.setChunk(key, trees);
@@ -2791,7 +2819,6 @@ export function buildRealCity(scene, map, opts = {}) {
   const deferChunks = opts.deferChunks === true;
   const trackedPlayer = opts.playerPos || opts.player;
   const playerPos = { ...START_WORLD };
-  let collectLampSpots = true;
   let lastChunk = -1;
   let disposed = false;
   let queue = [];
@@ -2802,7 +2829,7 @@ export function buildRealCity(scene, map, opts = {}) {
     playerPos.z = trackedPlayer.z;
   }
 
-  function refreshChunks(force = false, sync = !deferChunks) {
+  function refreshChunks(force = false, bootstrap = false) {
     const { cx, cy } = chunkOfWorld(playerPos.x, playerPos.z);
     const key = chunkIndex(cx, cy);
     if (!force && key === lastChunk) return;
@@ -2830,13 +2857,6 @@ export function buildRealCity(scene, map, opts = {}) {
         chunk.detailed = false;
       }
     }
-    if (!sync) {
-      const first = chunkOfWorld(playerPos.x - CAMERA_TERRAIN_MARGIN, playerPos.z - CAMERA_TERRAIN_MARGIN);
-      const last = chunkOfWorld(playerPos.x + CAMERA_TERRAIN_MARGIN, playerPos.z + CAMERA_TERRAIN_MARGIN);
-      for (let y = first.cy; y <= last.cy; y++) {
-        for (let x = first.cx; x <= last.cx; x++) ensureTerrain(chunkIndex(x, y));
-      }
-    }
     const pending = new Map(queue.map((job) => [job.id, job]));
     queue = [];
     const ordered = [...wanted.values()].sort((a, b) => a.distance - b.distance);
@@ -2849,8 +2869,20 @@ export function buildRealCity(scene, map, opts = {}) {
         queue.push(pending.get(detailId) || { id: detailId, key: k, detail: true });
       }
     }
-    if (sync) while (queue.length) advanceChunkJob();
-    syncVegetation();
+    if (deferChunks) {
+      // 首帧先建完整的出生街区，其余街区进入逐帧构建队列。
+      if (bootstrap) {
+        while (queue[0]?.key === key && !queue[0].detail) advanceChunkJob();
+      }
+      const first = chunkOfWorld(playerPos.x - CAMERA_TERRAIN_MARGIN, playerPos.z - CAMERA_TERRAIN_MARGIN);
+      const last = chunkOfWorld(playerPos.x + CAMERA_TERRAIN_MARGIN, playerPos.z + CAMERA_TERRAIN_MARGIN);
+      for (let y = first.cy; y <= last.cy; y++) {
+        for (let x = first.cx; x <= last.cx; x++) ensureTerrain(chunkIndex(x, y));
+      }
+    } else {
+      while (queue.length) advanceChunkJob();
+    }
+    if (bootstrap || !deferChunks) syncVegetation();
     refreshDistantTerrain();
   }
 
@@ -2862,11 +2894,11 @@ export function buildRealCity(scene, map, opts = {}) {
     return true;
   }
 
-  function syncVegetation() {
-    if (vegetation.sync(playerPos.x, playerPos.z, quality) && quality !== 'low') sun.shadow.needsUpdate = true;
+  function syncVegetation(camera) {
+    if (vegetation.sync(playerPos.x, playerPos.z, quality, camera) && quality !== 'low') sun.shadow.needsUpdate = true;
   }
 
-  function streamFrame() {
+  function streamFrame(camera) {
     if (!deferChunks || disposed) return;
     readPlayerPosition();
     refreshChunks();
@@ -2877,8 +2909,27 @@ export function buildRealCity(scene, map, opts = {}) {
         if (advanceChunkJob() || performance.now() >= deadline) break;
       }
     }
-    syncVegetation();
+    syncVegetation(camera);
     refreshDistantTerrain();
+  }
+
+  function queryLampSpots(x, z, range, out) {
+    out.length = 0;
+    const { cx, cy } = chunkOfWorld(x, z);
+    const radius = Math.ceil(range / CHUNK_SIZE);
+    const limit = range * range;
+    // 灯柱在人行道侧，可能略微越过其道路所属块的边界。
+    for (let dy = -radius; dy <= radius; dy++) {
+      for (let dx = -radius; dx <= radius; dx++) {
+        const tx = cx + dx, ty = cy + dy;
+        if (tx < 0 || tx >= CHUNK_COLS || ty < 0 || ty >= CHUNK_ROWS) continue;
+        const chunk = chunkGroups.get(chunkIndex(tx, ty));
+        if (!chunk) continue;
+        for (const lamp of chunk.lamps) {
+          if ((lamp.x - x) ** 2 + (lamp.z - z) ** 2 < limit) out.push(lamp);
+        }
+      }
+    }
   }
 
   /* ---------------- 昼夜 ---------------- */
@@ -2986,7 +3037,6 @@ export function buildRealCity(scene, map, opts = {}) {
   applyDaylight(curTime);
   sun.shadow.needsUpdate = true;
   refreshChunks(true, true);
-  collectLampSpots = false;
 
   function update(dt, timeOfDay) {
     if (disposed) return;
@@ -3011,7 +3061,7 @@ export function buildRealCity(scene, map, opts = {}) {
     }
     quality = q;
     sun.castShadow = q !== 'low';
-    sun.shadow.mapSize.set(q === 'high' ? 2048 : 1024, q === 'high' ? 2048 : 1024);
+    sun.shadow.mapSize.setScalar(q === 'high' ? 2048 : 1024);
     // 阴影贴图是手动驱动的（autoUpdate = false）。释放后必须置 needsUpdate，
     // 否则这一帧起所有接收者都采样空贴图，整屏变成黑色硬边阴影。
     if (sun.shadow.map) { sun.shadow.map.dispose(); sun.shadow.map = null; }
@@ -3080,7 +3130,12 @@ export function buildRealCity(scene, map, opts = {}) {
     dispose,
     setQuality,
     setBlackout: (on) => { blackoutTarget = on ? 1 : 0; },
-    lampSpots,
+    queryLampSpots,
+    get lampSpots() {
+      const lamps = [];
+      for (const chunk of chunkGroups.values()) lamps.push(...chunk.lamps);
+      return lamps;
+    },
     buildRejects,
     lampLevel: () => clamp(1 - sampleDay(curTime).sun / 2.4, 0, 1),
     setWetness,
@@ -3092,7 +3147,11 @@ export function buildRealCity(scene, map, opts = {}) {
       get chunks() { return chunkGroups.size; },
       roads: map.roads.length,
       colliders: colliders.length,
-      lamps: lampSpots.length,
+      get lamps() {
+        let count = 0;
+        for (const chunk of chunkGroups.values()) count += chunk.lamps.length;
+        return count;
+      },
     },
     streetDetail: { facade: {}, roof: 0, furniture: {} },
     traffic: { density: 0.6, spawnInterval: 2.4 },

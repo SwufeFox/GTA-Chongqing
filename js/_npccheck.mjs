@@ -220,12 +220,9 @@ if (!shortRun) {
   meshChecks.push(['playerMesh', playerMeshOk, `${plMeshes} 网格 / ${plBodyTris} 三角形 / h=${plH.toFixed(3)}`]);
 }
 
-/* ---------- 10 辆 AI 车：在行人图旁边的车道上跑 8~14 m/s ---------- */
-vehicles.spawnTraffic(20);                              // 一次补满，不够再补差额
+/* ---------- AI 车：在行人图旁边的车道上跑 8~14 m/s ---------- */
+vehicles.spawnTraffic(20);
 let carCount = 0;
-for (const v of G.vehicles) if (v && !v.destroyed && v.driver === 'ai') carCount++;
-if (carCount < 20) vehicles.spawnTraffic(20 - carCount);
-carCount = 0;
 for (const v of G.vehicles) {
   if (!v || v.destroyed || v.driver !== 'ai') continue;
   carCount++;

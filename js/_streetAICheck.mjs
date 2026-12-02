@@ -6,8 +6,11 @@ import { BAND, getSidewalks } from './world/sidewalks.js';
 import { ASPHALT_HALF } from './world/streets.js';
 import { buildRoadNetwork } from './world/roadnet.js';
 import { disposePed, spawnPed, updatePeds } from './npc.js';
-import { updatePolice } from './police.js';
+import { clearPursuit, updatePolice } from './police.js';
 import { clearWanted, getLastKnownPos, isPlayerSeen, policeCanSeePlayer, raiseStars, reportCrime, updateWanted } from './wanted.js';
+import { createVehicle, removeVehicle, spawnTraffic, updateVehicle } from './vehicles.js';
+import { boardVehicle, findStealableVehicle } from './street.js';
+import { createSimulation } from './engine/simulation.js';
 
 const DT = 1 / 60;
 
@@ -60,6 +63,54 @@ function checkCrossings(from, to) {
   assert.notEqual(waiting.nextNode, to, 'sustained traffic should send pedestrians along the same sidewalk');
   assert.ok(waiting.state === 'walk' && Math.hypot(waiting.x - from.x, waiting.z - from.z) > 0.5);
   removePed(waiting);
+}
+
+function checkPedReactions({ x, z }) {
+  const ped = spawnPed(x + 4, z, { snap: false });
+  Object.assign(ped, { state: 'idle', idleTimer: 20 });
+  const p = G.player = { x, z, y: ped.y, speed: 8, vx: 8, vz: 0, inVehicle: null };
+  tick();
+  assert.equal(ped.state, 'idle', 'a sprint past a pedestrian does not cause panic');
+
+  const car = { x: x - 2, z: z + 3, y: ped.y, angle: 0, vx: 12, vz: 0, spec: { len: 4.3, wid: 1.9 } };
+  G.vehicles = [car];
+  tick();
+  assert.equal(ped.dodgeT, 0, 'a fast vehicle in the adjacent lane passes without a dodge');
+  car.z = z;
+  tick();
+  assert.ok(ped.dodgeT > 0, 'a fast vehicle on a collision course triggers a dodge');
+  G.vehicles.length = 0;
+
+  Object.assign(p, { speed: 0, vx: 0, ads: true, weapon: 'pistol', aimAngle: -Math.PI / 2 });
+  tick();
+  assert.equal(ped.state, 'idle', 'a pedestrian behind the gun stays calm');
+  p.aimAngle = Math.PI / 2;
+  G.colliders = buildColliderIndex([{ x: x + 2, z, hw: 0.1, hd: 3, baseY: 0, h: 5 }]);
+  tick();
+  assert.equal(ped.state, 'idle', 'a wall hides the aiming player');
+  G.colliders = buildColliderIndex([]);
+  p.y += 7;
+  tick();
+  assert.equal(ped.state, 'idle', 'an aim from a different deck does not trigger panic');
+  p.y = ped.y;
+  tick();
+  assert.equal(ped.state, 'flee', 'an unobstructed aim at a pedestrian triggers panic');
+  disposePed(ped);
+  G.npcs.length = 0;
+
+  p.x -= 50;
+  const end = { x, z, links: [] };
+  const approach = { x, z: z + 3, links: [] };
+  end.links.push({ n: approach, len: 3 });
+  approach.links.push({ n: end, len: 3 });
+  const walker = spawnPed(x, z, { snap: false });
+  Object.assign(walker, { node: end, lastNode: approach, path: [], pathCross: [], nextNode: null, loiter: false });
+  tick();
+  assert.equal(walker.state, 'idle', 'a pedestrian pauses at the end of a sidewalk');
+  for (let i = 0; i < 420 && walker.node !== approach; i++) tick();
+  assert.equal(walker.node, approach, 'the pedestrian returns along the only available sidewalk');
+  disposePed(walker);
+  G.npcs.length = 0;
 }
 
 function checkSightAndWitnesses(center) {
@@ -177,6 +228,122 @@ function checkCruiserRoute({ x, z }) {
   clearWanted();
 }
 
+function checkCruiserDismount({ x, z }) {
+  G.roadnet = null;
+  G.colliders = buildColliderIndex([]);
+  const cruiser = createVehicle('police', x, z, 0, { driver: 'pursuit', ctrlMode: 'external' });
+  const car = createVehicle('sedan', x + 5.8, z);
+  const p = G.player = { x: car.x, y: car.y, z, inVehicle: car, obj: new THREE.Group() };
+  G.vehicles = [cruiser, car];
+  raiseStars(1, p.x, p.z);
+  updatePolice(DT);
+  assert.ok(cruiser.handbrake && cruiser.throttle === 0, 'a one-star cruiser gives a stopped car room');
+  car.vx = 6;
+  updatePolice(DT);
+  assert.ok(cruiser.throttle > 0 && !cruiser.handbrake, 'the cruiser follows a car that pulls away');
+
+  p.inVehicle = null;
+  p.x = x + 20;
+  G.colliders = buildColliderIndex([{ x: x + 10, z, hw: 1, hd: 6, baseY: 0, h: 8 }]);
+  raiseStars(2, cruiser.x, cruiser.z);
+  updateWanted(DT);
+  updatePolice(DT);
+  const officers = G.npcs.filter((ped) => ped.isCop).length;
+  assert.ok(officers > 0 && cruiser.crewOut && cruiser.handbrake && !cruiser.sirenOn);
+
+  G.colliders = buildColliderIndex([]);
+  G.time += 10;
+  updatePolice(5);
+  assert.ok(cruiser.handbrake && cruiser.throttle === 0 && !cruiser.sirenOn, 'the empty cruiser stays parked');
+  assert.equal(G.npcs.length, officers, 'the same cruiser cannot deploy a second crew');
+  assert.equal(G.bullets.length, 0, 'an empty cruiser cannot shoot');
+  assert.ok(boardVehicle(p, cruiser, { silent: true }));
+  assert.equal(G.npcs.length, officers, 'boarding an empty cruiser does not eject a driver');
+  clearWanted();
+  clearPursuit();
+  removeVehicle(cruiser);
+  removeVehicle(car);
+}
+
+function checkTrafficAndDispatch({ x, z }) {
+  const loop = [[x - 80, z - 80], [x + 80, z - 80], [x + 80, z + 80], [x - 80, z + 80]];
+  G.roadnet = buildRoadNetwork({ roads: loop.map((point, i) => ({
+    id: i + 1, highway: 'residential', centerline: [point, loop[(i + 1) % loop.length]],
+  })) });
+  G.player = { x, z, y: 0.02, angle: Math.PI / 2, inVehicle: null };
+  const trafficCount = () => G.vehicles.filter((v) => v.driver === 'ai').length;
+  spawnTraffic(4);
+  spawnTraffic(4);
+  assert.equal(trafficCount(), 4, 'spawning tops up to the requested population');
+  spawnTraffic(2);
+  assert.equal(trafficCount(), 3, 'surplus traffic leaves gradually');
+  spawnTraffic(2);
+  assert.equal(trafficCount(), 2);
+  for (const v of [...G.vehicles]) removeVehicle(v);
+
+  const lane = G.roadnet.lanes[0];
+  const ux = Math.cos(lane.angle), uz = Math.sin(lane.angle);
+  const fx = lane.ax + 25 * ux, fz = lane.az + 25 * uz;
+  const drive = (leadLane) => {
+    const follower = createVehicle('sedan', fx, fz, lane.angle, { driver: 'ai', speed: 13, vx: 13 * ux, vz: 13 * uz });
+    const lead = createVehicle('sedan', fx + 12 * ux, fz + 12 * uz, lane.angle, { driver: 'ai', y: follower.y + 4 });
+    follower.lane = lane;
+    lead.lane = leadLane;
+    G.vehicles = [follower, lead];
+    updateVehicle(follower, DT, { lod: false });
+    const brake = follower.brake;
+    removeVehicle(lead);
+    removeVehicle(follower);
+    return brake;
+  };
+  assert.ok(drive(lane) > 0, 'a following car brakes for a higher vehicle on the same slope');
+  assert.equal(drive(null), 0, 'the car keeps driving past a vehicle four meters above its lane');
+
+  G.city = {};
+  raiseStars(1, x, z);
+  updateWanted(DT);
+  updatePolice(2);
+  const unit = G.vehicles.find((v) => v.driver === 'pursuit');
+  assert.ok(unit, 'dispatch finds a valid street outside the immediate area');
+  const dispatchLane = G.roadnet.laneFor(unit.x, unit.z, unit.angle, null, true);
+  assert.ok(dispatchLane.dist < 0.01, 'the new cruiser spawns on a lane');
+  clearWanted();
+  clearPursuit();
+  G.city = null;
+}
+
+function checkArrest({ x, z }) {
+  const p = G.player = { x, z, y: 0.02, vx: 0, vz: 0, health: 100, alive: true, inVehicle: null };
+  const cruiser = createVehicle('police', x - 5, z, 0, { driver: 'pursuit', ctrlMode: 'external' });
+  G.vehicles = [cruiser];
+  G.mode = 'play';
+  G.timeOfDay = 12;
+  raiseStars(1, x, z);
+  const arrests = [];
+  const idle = () => {};
+  const sim = createSimulation(G, {
+    updateEnvironment: () => 0, updateAtmosphere: idle, updatePlayer: idle,
+    updateBullets: idle, updateEffects: idle, updatePeds: idle, despawnFarPeds: idle,
+    maintainPedDensity: idle, updatePickups: idle, spawnTraffic: idle, updateVehicle: idle,
+    resolveVehicleCollisions: idle, despawnFarVehicles: idle, updatePolice: idle,
+    updateStreetMarkers: idle, updateStreetCash: idle, updatePaint: idle, checkPedImpacts: idle,
+    updateWanted, dispatchWanted: idle, updateJobs: idle, updateMission: idle, policeCanSeePlayer,
+    arrest: (line) => arrests.push(line),
+  });
+  const advance = (frames) => { for (let i = 0; i < frames; i++) sim.step(DT); };
+  advance(100);
+  assert.equal(arrests.length, 0, 'one-star arrest requires sustained contact');
+  p.vx = 2;
+  advance(1);
+  p.vx = 0;
+  advance(119);
+  assert.equal(arrests.length, 0, 'player movement resets the arrest hold');
+  advance(2);
+  assert.deepEqual(arrests, ['巡警下了车，把你铐了起来。']);
+  clearWanted();
+  removeVehicle(cruiser);
+}
+
 export function checkStreetAI() {
   const { cx, cy } = worldToCell(START_WORLD.x, START_WORLD.z);
   const center = cellToWorld(cx, cy);
@@ -190,6 +357,7 @@ export function checkStreetAI() {
   G.city = null;
   G.roadnet = null;
   G.colliders = buildColliderIndex([]);
+  G.camera = null;
   G.weather = { kind: 'clear' };
   G.npcs = [];
   G.vehicles = [];
@@ -200,7 +368,14 @@ export function checkStreetAI() {
   const from = getSidewalks().grid.get(cy * MAP_W + cx).find((n) => n.sx === 1 && n.sz === -1);
   const to = from.links.find((edge) => edge.cross && edge.n.sx === 1).n;
   checkCrossings(from, to);
+  checkPedReactions(center);
   checkSightAndWitnesses(center);
   checkCruiserRoute(center);
-  console.log('PASS street AI: safe crossing entry, reroute, hurry, covered pursuit and delayed witnesses');
+  checkCruiserDismount(center);
+  checkTrafficAndDispatch(center);
+  checkArrest(center);
+  const closerOnAnotherDeck = { x: G.player.x + 1, z: G.player.z, y: G.player.y + 5, speed: 0 };
+  const reachable = { x: G.player.x + 3, z: G.player.z, y: G.player.y, speed: 0 };
+  assert.equal(findStealableVehicle(G.player, [closerOnAnotherDeck, reachable]), reachable);
+  console.log('PASS street AI: crossings, reaction to threats, dead ends, layered traffic, pursuit, arrest, vehicle entry');
 }

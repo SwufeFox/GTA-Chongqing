@@ -18,7 +18,7 @@
 import * as THREE from '../vendor/three.module.js';
 import { obbVsAABB, obbVsOBB } from './physics.js';
 import { MAP_W, MAP_H, CELL_BRIDGE } from './mapdata.js';
-import { G, worldToCell, isDrivableAt, isRoad, surfaceHeightAt } from './state.js';
+import { G, worldToCell, isDrivableAt, isRoad, isInViewFrustum, surfaceHeightAt } from './state.js';
 import { clamp, lerp, normAngle, angleDiff, makeRng, randRange, randInt, pick, Input, TAU, damp } from './core.js';
 import { isStoryBridgeSurface } from './world/terrain.js';
 import { spawnPed, spawnPedCar } from './npc.js';
@@ -944,7 +944,7 @@ function updateVehicleVisual(v, dt, lat, longitudinalAccel, surfaceY) {
    ============================================================ */
 
 function isRoadIncident(o) {
-  return o.destroyed || o.parked || o.roadblock || (o.driver == null && Math.abs(o.speed) < 0.8);
+  return o.destroyed || o.parked || o.roadblock || o.crewOut || (o.driver == null && Math.abs(o.speed) < 0.8);
 }
 
 function vehicleExtent(o, ux, uz) {
@@ -952,40 +952,46 @@ function vehicleExtent(o, ux, uz) {
   return (Math.abs(c * ux + s * uz) * o.len + Math.abs(c * uz - s * ux) * o.wid) * 0.5;
 }
 
-/** 前方最近车辆间距（用于避让） */
-function forwardGap(v) {
+const forwardTraffic = { gap: 60, speed: 0 };
+
+/** 沿当前行驶方向查前车及其速度。结果只在本次 AI 更新中使用。 */
+function scanForwardTraffic(v) {
   const c = Math.cos(v.angle), s = Math.sin(v.angle);
-  let gap = 60;
+  const lane = v.lane;
+  let gap = 60, speed = 0;
   for (const o of G.vehicles) {
     if (o === v || o.expired) continue;
-    /* 立交 / 桥下：同一水平位置但不在同一层，不算前车。
-       山城桥多，少了这一条，桥下车会为桥上（或反过来）的车排队刹车。 */
-    if (Math.abs((o.y ?? 0) - (v.y ?? 0)) > 2.2) continue;
     const dx = o.x - v.x, dz = o.z - v.z;
     if (Math.abs(dx) > 26 || Math.abs(dz) > 26) continue;
+    if (Math.abs(o.y - v.y) > 2.2) {
+      // 同一段坡道或紧接着的同层车道，车身高度可以相差数米。
+      const next = o.lane;
+      if (o.driver !== 'ai' || !next ||
+          !(next.seg === lane.seg || (next.from === lane.to && next.seg.layer === lane.seg.layer))) continue;
+    }
+    const ahead = dx * c + dz * s;
+    const lateral = Math.abs(-dx * s + dz * c);
+    if (ahead <= 0 || ahead > 26) continue;
     if (isRoadIncident(o)) {
-      const forward = dx * c + dz * s;
-      if (forward <= 0 || forward > 26) continue;
-      const lateral = Math.abs(-dx * s + dz * c);
       if (lateral > v.wid * 0.5 + vehicleExtent(o, -s, c) + 0.2) continue;
-      gap = Math.min(gap, forward - v.len * 0.5 - vehicleExtent(o, c, s));
+      const clearance = ahead - v.len * 0.5 - vehicleExtent(o, c, s);
+      if (clearance < gap) { gap = clearance; speed = 0; }
       continue;
     }
-    const lateral = Math.abs(-dx * s + dz * c);
     if (lateral > 3.4) continue;
-    const d = Math.hypot(dx, dz);
-    if (d > 26 || d < 0.05) continue;
-    const dot = (dx * c + dz * s) / d;
-    if (dot < 0.5) continue;                    // 不在正前方
-    /* 横穿 / 对向的车不当「前车」：它们在路口里挡住去路是暂时的，
-       按前车减速会让两个方向的队列互相刹死（实测会在路口永久锁死）。
-       只有同向行驶（车头夹角 < 60°）的才算前车。 */
-    const ocos = Math.cos(o.angle), osin = Math.sin(o.angle);
-    if (ocos * c + osin * s < 0.5) continue;
-    const g = d - (v.len + o.len) * 0.5;
-    if (g < gap) gap = g;
+    const d2 = dx * dx + dz * dz;
+    if (d2 > 26 ** 2 || d2 < 0.05 ** 2 || ahead * ahead < d2 * 0.25) continue;
+    // 横穿、对向车辆由路口和碰撞规则处理，避免两股车流互相锁住。
+    if (Math.cos(o.angle) * c + Math.sin(o.angle) * s < 0.5) continue;
+    const clearance = ahead - (v.len + o.len) * 0.5;
+    if (clearance < gap) {
+      gap = clearance;
+      speed = Math.max(0, o.vx * c + o.vz * s);
+    }
   }
-  return gap;
+  forwardTraffic.gap = gap;
+  forwardTraffic.speed = speed;
+  return forwardTraffic;
 }
 
 /* ---------------- 路口「不堵箱」 ---------------- */
@@ -1554,8 +1560,13 @@ function aiControl(v, dt, ctx, brakeForce, roadGrip) {
     || (turn > 0.3 && remain < 30);
 
   /* ---- 前车避让 ---- */
-  const gap = forwardGap(v);
-  if (gap < 14) target = Math.min(target, Math.max(0, (gap - 4) * 2.2));
+  const { gap, speed: leadSpeed } = scanForwardTraffic(v);
+  if (gap < 26) {
+    const followGap = 3 + leadSpeed * 0.45;
+    const safeSpeed = Math.sqrt(leadSpeed * leadSpeed + brakeForce * 1.3 * Math.max(0, gap - 3));
+    target = Math.min(target, safeSpeed, Math.max(0, leadSpeed + (gap - followGap) * 2.2));
+    if (gap < 12) v.hot = true;
+  }
 
   const cur = Math.abs(v.speed);
 
@@ -1762,19 +1773,30 @@ export function maintainParkedCars(player = G.player, wantedCount = 12) {
   return null;
 }
 
-export function spawnTraffic(count = 10) {
-  // 路边停车先补齐/回收：它不吃 count 配额，也不走下面的早退分支
-  maintainParkedCars(G.player, PARKED_MAX);
+export function spawnTraffic(target = 10) {
+  const p = G.player;
+  maintainParkedCars(p, PARKED_MAX);
 
   const net = G.roadnet;
-  if (!net || !net.lanes || !net.lanes.length) return;
+  if (!net?.lanes?.length) return;
 
+  const limit = clamp(target | 0, 0, MAX_TRAFFIC);
   let alive = 0;
-  for (const v of G.vehicles) if (v.driver === 'ai' && !v.destroyed) alive++;
-  const room = Math.max(0, Math.min(count, MAX_TRAFFIC - alive));
+  for (const v of G.vehicles) if (v.driver === 'ai' && !v.destroyed && !v.expired) alive++;
+  if (alive > limit && p) {
+    // 每轮只回收一辆远离镜头的普通车，车流随时段和通缉缓慢变稀。
+    for (let i = G.vehicles.length - 1; i >= 0; i--) {
+      const v = G.vehicles[i];
+      if (v.driver !== 'ai' || v.destroyed || v.expired || v.isPolice ||
+          v.isFleeing || v.isTailing || v.isTarget || v.isCriminal || v.escort) continue;
+      const dx = v.x - p.x, dz = v.z - p.z;
+      if (dx * dx + dz * dz < 55 ** 2 || isInViewFrustum(v.x, v.z)) continue;
+      removeVehicle(v);
+      break;
+    }
+  }
+  const room = limit - alive;
   if (room <= 0) return;
-
-  const p = G.player;
 
   // Use the geometry near the player, including the near end of a long lane.
   // Keep newly spawned traffic inside the radius used by despawnFarVehicles.

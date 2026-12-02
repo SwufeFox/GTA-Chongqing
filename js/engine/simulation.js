@@ -9,6 +9,7 @@ export function createSimulation(game, systems) {
   let paintElapsed = PAINT_PERIOD;
   let atmosphereElapsed = ATMOSPHERE_PERIOD;
   let lastDispatchWanted = 0;
+  let arrestContact = null;
 
   function advanceEnvironment(dt, live) {
     game.time += dt;
@@ -36,35 +37,43 @@ export function createSimulation(game, systems) {
     if (game.wasted.t >= game.wasted.dur) systems.finishWasted(game.wasted);
   }
 
-  function updateArrest(player, dt) {
-    const speed = player.inVehicle ? Math.abs(player.inVehicle.speed) : Math.hypot(player.vx, player.vz);
-    if (game.wanted === 1 && speed < 1.2) {
-      for (const vehicle of game.vehicles) {
-        if (!vehicle.isPolice || vehicle.destroyed) continue;
-        if (Math.hypot(vehicle.x - player.x, vehicle.z - player.z) < 6 && Math.abs(vehicle.speed) < 3
-            && systems.policeCanSeePlayer(vehicle, player)) {
-          systems.arrest('他们拉开车门把你按在车盖上。');
-          return;
+  function updateArrest(player, onStreet, dt) {
+    let contact = null, line;
+    if (onStreet && player.alive && game.wanted > 0) {
+      const car = player.inVehicle;
+      const speed = car ? Math.abs(car.speed) : Math.hypot(player.vx, player.vz);
+      if (game.wanted === 1 && speed < 1.2) {
+        for (const vehicle of game.vehicles) {
+          if (!vehicle.isPolice || vehicle.destroyed || vehicle.driver !== 'pursuit' || vehicle.crewOut ||
+              Math.abs(vehicle.speed) >= 3) continue;
+          const reach = Math.max(6, (vehicle.spec.len + (car?.spec.len ?? 0)) * 0.5 + 2.5);
+          if ((vehicle.x - player.x) ** 2 + (vehicle.z - player.z) ** 2 >= reach * reach ||
+              !systems.policeCanSeePlayer(vehicle, player)) continue;
+          contact = vehicle;
+          line = car ? '他们拉开车门把你按在车盖上。' : '巡警下了车，把你铐了起来。';
+          break;
+        }
+      }
+      if (!contact && !car && player.health <= 25) {
+        let close = 0;
+        for (const ped of game.npcs) {
+          if (!ped.isCop || ped.dead || (ped.x - player.x) ** 2 + (ped.z - player.z) ** 2 >= 64 ||
+              !systems.policeCanSeePlayer(ped, player)) continue;
+          if (++close < 2) continue;
+          contact = player;
+          line = '你流了太多血，几只枪口顶住了你的后颈。';
+          break;
         }
       }
     }
-
-    if (!player.inVehicle && player.alive && player.health <= 25) {
-      let close = 0;
-      for (const ped of game.npcs) {
-        if (ped.isCop && !ped.dead && Math.hypot(ped.x - player.x, ped.z - player.z) < 8
-            && systems.policeCanSeePlayer(ped, player)) close++;
-      }
-      if (close >= 2) {
-        game.arrestTimer = (game.arrestTimer || 0) + dt;
-        if (game.arrestTimer >= 2) {
-          game.arrestTimer = 0;
-          systems.arrest('你流了太多血，几只枪口顶住了你的后颈。');
-        }
-        return;
-      }
+    if (!contact || contact !== arrestContact) game.arrestTimer = 0;
+    arrestContact = contact;
+    if (!contact) return;
+    game.arrestTimer += dt;
+    if (game.arrestTimer >= 2) {
+      game.arrestTimer = 0;
+      systems.arrest(line);
     }
-    game.arrestTimer = 0;
   }
 
   function advance(dt) {
@@ -141,8 +150,8 @@ export function createSimulation(game, systems) {
     if (onStreet) {
       systems.updateJobs(dt);
       systems.updateMission(dt);
-      if (game.mode === 'play') updateArrest(player, dt);
     }
+    if (game.mode === 'play') updateArrest(player, onStreet, dt);
   }
 
   return {

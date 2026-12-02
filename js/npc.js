@@ -129,10 +129,9 @@ function planWalk(ped, opts = {}) {
     steps,
     away,
   });
-  /* 死胡同节点：唯一能走的边就是刚来的那条 → 抽出来只会原地折返
-     （3 秒净位移≈0，npccheck 记卡住，还会每 10 秒重吸附一次）。
-     直接当「走到头了」处理：进 idle 歇 2~5 秒再重新规划。 */
-  if (raw.length && raw[0].n === ped.lastNode && raw.length === 1) {
+  /* 到了死胡同先停一会儿；醒来后允许沿原路返回。逃跑时直接折返。 */
+  if (!opts.away && raw.length === 1 && raw[0].n === ped.lastNode) {
+    ped.lastNode = null;
     ped.path = [];
     ped.pathCross = [];
     ped.nextNode = null;
@@ -312,6 +311,7 @@ function spreadPanic(ped) {
     if (!o || o === ped || o.dead || o.isGuard) continue;
     if (o.state === 'flee') continue;
     const dx = o.x - ped.x, dz = o.z - ped.z;
+    if (Math.abs(o.y - ped.y) > 3) continue;
     if (dx * dx + dz * dz > 144) continue;      // 12 米
     startPanic(o, randRange(rng, 3, 5), ped.x, ped.z);
   }
@@ -858,8 +858,9 @@ export function spawnPed(x, z, opts = {}) {
     }
   }
 
+  const y = surfaceHeightAt(x, z, opts.nearY);
   const mesh = makePedMesh(opts.tint, role);
-  mesh.position.set(x, surfaceHeightAt(x, z), z);
+  mesh.position.set(x, y, z);
   G.scene.add(mesh);
 
   /* 性格：抽烟的、以及另外约两成人愿意在街上闲站，其余慢慢走 */
@@ -871,7 +872,7 @@ export function spawnPed(x, z, opts = {}) {
     mesh,
     id: pedId,
     role,
-    x, z, y: surfaceHeightAt(x, z),
+    x, y, z,
     angle: rng() * Math.PI * 2,
     speed: 0,
     radius: PED_RADIUS,
@@ -1234,7 +1235,7 @@ function updateFlinch(ped, dt) {
 /**
  * 车流避让：
  *  · 近身重叠仍然推出（原有行为）
- *  · 8 米内、以 > 8 m/s 逼近的车 → 垂直于车道向远离车的一侧让 1.2 米
+ *  · 8 米内的快车预计会扫到行人时，向车道外侧让 1.2 米
  */
 function avoidVehicles(ped, dt) {
   if (!G.vehicles) return;
@@ -1245,18 +1246,16 @@ function avoidVehicles(ped, dt) {
     const d2 = dx * dx + dz * dz;
     if (d2 > 64) continue;                       // 8 米
     if (Math.abs((v.y ?? 0) - (ped.y ?? 0)) > 2.0) continue;
-    const d = Math.sqrt(d2) || 1;
 
     if (ped.dodgeT <= 0 && ped.dodgeCd <= 0) {
       const vx = v.vx || 0, vz = v.vz || 0;
-      const closing = (vx * dx + vz * dz) / d;   // 车朝人开为正
-      if (closing > 8) {
-        const sp = Math.hypot(vx, vz) || 1;
-        const fx = vx / sp, fz = vz / sp;
-        const side = fx * dz - fz * dx;          // 人在车的左/右
-        const sgn = side >= 0 ? 1 : -1;
-        ped.dodgeX = ped.x - fz * sgn * 1.2;
-        ped.dodgeZ = ped.z + fx * sgn * 1.2;
+      const speed2 = vx * vx + vz * vz;
+      const side = vx * dz - vz * dx;
+      const reach = v.spec.wid * 0.5 + ped.radius + 0.3;
+      if (speed2 > 64 && vx * dx + vz * dz > 0 && side * side <= reach * reach * speed2) {
+        const offset = (side >= 0 ? 1.2 : -1.2) / Math.sqrt(speed2);
+        ped.dodgeX = ped.x - vz * offset;
+        ped.dodgeZ = ped.z + vx * offset;
         ped.dodgeT = 0.55;
         ped.dodgeCd = 2.0;
       }
@@ -1441,6 +1440,7 @@ function detectBump(ped, p) {
     /* 高速撞人由 street.js 的 checkPedImpacts 负责；这里只管低速顶到 */
     const sp = Math.abs(car.speed ?? Math.hypot(car.vx || 0, car.vz || 0));
     if (sp < 1.5 || sp > 2.2) return;
+    if (Math.abs((car.y ?? 0) - ped.y) > 2.2) return;
     const h = circleVsOBB(ped.x, ped.z, ped.radius,
       car.x, car.z, car.spec.len * 0.5, car.spec.wid * 0.5, car.angle);
     if (h) triggerBump(ped, car.x, car.z);
@@ -1450,6 +1450,7 @@ function detectBump(ped, p) {
   const d2 = dx * dx + dz * dz;
   if (d2 > 0.81) return;                       // 0.9 m
   if ((p.speed || 0) < 2.5) return;            // 慢走 / 站定不算撞
+  if (Math.abs((p.y ?? 0) - ped.y) > 1.2) return;
   if ((p.vx || 0) * dx + (p.vz || 0) * dz <= 0) return;   // 人不在前进方向
   triggerBump(ped, p.x, p.z);
 }
@@ -1564,6 +1565,9 @@ function applyPedLOD(ped, p) {
 export function updatePeds(dt, ctx) {
   const p = (ctx && ctx.player) || G.player;
   if (!p) return;
+  const aimed = !p.inVehicle && p.ads === true && p.weapon && p.weapon !== 'fists';
+  const aimX = aimed ? Math.sin(p.aimAngle) : 0;
+  const aimZ = aimed ? Math.cos(p.aimAngle) : 0;
 
   pedClock += dt;
   /* 新爆炸 → 30 米内恐慌；每帧只多扫一遍爆炸数组（通常为空） */
@@ -1634,12 +1638,14 @@ export function updatePeds(dt, ctx) {
       ped.hpLast = ped.hp;
     }
 
-    /* 玩家举枪瞄准（非驾车）→ 8 米内路人拔腿就跑；每人每 2 秒最多一次 */
-    if (!p.inVehicle && p.ads === true && p.weapon && p.weapon !== 'fists' && !ped.isGuard) {
-      const now = G.time || 0;
-      const ad = Math.hypot(p.x - ped.x, p.z - ped.z);
-      if (ad < 8 && (ped.aimPanicAt == null || now - ped.aimPanicAt >= 2)) {
-        ped.aimPanicAt = now;
+    /* 近处被枪指着且视线无遮挡，才触发举枪恐慌。 */
+    if (aimed && !ped.isGuard && ped.state !== 'flee') {
+      const dx = ped.x - p.x, dz = ped.z - p.z;
+      const distance2 = dx * dx + dz * dz;
+      const forward = dx * aimX + dz * aimZ;
+      const py = p.y ?? 0;
+      if (distance2 < 64 && forward > 0 && forward * forward >= 0.75 * distance2 &&
+          Math.abs(ped.y - py) < 3 && hasClearSight(p, py + 1.3, ped, ped.y + 1.3)) {
         startPanic(ped, 4, p.x, p.z);
       }
     }
@@ -1731,13 +1737,6 @@ export function updatePeds(dt, ctx) {
       applyAnimation(ped, dt);
       syncMesh(ped, dt);
       continue;
-    }
-
-    // 玩家高速逼近 → 恐慌（与枪声同等对待）
-    if (!ped.isGuard && ped.state !== 'flee') {
-      const pd = Math.hypot(p.x - ped.x, p.z - ped.z);
-      const fast = p.speed > 5.5 || (p.inVehicle && p.speed > 9);
-      if (pd < 12 && fast) startPanic(ped, 5, p.x, p.z);
     }
 
     /* 闲站：走到地方就停下来抽烟 / 聊天；恐慌优先级高于它 */

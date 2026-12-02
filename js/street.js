@@ -29,12 +29,7 @@ export function updateStreetMarkers() {
 
   // 步行靠近可抢车辆时给出简洁提示，同时附近车主受到惊吓
   if (!p.inVehicle) {
-    let nearCar = null, bestD = 4.6;
-    for (const v of G.vehicles) {
-      if (v.destroyed || v.driver === 'player') continue;
-      const d = Math.hypot(v.x - p.x, v.z - p.z);
-      if (d < bestD) { bestD = d; nearCar = v; }
-    }
+    const nearCar = findStealableVehicle(p, G.vehicles);
     if (nearCar && hintTimer <= 0) {
       const el = document.getElementById('hint');
       if (el) {
@@ -206,10 +201,9 @@ export function checkPedImpacts() {
  * 会给空无一人的停放出租车凭空变出一个司机。
  */
 function hasOccupant(v) {
-  if (v.parked) return false;                 // 路边停放车：车主不在车上
+  if (v.parked || v.crewOut || v.roadblock) return false;
   if (v.driver === 'ai') return true;         // 交通车
   if (v.driver === 'pursuit') return true;    // 追捕警车
-  if (v.roadblock) return false;              // 路障车的人已经站在车外了
   if (v.driver) return true;
   return (v.occupants || 0) > 0;
 }
@@ -249,21 +243,23 @@ function ejectDriver(v) {
     }
   }
 
-  const ped = spawnPed(px, pz);
+  const ped = spawnPed(px, pz, { snap: false, nearY: v.y });
   if (!ped) return null;
   ped.angle = a + Math.PI;      // 下车先面朝车头反方向
   spawnPedCar(ped);             // 被抢车的车主：恐慌、跑开
   return ped;
 }
 
-/** 查找最近的可抢车辆（未炸、非玩家当前驾驶） */
+/** 查找同层、能接近车门的最近车辆。 */
 export function findStealableVehicle(player, vehicles) {
-  let best = null, bestD = 4.6;
+  let best = null, bestD2 = 4.6 ** 2;
   for (const v of vehicles) {
-    if (v.destroyed) continue;
-    if (v.driver === 'player') continue;
-    const d = Math.hypot(v.x - player.x, v.z - player.z);
-    if (d < bestD) { bestD = d; best = v; }
+    if (v.destroyed || v.onFire || v.expired || v.driver === 'player' || Math.abs(v.speed) > 6.5) continue;
+    const dx = v.x - player.x, dz = v.z - player.z;
+    const d2 = dx * dx + dz * dz;
+    if (d2 >= bestD2 || Math.abs(v.y - player.y) > 1.65) continue;
+    bestD2 = d2;
+    best = v;
   }
   return best;
 }

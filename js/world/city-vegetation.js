@@ -8,6 +8,11 @@ const TREE_FORMS = [
 ];
 const TREE_LODS = ['near', 'mid', 'far'];
 const TREE_RANGE = { low: [57, 253, 1520], medium: [105, 430, 2350], high: [148, 540, 3050] };
+const TREE_EXTENT = 18; // includes the tallest crown and shader displacement
+const VIEW_TRAVEL = 6;
+const VIEW_TURN = Math.PI / 45;
+const VIEW_TURN_DOT = Math.cos(VIEW_TURN * 0.5);
+const VIEW_ROTATION_MARGIN = 2 * Math.sin(VIEW_TURN * 0.5);
 const ROTATION = Array.from({ length: 256 }, (_, i) => [Math.cos(i * Math.PI / 128), Math.sin(i * Math.PI / 128)]);
 const WIND_GLSL = /* glsl */ `
   #ifdef USE_INSTANCING
@@ -190,35 +195,94 @@ export function createCityVegetation(atlas) {
 
   const group = new THREE.Group();
   group.name = 'Trees';
+  group.matrixAutoUpdate = false;
   const batches = [];
   for (let lod = 0; lod < TREE_LODS.length; lod++) {
     for (let kind = 0; kind < TREE_FORMS.length; kind++) {
-      batches.push({ lod, kind, geo: treeGeometry(TREE_FORMS[kind], kind, lod), trees: [], mesh: null });
+      batches.push({ lod, kind, geo: treeGeometry(TREE_FORMS[kind], kind, lod), trees: [], visibleTrees: [], mesh: null });
     }
   }
   const chunks = new Map(), matrix = new THREE.Matrix4(), tint = new THREE.Color();
   let dirty = true, lastX = Infinity, lastZ = Infinity, lastQuality;
 
-  function sync(x, z, quality) {
-    if (!dirty && quality === lastQuality && (x - lastX) ** 2 + (z - lastZ) ** 2 < 64) return false;
-    const [near, mid, far] = TREE_RANGE[quality] ?? TREE_RANGE.high;
-    const farSq = far * far;
-    for (const batch of batches) batch.trees.length = 0;
-    for (const trees of chunks.values()) {
-      for (const tree of trees) {
-        const d2 = (tree.x - x) ** 2 + (tree.z - z) ** 2;
-        if (d2 > farSq) continue;
-        const nearEdge = near + (tree.lod === 0 ? 11 : 0);
-        const midEdge = mid + (tree.lod === 1 ? 26 : 0);
-        tree.lod = d2 < nearEdge * nearEdge ? 0 : d2 < midEdge * midEdge ? 1 : 2;
-        batches[tree.lod * TREE_FORMS.length + tree.kind].trees.push(tree);
+  const frustum = new THREE.Frustum();
+  const viewPosition = new THREE.Vector3(), viewRotation = new THREE.Quaternion();
+  const projection = new THREE.Matrix4(), clipMatrix = new THREE.Matrix4();
+  let hasView = false;
+
+  function updateView(camera) {
+    if (!camera) {
+      const changed = hasView;
+      hasView = false;
+      return changed;
+    }
+    if (hasView && projection.equals(camera.projectionMatrix) &&
+        viewPosition.distanceToSquared(camera.position) <= VIEW_TRAVEL ** 2 &&
+        Math.abs(viewRotation.dot(camera.quaternion)) >= VIEW_TURN_DOT) return false;
+
+    camera.updateMatrixWorld();
+    viewPosition.copy(camera.position);
+    viewRotation.copy(camera.quaternion);
+    projection.copy(camera.projectionMatrix);
+    frustum.setFromProjectionMatrix(clipMatrix.multiplyMatrices(projection, camera.matrixWorldInverse));
+    hasView = true;
+    return true;
+  }
+
+  function inView({ x, y, z }) {
+    // Allow for rotation and translation since the last cull. The distance
+    // term bounds the plane's shift when its normal rotates by VIEW_TURN.
+    const distance = Math.abs(x - viewPosition.x) + Math.abs(y - viewPosition.y) + Math.abs(z - viewPosition.z);
+    const margin = TREE_EXTENT + VIEW_TRAVEL + VIEW_ROTATION_MARGIN * distance;
+    for (const { normal, constant } of frustum.planes) {
+      if (normal.x * x + normal.y * y + normal.z * z + constant < -margin) return false;
+    }
+    return true;
+  }
+
+  function sync(x, z, quality, camera) {
+    const lodChanged = dirty || quality !== lastQuality || (x - lastX) ** 2 + (z - lastZ) ** 2 >= 64;
+    const hadView = hasView;
+    const viewChanged = updateView(camera);
+    if (!lodChanged && !viewChanged) return false;
+
+    if (lodChanged) {
+      const [near, mid, far] = TREE_RANGE[quality] ?? TREE_RANGE.high;
+      const farSq = far * far;
+      for (const batch of batches) batch.trees.length = 0;
+      for (const trees of chunks.values()) {
+        for (const tree of trees) {
+          const d2 = (tree.x - x) ** 2 + (tree.z - z) ** 2;
+          if (d2 > farSq) continue;
+          const nearEdge = near + (tree.lod === 0 ? 11 : 0);
+          const midEdge = mid + (tree.lod === 1 ? 26 : 0);
+          tree.lod = d2 < nearEdge * nearEdge ? 0 : d2 < midEdge * midEdge ? 1 : 2;
+          batches[tree.lod * TREE_FORMS.length + tree.kind].trees.push(tree);
+        }
       }
     }
+
     for (const batch of batches) {
-      const { lod, kind, geo, trees } = batch;
+      const { lod, kind, geo, visibleTrees } = batch;
+      if (lod === 0 && !lodChanged) continue; // keep every nearby shadow caster
+      let trees = batch.trees;
+      if (lod > 0 && hasView) {
+        let count = 0, changed = lodChanged || !hadView;
+        for (const tree of trees) {
+          if (!inView(tree)) continue;
+          if (visibleTrees[count] !== tree) changed = true;
+          visibleTrees[count++] = tree;
+        }
+        if (!changed && count === visibleTrees.length) continue;
+        visibleTrees.length = count;
+        trees = visibleTrees;
+      }
       let mesh = batch.mesh;
       if (!trees.length) {
-        if (mesh) mesh.visible = false;
+        if (mesh) {
+          mesh.count = 0;
+          mesh.visible = false;
+        }
         continue;
       }
       if (!mesh || mesh.instanceMatrix.count < trees.length) {
@@ -228,6 +292,7 @@ export function createCityVegetation(atlas) {
         }
         mesh = new THREE.InstancedMesh(geo, lod === 0 ? material : distantMaterial, Math.max(32, Math.ceil(trees.length * 1.35)));
         mesh.name = `Canopy#${kind}-${TREE_LODS[lod]}`;
+        mesh.matrixAutoUpdate = false;
         mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
         mesh.customDepthMaterial = depth;
         mesh.receiveShadow = lod === 0;
@@ -256,13 +321,19 @@ export function createCityVegetation(atlas) {
       }
       mesh.boundingSphere.center.set((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5);
       // Include the tallest scaled crown and the maximum shader displacement.
-      mesh.boundingSphere.radius = Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) * 0.5 + 18;
+      mesh.boundingSphere.radius = Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) * 0.5 + TREE_EXTENT;
+      mesh.instanceMatrix.clearUpdateRanges();
+      mesh.instanceMatrix.addUpdateRange(0, trees.length * 16);
       mesh.instanceMatrix.needsUpdate = true;
+      mesh.instanceColor.clearUpdateRanges();
+      mesh.instanceColor.addUpdateRange(0, trees.length * 3);
       mesh.instanceColor.needsUpdate = true;
     }
-    dirty = false;
-    lastX = x; lastZ = z; lastQuality = quality;
-    return true;
+    if (lodChanged) {
+      dirty = false;
+      lastX = x; lastZ = z; lastQuality = quality;
+    }
+    return lodChanged;
   }
 
   return {

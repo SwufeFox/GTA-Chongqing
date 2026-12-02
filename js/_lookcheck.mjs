@@ -67,6 +67,7 @@ const { createContactShadows, contactFade, contactCaps, contactDaylight, CONTACT
 const { createLightPools, poolColor, POOL_RANGE, POOL_CAP, STREAK_CAP } = await import('./render/lightpools.js');
 const { cameraClearFraction } = await import('./render/camera-obstruction.js');
 const { createRenderMotion } = await import('./render/motion.js');
+const { createCityVegetation } = await import('./world/city-vegetation.js');
 const { LAMP, DAY } = await import('./art/palette.js');
 
 let failed = 0;
@@ -307,7 +308,7 @@ const cs = createContactShadows(scene, { tier: 'high' });
   }
   ok(near > 0, '城市有 90 m 内的路灯灯头', String(near));
 
-  const pools = createLightPools(scene, city.lampSpots);
+  const pools = createLightPools(scene, city.queryLampSpots);
   G.timeOfDay = 22;
   city.update(0, 22);
   const lampK = city.lampLevel();
@@ -440,6 +441,31 @@ const cs = createContactShadows(scene, { tier: 'high' });
   mesh.rotation.y = -0.4;
   const forward = new THREE.Vector3(0, 0, 1).applyQuaternion(mesh.quaternion);
   ok(Math.abs(forward.x - Math.sin(-0.4)) < 1e-9, '下一模拟步只更新偏航仍按预期转向');
+}
+
+/* ---------------- 8. 树冠视锥与阴影 ---------------- */
+{
+  const trees = createCityVegetation();
+  trees.setChunk(0, [
+    { x: 0, y: 0, z: -260, hash: 0, kind: 0 },
+    { x: 0, y: 0, z: 260, hash: 1, kind: 0 },
+    { x: 0, y: 0, z: 30, hash: 2, kind: 0 },
+  ]);
+  const eye = new THREE.PerspectiveCamera(60, 1.5, 0.24, 6000);
+  const plantedZ = (mesh) => mesh.instanceMatrix.array[14];
+  trees.sync(0, 0, 'high', eye);
+  const mid = trees.group.getObjectByName('Canopy#0-mid');
+  const near = trees.group.getObjectByName('Canopy#0-near');
+  ok(mid?.count === 1 && plantedZ(mid) === -260, '只提交相机正前方的中景树冠');
+  ok(near?.count === 1 && near.castShadow && plantedZ(near) === 30, '相机背后的近景树仍保留投影');
+  eye.rotateY(Math.PI);
+  trees.sync(0, 0, 'high', eye);
+  ok(mid?.count === 1 && plantedZ(mid) === 260, '原地转身也会刷新中景树冠');
+  trees.sync(0, 0, 'high');
+  ok(mid?.count === 2, '未传相机时保留全部中景树冠');
+  trees.sync(0, 0, 'high', eye);
+  ok(mid?.count === 1 && plantedZ(mid) === 260, '恢复相机后重新剔除镜头外树冠');
+  trees.dispose();
 }
 
 /* ---------------- 结果 ---------------- */

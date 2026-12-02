@@ -8,6 +8,7 @@ import { EffectComposer } from '../vendor/postprocessing/EffectComposer.js';
 import { RenderPass } from '../vendor/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from '../vendor/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from '../vendor/postprocessing/OutputPass.js';
+import './render/local-lights.js';
 import {
   G, initMap, buildColliderIndex, worldToCell, cellToWorld,
   isDrivableAt, terrainHeightAt, surfaceHeightAt, lineOfSight,
@@ -87,6 +88,8 @@ renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.16;
 
 const scene = new THREE.Scene();
+// 世界根节点保持原点。动态子节点仍各自更新矩阵。
+scene.matrixAutoUpdate = false;
 const camera = new THREE.PerspectiveCamera(62, (window.innerWidth || 1280) / (window.innerHeight || 720), 0.24, 6000);
 let camDistCur;
 
@@ -96,6 +99,10 @@ const bloomPass = new UnrealBloomPass(
   new THREE.Vector2(window.innerWidth || 1280, window.innerHeight || 720),
   0.30, 0.45, 0.90
 );
+// The bloom levels only draw full-screen triangles and never sample depth.
+for (const target of [bloomPass.renderTargetBright, ...bloomPass.renderTargetsHorizontal, ...bloomPass.renderTargetsVertical]) {
+  target.depthBuffer = false;
+}
 const outputPass = new OutputPass();
 /* 胶片调色放在 OutputPass 之后（显示域）：
    泛光在线性 HDR 上算，ACES 由 OutputPass 做，最后的 lift/gain/暗角/颗粒
@@ -411,29 +418,34 @@ loadSettings();
 /* ============================================================
    自适应渲染分辨率
    ------------------------------------------------------------
-   集显/移动端的真实瓶颈是像素填充：降低内部渲染分辨率比砍几何更有效，
-   而且画布 CSS 尺寸不变、HUD 是 DOM，不会糊字。
-   - 采样渲染循环里 clock.getDelta() 的真实帧时长（不是 frameCost 探针）
-   - 45 帧滚动中位数，避免单帧卡顿误判
-   - 预算 30 fps（33.3 ms）：>1.15× 降 0.05，<0.85× 升 0.05
-   - 每 0.5 s 最多一步；反向调整前必须有 4 次连续的反向样本（防抖）
-   - 上下限来自 quality.js 的 preset.scale（low 0.60、high 0.75）
+   用实际帧耗时向 60 fps 靠拢。持续超预算时缩小内部画布，
+   帧率稳定三秒后逐步恢复。CSS 尺寸和 DOM 上的 HUD 保持原分辨率。
    ============================================================ */
-const FRAME_BUDGET_MS = 1000 / 30;
+const FRAME_BUDGET_MS = 1000 / 60;
 const SCALE_STEP = 0.05;
 const SCALE_SAMPLES = 45;
 const frameSamples = new Float64Array(SCALE_SAMPLES);
 const frameSorted = new Float64Array(SCALE_SAMPLES);
 let frameSampleCount = 0;
 let frameSampleAt = 0;
+let frameSampleTime = 0;
 let renderScale = 1;          // 当前缩放（1 = 档位允许的原始像素比）
 let basePixelRatio = 1;       // 档位允许的像素比上限
 let adaptEnabled = true;      // false = 冻结自适应分辨率/自动降档（截图 / 基准测试用）
-let lastScaleDir = 0;         // 上一次调整方向：-1 降、+1 升
-let reverseRun = 0;           // 反向样本计数
-let lastScaleStepAt = 0;
+let scaleCheckedAt = 0;
+let stableScaleSince = 0;
+
+function resetFrameSamples() {
+  frameSampleCount = 0;
+  frameSampleAt = 0;
+  frameSampleTime = 0;
+  stableScaleSince = 0;
+}
 
 function pushFrameTime(ms) {
+  // Let sustained missed frames count without reacting to individual stalls.
+  ms = Math.min(ms, FRAME_BUDGET_MS * 3);
+  frameSampleTime += ms - (frameSampleCount === SCALE_SAMPLES ? frameSamples[frameSampleAt] : 0);
   frameSamples[frameSampleAt] = ms;
   frameSampleAt = (frameSampleAt + 1) % SCALE_SAMPLES;
   if (frameSampleCount < SCALE_SAMPLES) frameSampleCount++;
@@ -467,10 +479,11 @@ function applyRenderScale() {
   const preset = QUALITY_PRESETS[settings.quality] || QUALITY_PRESETS.low;
   basePixelRatio = Math.min(window.devicePixelRatio || 1, preset.pixelRatio);
   const dpr = basePixelRatio * renderScale;
-  renderer.setPixelRatio(dpr);
-  // EffectComposer 自己缓存 pixelRatio：必须同步，否则降分辨率只对主渲染生效
-  composer.setPixelRatio(dpr);
-  composer.setSize(window.innerWidth || 1280, window.innerHeight || 720);
+  if (renderer.getPixelRatio() !== dpr) {
+    renderer.setPixelRatio(dpr);
+    // The composer also resizes its targets when the pixel ratio changes.
+    composer.setPixelRatio(dpr);
+  }
   updateScaleLabel();
 }
 
@@ -486,37 +499,37 @@ function ensureScaleLabel() {
   updateScaleLabel();
 }
 
-/** 每帧调用：维护 45 帧中位数并按预算调整渲染缩放 */
+/** 拿满一窗新的帧耗时后，最多每半秒重新判断一次。 */
 function adaptResolution(frameDtMs) {
   if (!adaptEnabled) return;
-  // 后台标签页的 rAF 节流（~1 s/帧）和切回页面时的长帧不代表 GPU 能力
-  if (document.hidden || !(frameDtMs > 0) || frameDtMs > 200) return;
+  if (G.mode !== 'play' || document.hidden) {
+    if (frameSampleCount) resetFrameSamples();
+    return;
+  }
+  if (!(frameDtMs > 0) || frameDtMs > 200) return;
   pushFrameTime(frameDtMs);
   if (frameSampleCount < SCALE_SAMPLES) return;
 
-  const preset = QUALITY_PRESETS[settings.quality] || QUALITY_PRESETS.low;
-  const minScale = preset.scale ? preset.scale.min : 0.60;
-  const med = frameMedian();
-  let want = 0;
-  if (med > FRAME_BUDGET_MS * 1.15) want = -1;
-  else if (med < FRAME_BUDGET_MS * 0.85) want = 1;
-  if (want === 0) { reverseRun = 0; return; }
+  const now = performance.now();
+  if (now - scaleCheckedAt < 500) return;
+  scaleCheckedAt = now;
+  const average = frameSampleTime / SCALE_SAMPLES;
+  const minimum = QUALITY_PRESETS[settings.quality].scale.min;
 
-  // 同向继续；反向必须先攒够 4 个反向样本，杜绝在阈值附近来回抖
-  if (lastScaleDir !== 0 && want !== lastScaleDir) {
-    if (++reverseRun < 4) return;
+  let next = renderScale;
+  if (average > FRAME_BUDGET_MS * 1.11) {
+    stableScaleSince = 0;
+    next = Math.max(minimum, renderScale - SCALE_STEP);
+  } else if (average <= FRAME_BUDGET_MS * 1.03) {
+    stableScaleSince ||= now;
+    if (now - stableScaleSince >= 3000) next = Math.min(1, renderScale + SCALE_STEP);
   } else {
-    reverseRun = 0;
+    stableScaleSince = 0;
   }
-
-  const nowMs = performance.now();
-  if (nowMs - lastScaleStepAt < 500) return;
-  const next = clamp(Math.round((renderScale + want * SCALE_STEP) * 100) / 100, minScale, 1);
-  if (next === renderScale) { lastScaleDir = want; return; }
+  next = Math.round(next * 100) / 100;
+  if (next === renderScale) return;
   renderScale = next;
-  lastScaleDir = want;
-  lastScaleStepAt = nowMs;
-  reverseRun = 0;
+  resetFrameSamples();
   applyRenderScale();
 }
 
@@ -617,7 +630,7 @@ function buildWorld() {
   player.aimAngle = Math.PI;
   placePlayer(player, START_WORLD.x, START_WORLD.z);
 
-  city = buildCity(scene, map, { quality: 'high', playerPos: player, deferChunks: true });
+  city = buildCity(scene, map, { quality: settings.quality, playerPos: player, deferChunks: true });
   G.city = city;
 
   // 建城后报一次资产状态（清单为空时 loaded=0，不影响任何构建步骤）
@@ -644,7 +657,7 @@ function buildWorld() {
   // 接地阴影：车 + 行人各一层 InstancedMesh（最多 2 次 draw call）
   contactShadows = createContactShadows(scene, { tier: settings.quality });
   // 路灯地面光池：夜间 1 次 draw call（贴片假光，不新增真实光源）
-  lightPools = createLightPools(scene, city.lampSpots);
+  lightPools = createLightPools(scene, city.queryLampSpots || city.lampSpots);
   initStreet(scene);
   initJobs(scene);
   initPickups(scene, map);
@@ -2041,7 +2054,6 @@ function render(dtReal, simSteps, alpha) {
   if (bloomToneAcc > 0.3) { bloomToneAcc = 0; syncBloomTone(); }
 
   if (G.mode !== 'title' && G.mode !== 'ending') updateHUD(dtReal);
-  city?.streamFrame?.();
   blendMotion(alpha);
   const wasVisible = player.obj.visible;
 
@@ -2052,6 +2064,7 @@ function render(dtReal, simSteps, alpha) {
     if (G.transit?.cameraPose(camera) || ((G.mode === 'play' || G.mode === 'wasted' || G.mode === 'title') && updateCamera(dtReal))) {
       player.obj.visible = false;
     }
+    city?.streamFrame?.(camera);
     composer.render();
   } finally {
     player.obj.visible = wasVisible;
@@ -2079,7 +2092,7 @@ function loop() {
 
   const steps = frame.advance(frameDt);
 
-  autoDegrade(frameDt);
+  autoDegrade();
   render(frameDt, steps, frame.alpha);
 }
 
@@ -2106,6 +2119,8 @@ async function boot() {
   const ms = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
   console.log(`[assets] 纹理 ${st.loaded.length} 已加载 / ${st.failed.length} 失败${timedOut ? '（超时，先用程序化贴图）' : ''} ${ms}ms`);
 
+  // 在构建城市前选档，避免先生成高档城区再丢弃外圈街区。
+  settings.quality = loadTier();
   buildWorld();
   Input.attach(canvas);
   bindUI();
@@ -2118,8 +2133,7 @@ async function boot() {
   camera.position.set(s.x + 9.5, terrainHeightAt(s.x, s.z) + 2.5, s.z + 7.5);
 
   UI.wanted.innerHTML = '<i></i>'.repeat(5);
-  /* 起始画质：上次存的档位，没有就按硬件猜 */
-  applyQualityTier(loadTier());
+  applyQualityTier(settings.quality);
   loop();
 
   console.log('[雾层九重] 城市已生成:', {
@@ -2162,10 +2176,7 @@ function applyQualityTier(level) {
 
   /* 换档重置自适应缩放：新档位的分辨率上限/下限可能不同 */
   renderScale = 1;
-  lastScaleDir = 0;
-  reverseRun = 0;
-  frameSampleCount = 0;
-  frameSampleAt = 0;
+  resetFrameSamples();
   applyRenderScale();
   ensureScaleLabel();
 
@@ -2201,17 +2212,20 @@ function syncBloomTone() {
   bloomPass.strength = bloomBaseStrength + 0.05 * n;
 }
 
-/**
- * 自动降/升档：滚动 fps 连续低于 26 就降一档，连续高于 55 就升一档（每次会话只升一次）。
- * @param {number} frameDt 本帧真实秒数
- */
+/** 到达档位分辨率下限后仍持续掉帧，再降低特效档位。 */
 let fpsLowRun = 0;
 let fpsHighRun = 0;
 let upgradedThisSession = false;
-function autoDegrade(frameDt) {
-  if (!adaptEnabled || !(frameDt > 0)) return;
-  const fps = 1 / frameDt;
-  if (fps < 26) { fpsLowRun++; fpsHighRun = 0; } else if (fps > 55) { fpsHighRun++; fpsLowRun = 0; } else { fpsLowRun = 0; fpsHighRun = 0; }
+function autoDegrade() {
+  if (!adaptEnabled || frameSampleCount < SCALE_SAMPLES) {
+    fpsLowRun = 0;
+    fpsHighRun = 0;
+    return;
+  }
+  const fps = 1000 * SCALE_SAMPLES / frameSampleTime;
+  const minimum = QUALITY_PRESETS[settings.quality].scale.min;
+  fpsLowRun = fps < 45 && renderScale <= minimum ? fpsLowRun + 1 : 0;
+  fpsHighRun = fps > 55 && renderScale === 1 ? fpsHighRun + 1 : 0;
 
   if (fpsLowRun >= 90 && settings.quality !== 'low') {
     fpsLowRun = 0;
@@ -2517,8 +2531,7 @@ window.NBGame = {
         const preset = QUALITY_PRESETS[settings.quality] || QUALITY_PRESETS.low;
         const minScale = preset.scale ? preset.scale.min : 0.6;
         renderScale = clamp(Math.round(scale * 100) / 100, minScale, 1);
-        lastScaleDir = 0;
-        reverseRun = 0;
+        resetFrameSamples();
         applyRenderScale();
       }
       return {
@@ -2538,7 +2551,10 @@ window.NBGame = {
      *   NBGame.debug.adapt(false) 冻结，NBGame.debug.adapt(true) 恢复
      */
     adapt(on) {
-      if (on !== undefined) adaptEnabled = !!on;
+      if (on !== undefined && adaptEnabled !== !!on) {
+        adaptEnabled = !!on;
+        resetFrameSamples();
+      }
       return adaptEnabled;
     },
 

@@ -102,22 +102,13 @@ function rasterSurfaceHeightInCell(map, fx, fz, cx, cz) {
 function meshHeight(h00, h10, h01, h11, u, v) {
   const N = TERRAIN_SUBDIV;
   const gx = u * N, gz = v * N;
-  const si = Math.min(N - 1, Math.max(0, Math.floor(gx)));
-  const sj = Math.min(N - 1, Math.max(0, Math.floor(gz)));
-  const fu = gx - si, fv = gz - sj;
-  const u0 = si / N, v0 = sj / N, u1 = (si + 1) / N, v1 = (sj + 1) / N;
-  // 同一子格的四个角共享双线性采样，随后按实际三角面插值。
-  const a0 = h00 + (h10 - h00) * u0, a1 = h00 + (h10 - h00) * u1;
-  const b0 = h01 + (h11 - h01) * u0, b1 = h01 + (h11 - h01) * u1;
-  const p10 = a1 + (b1 - a1) * v0, p01 = a0 + (b0 - a0) * v1;
-  let h;
-  if (fu + fv <= 1) {
-    const p00 = a0 + (b0 - a0) * v0;
-    h = p00 * (1 - fu - fv) + p10 * fu + p01 * fv;
-  } else {
-    const p11 = a1 + (b1 - a1) * v1;
-    h = p10 * (1 - fv) + p01 * (1 - fu) + p11 * (fu + fv - 1);
-  }
+  const fu = gx - Math.min(N - 1, Math.floor(gx));
+  const fv = gz - Math.min(N - 1, Math.floor(gz));
+  // 线性坡度在两个三角面上相同，只需把双线性插值的交叉项拉回对角线所在的平面。
+  const du = h10 - h00, dv = h01 - h00;
+  const cross = h11 - h10 - dv;
+  const correction = Math.min(fu * fv, (1 - fu) * (1 - fv)) / (N * N);
+  const h = h00 + du * u + dv * v + cross * (u * v - correction);
   return Number.isFinite(h) ? h : 0;
 }
 

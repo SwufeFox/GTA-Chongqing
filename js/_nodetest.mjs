@@ -342,6 +342,7 @@ const otherMap = {
 const tracked = { ...START_WORLD };
 const other = buildCity(new THREE.Scene(), otherMap, { quality: 'low', playerPos: tracked, deferChunks: true });
 ok('第二个场景不替换游戏地图', G.map === map);
+ok('首帧只构建出生街区及镜头附近的必要地面', other.stats.chunks <= 4, `${other.stats.chunks}`);
 const otherGround = groundMesh(other, tracked);
 if (spawnGround && otherGround) {
   const original = spawnGround.geometry.attributes.position;

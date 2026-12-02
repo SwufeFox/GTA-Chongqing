@@ -1538,7 +1538,7 @@ const _wheelE = new THREE.Euler(0, 0, 0, 'YZX');
 const _wheelP = new THREE.Vector3();
 const _wheelS = new THREE.Vector3(1, 1, 1);
 
-export function updateVehicleModel(mesh, dt, speed, steerAngle, headlights, brakeLight, loadPitch = 0, bodyRoll = 0, suspHeave = 0) {
+export function updateVehicleModel(mesh, dt, speed, steerAngle, headlights, brakeLight, loadPitch = 0, bodyRoll = 0, suspHeave = 0, headlightFault = false, time = 0) {
   const ud = mesh.userData.vparts;
   if (!ud) return false;
 
@@ -1579,9 +1579,14 @@ export function updateVehicleModel(mesh, dt, speed, steerAngle, headlights, brak
     }
   }
 
-  // 车灯：单块网格，刹车/熄灭切换共享材质（不增加绘制次数）
+  // 车灯：单块网格，刹车/熄灭切换共享材质；车头重创后车灯出现 GTA IV 接触不良闪烁
   if (ud.lights) {
-    const lampState = brakeLight ? 2 : (headlights ? 1 : 0);
+    let effHead = headlights;
+    if (effHead && headlightFault && !brakeLight) {
+      const h = Math.sin(time * 23.7) + Math.sin(time * 57.3) * 0.6;
+      if (h > 0.72) effHead = false;
+    }
+    const lampState = brakeLight ? 2 : (effHead ? 1 : 0);
     if (ud.lampState !== lampState) {
       ud.lampState = lampState;
       ud.lights.material = lampState === 2 ? lampBrakeMat : lampState === 1 ? lampMat : lampOffMat;

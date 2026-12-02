@@ -122,7 +122,8 @@ function resize() {
   camera.updateProjectionMatrix();
   renderer.setSize(w, h, false);
   composer.setSize(w, h);
-  bloomPass.resolution.set(w, h);
+  const dpr = renderer.getPixelRatio();
+  bloomPass.setSize(Math.max(160, Math.floor(w * dpr * 0.5)), Math.max(120, Math.floor(h * dpr * 0.5)));
 }
 resize();
 addEventListener('resize', resize);
@@ -483,6 +484,9 @@ function applyRenderScale() {
     renderer.setPixelRatio(dpr);
     // The composer also resizes its targets when the pixel ratio changes.
     composer.setPixelRatio(dpr);
+    const w = Math.max(320, window.innerWidth || 1280);
+    const h = Math.max(240, window.innerHeight || 720);
+    bloomPass.setSize(Math.max(160, Math.floor(w * dpr * 0.5)), Math.max(120, Math.floor(h * dpr * 0.5)));
   }
   updateScaleLabel();
 }
@@ -851,10 +855,17 @@ const combatCtx = {
   },
   onEnterVehicle: (v) => {
     if (boardVehicle(player, v)) G.stats.carsStolen++;
+    lastRadioCar = v;
+    Audio?.setRadioExterior?.(0, 1);
   },
-  onExitVehicle: () => {
+  onExitVehicle: (prevVeh) => {
     renderMotion.clear();
-    Audio?.stopRadio();
+    if (prevVeh && !prevVeh.destroyed) {
+      lastRadioCar = prevVeh;
+    } else {
+      lastRadioCar = null;
+      Audio?.stopRadio();
+    }
   },
   onReloadRequest: () => {
     for (const pk of G.pickups) {
@@ -2022,6 +2033,8 @@ function render(dtReal, simSteps, alpha) {
   // 引擎音是逐帧的参数斜坡（setTargetAtTime）：放渲染侧，
   // 一帧跑多个模拟步时不该把同一个值重复推给音频线程。
   if (G.mode === 'play' && player?.inVehicle) {
+    lastRadioCar = player.inVehicle;
+    Audio?.setRadioExterior?.(0, 1);
     const v = player.inVehicle;
     const throttle = v.throttle;
     const sr = clamp(Math.abs(v.speed) / Math.max(1, v.spec.maxSpeed), 0, 1);
@@ -2029,8 +2042,17 @@ function render(dtReal, simSteps, alpha) {
     Audio?.setEngine(true, v.boosting ? Math.min(1, gearRev + 0.15) : gearRev, Math.max(0, throttle), v.type);
   } else {
     // 暂停 / 商店 / 地图 / 简报 / 过场 / 结算 / 死亡：持续音必须停，
-    // 否则引擎会在菜单后面空转（只有真正在开车时才允许出声）
+    // 若在街上步行且刚下车的载具在 14m 内，保留低通闷响的车外漏音
     Audio?.setEngine(false);
+    if (G.mode === 'play' && lastRadioCar && !lastRadioCar.destroyed && player) {
+      const dist = Math.hypot(player.x - lastRadioCar.x, player.z - lastRadioCar.z);
+      if (dist < 14) {
+        Audio?.setRadioExterior?.(1, clamp(1 - dist / 14, 0, 1) * 0.45);
+      } else {
+        lastRadioCar = null;
+        Audio?.stopRadio();
+      }
+    }
   }
   // 警笛只在街上跑的时候更新；其他模式立即停（暂停菜单里不能继续呜咽）
   if (G.mode === 'play') Audio?.updateSiren();

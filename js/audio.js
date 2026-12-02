@@ -118,6 +118,14 @@
         musicBus = ctx.createGain();
         musicBus.gain.value = musicVolume;
 
+        /* 车外电台漏音滤波器：车内 18 kHz 全通，下车站在车旁时切到 460 Hz 低通闷响 */
+        var musicFilter = ctx.createBiquadFilter();
+        musicFilter.type = 'lowpass';
+        musicFilter.frequency.value = 18000;
+        musicFilter.Q.value = 0.7;
+        var musicExtGain = ctx.createGain();
+        musicExtGain.gain.value = 1.0;
+
         /* 警笛总线：立体声定位，挂在主总线之下（静音主总线时一起静音） */
         sirenBus = ctx.createGain();
         sirenBus.gain.value = 1;
@@ -133,7 +141,11 @@
         buildAmbience(amb);
 
         sfxBus.connect(masterGain);
-        musicBus.connect(masterGain);
+        musicBus.connect(musicFilter);
+        musicFilter.connect(musicExtGain);
+        musicExtGain.connect(masterGain);
+        buildGraph._musicFilter = musicFilter;
+        buildGraph._musicExtGain = musicExtGain;
         sirenBus.connect(sfxBus);
         amb.gain.connect(sfxBus);
         masterGain.connect(comp);
@@ -960,7 +972,7 @@
         {
             name: 'SHANCHENG FM',
             bpm: 104,
-            bars: 8,
+            bars: 16,
             seed: 0x9E3779B9,
             kind: 'synthwave',
             bassWave: 'sawtooth',
@@ -1017,7 +1029,7 @@
             // 隐藏台：第二章解锁后才有，音色比第一个台更暗、更慢
             name: 'DEEP FREQUENCY',
             bpm: 92,
-            bars: 8,
+            bars: 16,
             seed: 0x165667B1,
             kind: 'synthwave',
             bassWave: 'sawtooth',
@@ -1071,15 +1083,27 @@
                         dur: stepDur * 0.92,
                         vel: (s % 4 === 0) ? 0.95 : 0.65
                     };
-                    /* GTA IV 暗调都市小调主题动机（8 小节结构化呼应乐句） */
+                    /* GTA IV 暗调都市小调主题动机（16 小节 A/B 段呼应 + 后 8 小节高八度钢琴主题） */
                     var motifIdx = (bar % 2 === 0) ? [0, -1, -1, 1, -1, -1, 2, -1, 1, -1, 0, -1, -1, -1, 2, -1]
                                                    : [2, -1, -1, 1, -1, 0, -1, -1, 0, -1, -1, 1, -1, -1, -1, -1];
                     var mPick = motifIdx[s];
                     if (mPick >= 0) {
-                        stp.arp.push({ midi: chord.root + tones[mPick] + 12, dur: stepDur * 2.4, vel: 0.54 });
-                    } else if (rnd() < 0.14) {
+                        stp.arp.push({
+                            midi: chord.root + tones[mPick] + (bar >= 8 ? 24 : 12),
+                            dur: stepDur * (bar >= 8 ? 3.0 : 2.4),
+                            vel: bar >= 8 ? 0.56 : 0.52,
+                            kind: bar >= 8 ? 'piano' : 'pluck'
+                        });
+                    } else if (bar >= 8 && (s === 2 || s === 10)) {
+                        stp.arp.push({
+                            midi: chord.root + tones[s === 2 ? 2 : 1] + 12,
+                            dur: stepDur * 2.2,
+                            vel: 0.42,
+                            kind: 'piano'
+                        });
+                    } else if (rnd() < 0.12) {
                         var pick = tones[Math.floor(rnd() * tones.length)];
-                        stp.arp.push({ midi: chord.root + pick + 12, dur: stepDur * 1.15, vel: 0.36 });
+                        stp.arp.push({ midi: chord.root + pick + 12, dur: stepDur * 1.15, vel: 0.34 });
                     }
                 }
                 steps[base].chord = {
@@ -1290,6 +1314,34 @@
         osc.stop(time + dur + 0.02);
         sub.stop(time + dur + 0.02);
         register(gen, osc, [osc, sub, subG, lp, g], [osc, sub]);
+    }
+
+    /* GTA IV 式冷峻钢琴拨弦音色（基音 + 八度泛音 + 轻失谐敲击） */
+    function rPiano(gen, time, midi, dur, vel) {
+        var f = midiToFreq(midi);
+        var o1 = ctx.createOscillator();
+        var o2 = ctx.createOscillator();
+        var lp = ctx.createBiquadFilter();
+        var g = ctx.createGain();
+        o1.type = 'triangle';
+        o1.frequency.value = f;
+        o2.type = 'sine';
+        o2.frequency.value = f * 2.002;
+        lp.type = 'lowpass';
+        lp.frequency.setValueAtTime(Math.min(5200, f * 7), time);
+        lp.frequency.exponentialRampToValueAtTime(Math.max(260, f * 1.6), time + dur);
+        g.gain.setValueAtTime(0.0001, time);
+        g.gain.linearRampToValueAtTime(vel, time + 0.006);
+        g.gain.exponentialRampToValueAtTime(0.0001, time + dur);
+        o1.connect(lp);
+        o2.connect(lp);
+        lp.connect(g);
+        g.connect(gen.gain);
+        o1.start(time);
+        o2.start(time);
+        o1.stop(time + dur + 0.03);
+        o2.stop(time + dur + 0.03);
+        register(gen, o1, [o1, o2, lp, g], [o1, o2]);
     }
 
     function rPluck(gen, time, midi, dur, vel, bright) {
@@ -1508,7 +1560,12 @@
             rBass(gen, time, step.bass.midi, step.bass.dur, step.bass.vel * 0.26, station.bassWave);
         }
         for (var i = 0; i < step.arp.length; i++) {
-            rPluck(gen, time, step.arp[i].midi, step.arp[i].dur, step.arp[i].vel * 0.30, 7);
+            var a = step.arp[i];
+            if (a.kind === 'piano') {
+                rPiano(gen, time, a.midi, a.dur, a.vel * 0.34);
+            } else {
+                rPluck(gen, time, a.midi, a.dur, a.vel * 0.30, 7);
+            }
         }
         if (step.chord) {
             var c = step.chord;
@@ -2055,6 +2112,19 @@
         } catch (e) { /* 忽略 */ }
     }
 
+    /** 车外电台漏音控制：muffle01=0 车内清晰 / 1 车外低通 460Hz；distGain01 控制距离衰减 */
+    function setRadioExterior(muffle01, distGain01) {
+        if (!ctx || !buildGraph._musicFilter || !buildGraph._musicExtGain) { return; }
+        var m = clamp01(muffle01);
+        var dg = clamp01(distGain01 === undefined ? 1 : distGain01);
+        var cutoff = 18000 * Math.pow(460 / 18000, m);
+        var t = ctx.currentTime;
+        try {
+            buildGraph._musicFilter.frequency.setTargetAtTime(cutoff, t, 0.14);
+            buildGraph._musicExtGain.gain.setTargetAtTime(dg, t, 0.14);
+        } catch (e) { /* 忽略 */ }
+    }
+
     function now() {
         return ctx ? ctx.currentTime : 0;
     }
@@ -2089,6 +2159,7 @@
         setMusicVolume: setMusicVolume,
         setSfxVolume: setSfxVolume,
         setRadioSignal: setRadioSignal,
+        setRadioExterior: setRadioExterior,
         now: now,
         suspend: suspend,
         resume: resume,

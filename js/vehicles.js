@@ -911,7 +911,8 @@ function updateVehiclePose(v, dt, lat, longitudinalAccel, surfaceY) {
 
   const y = vehicleModelRenderY(v.modelMotion, dt, v.speed, v.x, v.y, G.time) + (v.suspHeave || 0);
   v.mesh.position.set(v.x, y, v.z);
-  v.mesh.rotation.set((v.bodyRoll || 0) + (v.terrainRoll || 0), -v.angle, v.pitch + v.loadPitch, 'YZX');
+  const dmgRoll = v._dmgTilt || 0;
+  v.mesh.rotation.set((v.bodyRoll || 0) + (v.terrainRoll || 0) + dmgRoll, -v.angle, v.pitch + v.loadPitch, 'YZX');
   applyVehicleDoorPose(v.mesh, v.doorSide, v.doorOpen);
 }
 
@@ -920,7 +921,8 @@ function updateVehicleVisual(v, dt, lat, longitudinalAccel, surfaceY) {
   if (!v.mesh) return;
   updateVehiclePose(v, dt, lat, longitudinalAccel, surfaceY);
   const steerAngle = (v.steerCur ?? v.steer) * 0.5;
-  if (!updateVehicleModel(v.mesh, dt, v.speed, steerAngle, v.headlights, v.brakeLight, v.loadPitch || 0, v.bodyRoll || 0, v.suspHeave || 0)) return;
+  const fault = v.headlightFault || v.hp < 55;
+  if (!updateVehicleModel(v.mesh, dt, v.speed, steerAngle, v.headlights, v.brakeLight, v.loadPitch || 0, v.bodyRoll || 0, v.suspHeave || 0, fault, G.time)) return;
   tickVehicleLOD(v);
 
   const sirenActive = v.sirenOn || (v.type === 'ambulance' && v.driver != null);
@@ -2013,6 +2015,11 @@ export function resolveVehicleCollisions() {
         b.vz -= h.nz * imp * wb;
 
         if (impact > 2.2) {
+          if (impact > 6.5) {
+            a.headlightFault = true; b.headlightFault = true;
+            if (!a._dmgTilt) a._dmgTilt = ((a.angle % 2) > 1 ? 1 : -1) * 0.024;
+            if (!b._dmgTilt) b._dmgTilt = ((b.angle % 2) > 1 ? 1 : -1) * 0.024;
+          }
           kickVehicleModelImpact(a.modelMotion, impact * wa);
           kickVehicleModelImpact(b.modelMotion, impact * wb);
           /* GTA IV 撞击悬架余震：重撞时触发车身弹簧俯仰/侧倾抖动 */

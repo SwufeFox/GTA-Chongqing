@@ -77,6 +77,66 @@ export function addBuildingRoof(builder, record, undersideY) {
   }
   const metal = style === FACADE.workshop || building.roofMaterial === 'metal';
   builder.styleFaces(first, metal ? FACADE.metalRoof : FACADE.concreteRoof);
+
+  /* 平顶山城楼顶机械间/电梯间与水箱剪影（合并入同块几何，0 额外 draw call） */
+  if (!underside && !metal && contours.length === 1 && contours[0].length >= 4 && contours[0].length <= 8) {
+    const outer = contours[0];
+    let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+    let cx = 0, cz = 0;
+    for (let i = 0; i < outer.length; i++) {
+      const pt = outer[i];
+      if (pt.x < minX) minX = pt.x;
+      if (pt.x > maxX) maxX = pt.x;
+      if (pt.y < minZ) minZ = pt.y;
+      if (pt.y > maxZ) maxZ = pt.y;
+      cx += pt.x;
+      cz += pt.y;
+    }
+    cx /= outer.length;
+    cz /= outer.length;
+    const spanX = maxX - minX, spanZ = maxZ - minZ;
+    const hash = Math.abs(Math.imul(Math.round(cx * 3) ^ Math.imul(Math.round(cz * 5), 0x45d9f3b), 0x27d4eb2d));
+    if (spanX > 9.5 && spanZ > 9.5 && (hash & 3) !== 0) {
+      const bw = clamp(spanX * 0.24, 2.4, 5.2);
+      const bd = clamp(spanZ * 0.24, 2.2, 4.8);
+      const bh = 1.9 + ((hash >>> 4) % 3) * 0.55;
+      addRoofBox(builder, cx, roofY, cz, bw, bh, bd, FACADE.plinth);
+      if (spanX > 15 && spanZ > 15) {
+        const ox = ((hash & 8) ? 1 : -1) * Math.min(spanX * 0.22, bw * 0.85);
+        addRoofBox(builder, cx + ox, roofY, cz, 1.5, 1.15, 1.2, FACADE.metalRoof);
+      }
+    }
+  }
+}
+
+function addRoofBox(builder, cx, baseY, cz, w, h, d, style) {
+  const hx = w * 0.5, hz = d * 0.5, topY = baseY + h;
+  const x0 = cx - hx, x1 = cx + hx, z0 = cz - hz, z1 = cz + hz;
+  const start = builder.count;
+  const cTop = [0.78, 0.77, 0.74];
+  const cSide = [0.64, 0.63, 0.60];
+  // 顶面
+  builder.vertex(x0, topY, z0, 0, 1, 0, 0, 0, cTop);
+  builder.vertex(x0, topY, z1, 0, 1, 0, 0, d / 3, cTop);
+  builder.vertex(x1, topY, z1, 0, 1, 0, w / 3, d / 3, cTop);
+  builder.vertex(x1, topY, z0, 0, 1, 0, w / 3, 0, cTop);
+  builder.quad(start, start + 1, start + 2, start + 3);
+  // 四个侧面
+  const sides = [
+    [x0, z1, x1, z1, 0, 1, w],
+    [x1, z0, x0, z0, 0, -1, w],
+    [x1, z1, x1, z0, 1, 0, d],
+    [x0, z0, x0, z1, -1, 0, d],
+  ];
+  for (const [ax, az, bx, bz, nx, nz, len] of sides) {
+    const s = builder.count;
+    builder.vertex(ax, baseY, az, nx, 0, nz, 0, 0, cSide);
+    builder.vertex(bx, baseY, bz, nx, 0, nz, len / 3, 0, cSide);
+    builder.vertex(bx, topY, bz, nx, 0, nz, len / 3, h / 3, cSide);
+    builder.vertex(ax, topY, az, nx, 0, nz, 0, h / 3, cSide);
+    builder.quad(s, s + 1, s + 2, s + 3);
+  }
+  builder.styleFaces(start, style);
 }
 
 export function addRoofFascia(builder, edge, y, pitched) {

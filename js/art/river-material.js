@@ -84,6 +84,18 @@ const fragmentShader = /* glsl */ `
     float glint = pow(sunAlignment, mix(64.0, 26.0, rain));
     color += sunColor * glint * aboveHorizon * (0.06 + 0.30 * day) * (1.0 - 0.79 * rain);
 
+    // 夜间两江沿岸钠灯与霓虹倒影波光（GTA4 暗夜海港 + 重庆两江夜景层次）
+    float nightFactor = clamp(1.0 - day * 1.45, 0.0, 1.0);
+    if (nightFactor > 0.01) {
+      vec2 shimmerUv = worldXZ * 0.032 + normal.xz * 7.5;
+      float bandA = sin(shimmerUv.x * 2.1 + shimmerUv.y * 0.7 + wavePhase.x * 0.6);
+      float bandB = sin(shimmerUv.x * 0.9 - shimmerUv.y * 2.6 + wavePhase.y * 0.8);
+      float sparkle = smoothstep(0.42, 0.96, bandA * 0.55 + bandB * 0.45);
+      float shoreGlow = (0.18 + 0.82 * margin) * (0.35 + 0.65 * fresnel);
+      vec3 cityHue = mix(vec3(1.0, 0.58, 0.22), vec3(0.92, 0.28, 0.36), smoothstep(0.65, 0.95, bandB));
+      color += cityHue * sparkle * shoreGlow * nightFactor * (0.14 + 0.10 * rain);
+    }
+
     gl_FragColor = vec4(color, 1.0);
     #include <tonemapping_fragment>
     #include <colorspace_fragment>

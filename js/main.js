@@ -747,8 +747,10 @@ function updateCamera(dt) {
   const speedRatio = inVeh ? clamp(Math.abs(player.inVehicle.speed) / (player.inVehicle.spec?.maxSpeed || 34), 0, 1) : 0;
   // 步行时用玩家选的镜头预设；车内保持原有跟随距离（驾驶视角要稳定）
   const preset = CAM_PRESETS[settings.camPreset] || CAM_PRESETS[1];
-  const wantDist = G.mode === 'wasted' ? 7.2 : (inVeh ? (6.8 + speedRatio * 1.5) : (ads ? 2.7 : preset.dist));
-  const wantHigh = G.mode === 'wasted' ? 2.2 : (inVeh ? 2.45 : (ads ? 1.62 : preset.high));
+  /* GTA IV 风格低视角厚重追尾镜头：急加速略微拉远凸显推背感，重刹略微贴近车尾 */
+  const vehPitchPush = inVeh ? clamp(-(player.inVehicle.loadPitch || 0) * 6.5, -0.45, 0.55) : 0;
+  const wantDist = G.mode === 'wasted' ? 7.2 : (inVeh ? (6.45 + speedRatio * 1.65 + vehPitchPush) : (ads ? 2.7 : preset.dist));
+  const wantHigh = G.mode === 'wasted' ? 2.2 : (inVeh ? (2.18 - speedRatio * 0.14) : (ads ? 1.62 : preset.high));
   const wantShoulder = ads ? 0.62 : 0;
   // 步行冲刺 / 重机加速时给流畅 FOV 推进
   const runRatio = inVeh ? 0 : clamp(Math.hypot(player.vx || 0, player.vz || 0) / 8.2, 0, 1);
@@ -778,13 +780,14 @@ function updateCamera(dt) {
   cameraGoal.set(tx + shX + Math.sin(activeYaw) * back, ty + camHeight + up,
     tz + shZ + Math.cos(activeYaw) * back);
 
-  // 镜头震动（开枪后坐 / 撞车 / 爆炸）
+  // GTA IV 厚重碰撞与开火镜头顿挫（低频沉重晃动 + 细节抖动）
   if (G.camShake > 0) {
-    const s = G.camShake * 0.35;
-    cameraGoal.x += (Math.random() - 0.5) * s;
-    cameraGoal.y += (Math.random() - 0.5) * s * 0.7;
-    cameraGoal.z += (Math.random() - 0.5) * s;
-    G.camShake = Math.max(0, G.camShake - dt * 2.8);
+    const s = G.camShake * 0.36;
+    const thud = Math.sin(G.time * 42) * s * 0.45;
+    cameraGoal.x += thud + (Math.random() - 0.5) * s * 0.65;
+    cameraGoal.y += Math.cos(G.time * 34) * s * 0.35 + (Math.random() - 0.5) * s * 0.45;
+    cameraGoal.z += (Math.random() - 0.5) * s * 0.65;
+    G.camShake = Math.max(0, G.camShake - dt * 2.6);
   }
 
   // 拉近立即生效，障碍移开后再缓动回弹。
@@ -792,8 +795,9 @@ function updateCamera(dt) {
   camDistCur = Math.min(allowed, damp(camDistCur, allowed, 3.5, dt));
   camera.position.lerpVectors(cameraAnchor, cameraGoal, camDistCur / camDistance);
 
-  // 看向玩家胸口/车顶稍上方（ADS 带右肩偏移，驾驶转向时轻微前瞻）
-  const lookAhead = inVeh ? clamp((player.inVehicle.steerCur || 0) * speedRatio * 0.55, -0.65, 0.65) : 0;
+  // 看向玩家胸口/车顶稍上方（ADS 带右肩偏移，GTA IV 过弯侧倾与漂移前瞻）
+  const driftSway = inVeh ? clamp((player.inVehicle.bodyRoll || 0) * 2.4, -0.35, 0.35) : 0;
+  const lookAhead = inVeh ? clamp((player.inVehicle.steerCur || 0) * speedRatio * 0.62 + driftSway, -0.82, 0.82) : 0;
   const laX = Math.cos(activeYaw) * lookAhead;
   const laZ = -Math.sin(activeYaw) * lookAhead;
   cameraTarget.set(tx + shX + laX, lookY, tz + shZ + laZ);

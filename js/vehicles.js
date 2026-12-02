@@ -48,11 +48,37 @@ export const VEHICLE_TYPES = {
 };
 
 /* 玩家车辆的踏板、方向盘与悬架响应。AI 仍按各车型的巡航制动力控制。 */
-const SEDAN_HANDLING = { steerRate: 10, brakeScale: 0.48, wetLoss: 0.30, pitchGain: 0.0055, pitchRate: 11, pitchMax: 0.065 };
+const SEDAN_HANDLING = {
+  steerRate: 10, brakeScale: 0.48, wetLoss: 0.30,
+  pitchGain: 0.0068, pitchRate: 11, pitchMax: 0.078,
+  rollGain: 0.0165, rollMax: 0.115, springK: 64, springD: 9.6,
+};
 const PLAYER_HANDLING = {
-  sports: { steerRate: 17, brakeScale: 0.50, wetLoss: 0.22, pitchGain: 0.0032, pitchRate: 17, pitchMax: 0.045 },
-  truck: { steerRate: 5.5, brakeScale: 0.52, wetLoss: 0.38, pitchGain: 0.0105, pitchRate: 6.5, pitchMax: 0.100 },
-  moto: { steerRate: 12, brakeScale: 0.62, wetLoss: 0.28, pitchGain: 0.0055, pitchRate: 13, pitchMax: 0.060 },
+  sports: {
+    steerRate: 17, brakeScale: 0.50, wetLoss: 0.22,
+    pitchGain: 0.0036, pitchRate: 17, pitchMax: 0.048,
+    rollGain: 0.0095, rollMax: 0.068, springK: 105, springD: 15.5,
+  },
+  muscle: {
+    steerRate: 11, brakeScale: 0.47, wetLoss: 0.32,
+    pitchGain: 0.0084, pitchRate: 10, pitchMax: 0.095,
+    rollGain: 0.0180, rollMax: 0.122, springK: 54, springD: 8.4,
+  },
+  suv: {
+    steerRate: 8.5, brakeScale: 0.49, wetLoss: 0.32,
+    pitchGain: 0.0092, pitchRate: 8.5, pitchMax: 0.104,
+    rollGain: 0.0195, rollMax: 0.128, springK: 50, springD: 8.2,
+  },
+  truck: {
+    steerRate: 5.5, brakeScale: 0.52, wetLoss: 0.38,
+    pitchGain: 0.0128, pitchRate: 6.5, pitchMax: 0.124,
+    rollGain: 0.0205, rollMax: 0.128, springK: 48, springD: 7.4,
+  },
+  moto: {
+    steerRate: 12, brakeScale: 0.62, wetLoss: 0.28,
+    pitchGain: 0.0058, pitchRate: 13, pitchMax: 0.064,
+    rollGain: 0.0120, rollMax: 0.440, springK: 86, springD: 12.8,
+  },
 };
 /* ------------------------------------------------------------
    常量
@@ -60,6 +86,7 @@ const PLAYER_HANDLING = {
 const LANE_OFFSET = 2.5;      // 靠右行驶的车道偏移（单位：米）
 const MAX_TRAFFIC = 24;       // 交通车总数上限（真实路网 + 大图，20 辆仍够热闹）
 const FAR_LOD = 80;           // 超过该距离的 AI 车降频更新
+const FAR_LOD_SQ = FAR_LOD * FAR_LOD;
 /* 拟合四角的路面倾角，并剔除台阶、路缘等局部高度突变。 */
 const MAX_CORNER_STEP = 0.12;
 const MAX_ROLL = 0.12;    // 6.9°
@@ -503,9 +530,13 @@ export function updateVehicle(v, dt, ctx) {
     } else {
       v.speed = 0; v.vx = 0; v.vz = 0;
       v.throttle = 0; v.brake = 0; v.steer = 0;
-      // 被别车撞开（resolveVehicleCollisions 推了位置）时，网格跟上即可
+      // 被别车撞开（resolveVehicleCollisions 推了位置）或车门/撞击动画中才同步网格，其余静止帧直接跳过
       if (v.mesh) {
-        updateVehiclePose(v, dt, 0, 0);
+        const moved = v._parkedX !== v.x || v._parkedZ !== v.z || v._parkedA !== v.angle;
+        if (moved || v.doorOpen > 0.001 || (v.modelMotion && v.modelMotion.impactTime > 0)) {
+          v._parkedX = v.x; v._parkedZ = v.z; v._parkedA = v.angle;
+          updateVehiclePose(v, dt, 0, 0);
+        }
         tickVehicleLOD(v);
       }
       return;
@@ -524,7 +555,8 @@ export function updateVehicle(v, dt, ctx) {
       /* 路口里（连接段 / 正在进弯）的车不降频：圆弧半径只有 2.5–3.5 m，
          0.1 s 一步的降频积分根本转不过来，实测被甩到 6 m 外。v.hot 由
          aiControl 每次更新时写好，最多旧 0.25 s。 */
-      if (!v.hot && Math.hypot(v.x - pl.x, v.z - pl.z) > FAR_LOD) {
+      const ldx = v.x - pl.x, ldz = v.z - pl.z;
+      if (!v.hot && (ldx * ldx + ldz * ldz) > FAR_LOD_SQ) {
         v.lodAcc += dt;
         if (v.lodAcc < 0.25) return;
         /* 远处车攒够 0.25 s 才更新一次。但转向 / 转向速率是按 dt 积分的，
@@ -645,13 +677,17 @@ export function updateVehicle(v, dt, ctx) {
       || !isDrivableAt(nx + noseX, nz + noseZ, true)
       || !isDrivableAt(nx - noseX, nz - noseZ, true);
     if (!offRoad && (nx !== v.x || nz !== v.z)) {
-      // 坡度按「抬升 / 实际走的距离」算，而不是按格子高度差一刀切
-      const run = Math.hypot(nx - v.x, nz - v.z);
-      const startY = surfaceHeightAt(v.x, v.z, v.y, roadId);
+      // 坡度按「抬升 / 实际走的距离」算；复用上帧终点缓存高度以省掉每步一次 surfaceHeightAt 查询
+      const rdx = nx - v.x, rdz = nz - v.z;
+      const run = Math.sqrt(rdx * rdx + rdz * rdz);
+      const startY = (v._surfX === v.x && v._surfZ === v.z && v._surfY !== undefined)
+        ? v._surfY
+        : surfaceHeightAt(v.x, v.z, v.y, roadId);
       const destY = surfaceHeightAt(nx, nz, startY, roadId);
       const slope = (destY - startY) / Math.max(0.2, run);
       steepBlocked = slope > 0.8;
       surfaceY = steepBlocked ? startY : destY;
+      if (!steepBlocked) { v._surfX = nx; v._surfZ = nz; v._surfY = destY; }
     }
   }
   if (offRoad) {
@@ -813,17 +849,46 @@ export function updateVehicle(v, dt, ctx) {
 }
 
 function updateVehiclePose(v, dt, lat, longitudinalAccel, surfaceY) {
-  /* 侧倾 / 俯仰都从实际加速度推：横向加速度把车身压向弯外（负号 = 外倾），
-     纵向加速度让车头在加速时抬起、刹车时下沉。 */
+  /* GTA IV 风格二阶弹簧阻尼悬架：
+     玩家车辆启用欠阻尼弹簧（急刹点头回弹、过弯厚重外倾、坡顶起伏压缩），
+     AI 车辆保留轻量一阶阻尼以节省每步 CPU。 */
   const latAccel = lat * Math.abs(v.speed);
   const suspension = PLAYER_HANDLING[v.type] || SEDAN_HANDLING;
-  const loadPitch = clamp(longitudinalAccel * suspension.pitchGain, -suspension.pitchMax, suspension.pitchMax);
-  v.loadPitch = damp(v.loadPitch, loadPitch, suspension.pitchRate, dt);
-  if (v.type === 'moto') {
-    const lean = clamp(-lat / 7.5 - (v.steerCur || 0) * 0.28, -0.44, 0.44);
-    v.bodyRoll = damp(v.bodyRoll, lean, 9, dt);
+  const targetPitch = clamp(longitudinalAccel * suspension.pitchGain, -suspension.pitchMax, suspension.pitchMax);
+  if (v.driver === 'player') {
+    const step = Math.min(dt, 0.05);
+    const k = suspension.springK || 58;
+    const d = suspension.springD || 9.2;
+    v.pitchVel = (v.pitchVel || 0) + ((targetPitch - (v.loadPitch || 0)) * k - (v.pitchVel || 0) * d) * step;
+    v.loadPitch = clamp((v.loadPitch || 0) + v.pitchVel * step, -suspension.pitchMax * 1.25, suspension.pitchMax * 1.25);
+
+    if (v.type === 'moto') {
+      const lean = clamp(-lat / 7.2 - (v.steerCur || 0) * 0.30, -0.44, 0.44);
+      v.bodyRoll = damp(v.bodyRoll || 0, lean, 9.5, step);
+    } else {
+      const targetRoll = clamp(-latAccel * (suspension.rollGain || 0.0165), -(suspension.rollMax || 0.115), suspension.rollMax || 0.115);
+      v.rollVel = (v.rollVel || 0) + ((targetRoll - (v.bodyRoll || 0)) * (k * 0.82) - (v.rollVel || 0) * (d * 0.88)) * step;
+      v.bodyRoll = clamp((v.bodyRoll || 0) + v.rollVel * step, -(suspension.rollMax || 0.115) * 1.2, (suspension.rollMax || 0.115) * 1.2);
+    }
+    /* 山城坡顶/桥缝垂直悬架压缩与回弹 */
+    const curY = v.y ?? 0;
+    const prevY = v._prevPoseY ?? curY;
+    const vyDiff = (curY - prevY) / Math.max(step, 0.008);
+    const prevVy = v._prevPoseVy ?? vyDiff;
+    const ay = clamp((vyDiff - prevVy) / Math.max(step, 0.012), -18, 18);
+    v._prevPoseY = curY;
+    v._prevPoseVy = vyDiff;
+    v.heaveVel = (v.heaveVel || 0) + (-ay * 0.0065 - (v.suspHeave || 0) * (k * 1.15) - (v.heaveVel || 0) * (d * 1.05)) * step;
+    v.suspHeave = clamp((v.suspHeave || 0) + v.heaveVel * step, -0.075, 0.065);
   } else {
-    v.bodyRoll = damp(v.bodyRoll, clamp(-latAccel * 0.012, -0.09, 0.09), 7, dt);
+    v.loadPitch = damp(v.loadPitch || 0, targetPitch, suspension.pitchRate, dt);
+    v.suspHeave = 0;
+    if (v.type === 'moto') {
+      const lean = clamp(-lat / 7.5 - (v.steerCur || 0) * 0.28, -0.44, 0.44);
+      v.bodyRoll = damp(v.bodyRoll || 0, lean, 9, dt);
+    } else {
+      v.bodyRoll = damp(v.bodyRoll || 0, clamp(-latAccel * 0.012, -0.09, 0.09), 7, dt);
+    }
   }
   /* 侧翻自救：车身悬在离地 1.2 m 以上超过 1.2 s（掉出路面 / 卡在坡边 /
      被撞翻）→ 3 s 内把车放回地面并翻正，期间车已停稳，下车不再算跳车摔伤。 */
@@ -844,7 +909,7 @@ function updateVehiclePose(v, dt, lat, longitudinalAccel, surfaceY) {
     v.upsideTimer = 0;
   }
 
-  const y = vehicleModelRenderY(v.modelMotion, dt, v.speed, v.x, v.y, G.time);
+  const y = vehicleModelRenderY(v.modelMotion, dt, v.speed, v.x, v.y, G.time) + (v.suspHeave || 0);
   v.mesh.position.set(v.x, y, v.z);
   v.mesh.rotation.set((v.bodyRoll || 0) + (v.terrainRoll || 0), -v.angle, v.pitch + v.loadPitch, 'YZX');
   applyVehicleDoorPose(v.mesh, v.doorSide, v.doorOpen);
@@ -855,7 +920,7 @@ function updateVehicleVisual(v, dt, lat, longitudinalAccel, surfaceY) {
   if (!v.mesh) return;
   updateVehiclePose(v, dt, lat, longitudinalAccel, surfaceY);
   const steerAngle = (v.steerCur ?? v.steer) * 0.5;
-  if (!updateVehicleModel(v.mesh, dt, v.speed, steerAngle, v.headlights, v.brakeLight)) return;
+  if (!updateVehicleModel(v.mesh, dt, v.speed, steerAngle, v.headlights, v.brakeLight, v.loadPitch || 0, v.bodyRoll || 0, v.suspHeave || 0)) return;
   tickVehicleLOD(v);
 
   const sirenActive = v.sirenOn || (v.type === 'ambulance' && v.driver != null);
@@ -910,16 +975,22 @@ function updateVehicleVisual(v, dt, lat, longitudinalAccel, surfaceY) {
   const ltx = v.x - c * wx - rx * wz, ltz = v.z - s * wx - rz * wz;
   const rtx = v.x - c * wx + rx * wz, rtz = v.z - s * wx + rz * wz;
   if (skidding) {
-    if (v._prevTire && Math.hypot(ltx - v._prevTire[0], ltz - v._prevTire[1]) >= 0.32) {
-      const groundY = v.y ?? surfaceHeightAt(v.x, v.z);
-      addSkidMark(v._prevTire[0], v._prevTire[1], ltx, ltz, groundY);
-      if (wz > 0.05) addSkidMark(v._prevTire[2], v._prevTire[3], rtx, rtz, groundY);
-      v._prevTire = [ltx, ltz, rtx, rtz];
-    } else if (!v._prevTire) {
-      v._prevTire = [ltx, ltz, rtx, rtz];
+    if (!v._prevTireBuf) v._prevTireBuf = new Float64Array(4);
+    const pt = v._prevTireBuf;
+    if (v._hasPrevTire) {
+      const dtx = ltx - pt[0], dtz = ltz - pt[1];
+      if (dtx * dtx + dtz * dtz >= 0.1024) {
+        const groundY = v.y ?? surfaceHeightAt(v.x, v.z);
+        addSkidMark(pt[0], pt[1], ltx, ltz, groundY);
+        if (wz > 0.05) addSkidMark(pt[2], pt[3], rtx, rtz, groundY);
+        pt[0] = ltx; pt[1] = ltz; pt[2] = rtx; pt[3] = rtz;
+      }
+    } else {
+      pt[0] = ltx; pt[1] = ltz; pt[2] = rtx; pt[3] = rtz;
+      v._hasPrevTire = true;
     }
   } else {
-    v._prevTire = null;
+    v._hasPrevTire = false;
   }
 
   if (v.handbrake && Math.abs(lat) > 1.4 && Math.abs(v.speed) > 2) {
@@ -1944,8 +2015,17 @@ export function resolveVehicleCollisions() {
         if (impact > 2.2) {
           kickVehicleModelImpact(a.modelMotion, impact * wa);
           kickVehicleModelImpact(b.modelMotion, impact * wb);
+          /* GTA IV 撞击悬架余震：重撞时触发车身弹簧俯仰/侧倾抖动 */
+          if (a.driver === 'player') {
+            a.pitchVel = (a.pitchVel || 0) - clamp(impact * wa * 0.045, 0, 0.35);
+            a.rollVel = (a.rollVel || 0) + (h.nx * Math.sin(a.angle) - h.nz * Math.cos(a.angle)) * clamp(impact * 0.04, 0, 0.35);
+          }
+          if (b.driver === 'player') {
+            b.pitchVel = (b.pitchVel || 0) - clamp(impact * wb * 0.045, 0, 0.35);
+            b.rollVel = (b.rollVel || 0) - (h.nx * Math.sin(b.angle) - h.nz * Math.cos(b.angle)) * clamp(impact * 0.04, 0, 0.35);
+          }
           if (a.driver === 'player' || b.driver === 'player') {
-            G.camShake = Math.max(G.camShake || 0, clamp(impact * 0.022, 0.08, 0.4));
+            G.camShake = Math.max(G.camShake || 0, clamp(impact * 0.025, 0.10, 0.45));
           }
         }
         if (impact > 2.2 && (a.crashCd || 0) <= 0 && (b.crashCd || 0) <= 0) {

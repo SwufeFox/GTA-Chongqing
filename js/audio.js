@@ -517,6 +517,8 @@
     function createEngine() {
         var oscA = ctx.createOscillator();
         var oscB = ctx.createOscillator();
+        var oscSub = ctx.createOscillator();
+        var subGain = ctx.createGain();
         var noiseSrc = ctx.createBufferSource();
         var filter = ctx.createBiquadFilter();
         var noiseFilter = ctx.createBiquadFilter();
@@ -525,20 +527,26 @@
 
         oscA.type = 'sawtooth';
         oscB.type = 'square';
+        oscSub.type = 'triangle';
         oscA.frequency.value = 60;
         oscB.frequency.value = 92;
+        oscSub.frequency.value = 30;
+        subGain.gain.value = 0.52;
         noiseSrc.buffer = noiseBuf;
         noiseSrc.loop = true;
         filter.type = 'lowpass';
-        filter.frequency.value = 600;
-        filter.Q.value = 3;
-        noiseFilter.type = 'lowpass';
+        filter.frequency.value = 540;
+        filter.Q.value = 2.6;
+        noiseFilter.type = 'bandpass';
         noiseFilter.frequency.value = 900;
+        noiseFilter.Q.value = 0.65;
         noiseGain.gain.value = 0.012;
         gain.gain.value = 0.0001;
 
         oscA.connect(filter);
         oscB.connect(filter);
+        oscSub.connect(subGain);
+        subGain.connect(filter);
         filter.connect(gain);
         noiseSrc.connect(noiseFilter);
         noiseFilter.connect(noiseGain);
@@ -548,17 +556,22 @@
         var t = ctx.currentTime;
         oscA.start(t);
         oscB.start(t);
+        oscSub.start(t);
         noiseSrc.start(t);
 
         return {
             oscA: oscA,
             oscB: oscB,
+            oscSub: oscSub,
+            subGain: subGain,
             noiseSrc: noiseSrc,
             filter: filter,
             noiseFilter: noiseFilter,
             noiseGain: noiseGain,
             gain: gain,
-            chain: [oscA, oscB, noiseSrc, filter, noiseFilter, noiseGain, gain]
+            prevThrottle: 0,
+            lastPop: 0,
+            chain: [oscA, oscB, oscSub, subGain, noiseSrc, filter, noiseFilter, noiseGain, gain]
         };
     }
 
@@ -575,6 +588,7 @@
         var stopAt = t + 0.22;
         try { e.oscA.stop(stopAt); } catch (err) { /* 忽略 */ }
         try { e.oscB.stop(stopAt); } catch (err) { /* 忽略 */ }
+        try { e.oscSub.stop(stopAt); } catch (err) { /* 忽略 */ }
         try { e.noiseSrc.stop(stopAt); } catch (err) { /* 忽略 */ }
         onEnd(e.oscB, e.chain);
     }
@@ -590,22 +604,37 @@
         if (!engine) { engine = createEngine(); }
         var st = gameState();
         var vt = vType || (st && st.player && st.player.inVehicle && st.player.inVehicle.type) || 'sedan';
-        var baseMin = 46, baseSpan = 96, harm = 1.51;
+        var wet = st && typeof st.roadWetness === 'number' ? clamp01(st.roadWetness) : 0;
+        var baseMin = 44, baseSpan = 94, harm = 1.50, subLvl = 0.55;
         if (vt === 'moto') {
-            baseMin = 74; baseSpan = 155; harm = 1.48;
+            baseMin = 72; baseSpan = 158; harm = 1.48; subLvl = 0.28;
         } else if (vt === 'truck' || vt === 'suv' || vt === 'ambulance') {
-            baseMin = 34; baseSpan = 64; harm = 1.50;
-        } else if (vt === 'sports' || vt === 'muscle') {
-            baseMin = 52; baseSpan = 118; harm = 1.25;
+            baseMin = 32; baseSpan = 62; harm = 1.50; subLvl = 0.80;
+        } else if (vt === 'muscle') {
+            baseMin = 42; baseSpan = 104; harm = 1.25; subLvl = 0.85;
+        } else if (vt === 'sports') {
+            baseMin = 54; baseSpan = 122; harm = 1.25; subLvl = 0.45;
         }
         var t = ctx.currentTime;
         var base = baseMin + speed * baseSpan + throttle * 24;
-        engine.oscA.frequency.setTargetAtTime(base, t, 0.09);
-        engine.oscB.frequency.setTargetAtTime(base * harm, t, 0.09);
-        engine.filter.frequency.setTargetAtTime(320 + speed * 1700 + throttle * 650, t, 0.12);
-        engine.noiseFilter.frequency.setTargetAtTime(500 + speed * 1400, t, 0.12);
-        engine.noiseGain.gain.setTargetAtTime(0.008 + throttle * 0.030 + speed * 0.010, t, 0.14);
-        engine.gain.gain.setTargetAtTime(0.07 + throttle * 0.09 + speed * 0.045, t, 0.12);
+        engine.oscA.frequency.setTargetAtTime(base, t, 0.085);
+        engine.oscB.frequency.setTargetAtTime(base * harm, t, 0.085);
+        engine.oscSub.frequency.setTargetAtTime(base * 0.5, t, 0.095);
+        engine.subGain.gain.setTargetAtTime(subLvl * (0.7 + throttle * 0.45), t, 0.12);
+        engine.filter.frequency.setTargetAtTime(280 + speed * 1650 + throttle * 680, t, 0.11);
+        /* 湿地高速胎噪：雨天路面水花嘶嘶声 */
+        engine.noiseFilter.frequency.setTargetAtTime(520 + speed * 1450 + wet * speed * 1100, t, 0.12);
+        engine.noiseGain.gain.setTargetAtTime(0.008 + throttle * 0.028 + speed * (0.011 + wet * 0.032), t, 0.14);
+        engine.gain.gain.setTargetAtTime(0.072 + throttle * 0.095 + speed * 0.048, t, 0.11);
+
+        /* GTA IV 风格收油排气管低沉回火/放炮（肌肉车/跑车/机车高转收油触发） */
+        if ((vt === 'muscle' || vt === 'sports' || vt === 'moto') &&
+            engine.prevThrottle > 0.62 && throttle < 0.12 && speed > 0.48 && (t - engine.lastPop) > 0.65) {
+            engine.lastPop = t;
+            noise(t + 0.03, { dur: 0.09, filter: 'bandpass', freq: 340, q: 1.8, gain: 0.16, attack: 0.004 });
+            tone(t + 0.035, { type: 'triangle', freq: 95, endFreq: 42, dur: 0.11, gain: 0.12, attack: 0.004 });
+        }
+        engine.prevThrottle = throttle;
     }
 
     /* ============================================================
@@ -1010,9 +1039,15 @@
                         dur: stepDur * 0.92,
                         vel: (s % 4 === 0) ? 0.95 : 0.65
                     };
-                    if (s % 4 === 0 || rnd() < 0.26) {
+                    /* GTA IV 暗调都市小调主题动机（8 小节结构化呼应乐句） */
+                    var motifIdx = (bar % 2 === 0) ? [0, -1, -1, 1, -1, -1, 2, -1, 1, -1, 0, -1, -1, -1, 2, -1]
+                                                   : [2, -1, -1, 1, -1, 0, -1, -1, 0, -1, -1, 1, -1, -1, -1, -1];
+                    var mPick = motifIdx[s];
+                    if (mPick >= 0) {
+                        stp.arp.push({ midi: chord.root + tones[mPick] + 12, dur: stepDur * 2.4, vel: 0.54 });
+                    } else if (rnd() < 0.14) {
                         var pick = tones[Math.floor(rnd() * tones.length)];
-                        stp.arp.push({ midi: chord.root + pick + 12, dur: stepDur * 1.2, vel: 0.5 });
+                        stp.arp.push({ midi: chord.root + pick + 12, dur: stepDur * 1.15, vel: 0.36 });
                     }
                 }
                 steps[base].chord = {
@@ -1128,15 +1163,15 @@
         var osc = ctx.createOscillator();
         var g = ctx.createGain();
         osc.type = 'sine';
-        osc.frequency.setValueAtTime(155, time);
-        osc.frequency.exponentialRampToValueAtTime(44, time + 0.11);
+        osc.frequency.setValueAtTime(162, time);
+        osc.frequency.exponentialRampToValueAtTime(39, time + 0.12);
         g.gain.setValueAtTime(0.0001, time);
-        g.gain.linearRampToValueAtTime(vel, time + 0.004);
-        g.gain.exponentialRampToValueAtTime(0.0001, time + 0.34);
+        g.gain.linearRampToValueAtTime(vel * 1.08, time + 0.003);
+        g.gain.exponentialRampToValueAtTime(0.0001, time + 0.36);
         osc.connect(g);
         g.connect(gen.gain);
         osc.start(time);
-        osc.stop(time + 0.36);
+        osc.stop(time + 0.38);
         register(gen, osc, [osc, g], [osc]);
     }
 
@@ -1144,21 +1179,33 @@
         var src = ctx.createBufferSource();
         var bp = ctx.createBiquadFilter();
         var g = ctx.createGain();
+        var body = ctx.createOscillator();
+        var bg = ctx.createGain();
         src.buffer = noiseBuf;
         src.loop = true;
-        src.playbackRate.value = 0.85;
+        src.playbackRate.value = 0.88;
         bp.type = 'bandpass';
-        bp.frequency.value = 1900;
-        bp.Q.value = 0.9;
+        bp.frequency.value = 1850;
+        bp.Q.value = 0.85;
         g.gain.setValueAtTime(0.0001, time);
-        g.gain.linearRampToValueAtTime(vel, time + 0.003);
-        g.gain.exponentialRampToValueAtTime(0.0001, time + 0.19);
+        g.gain.linearRampToValueAtTime(vel * 0.92, time + 0.003);
+        g.gain.exponentialRampToValueAtTime(0.0001, time + 0.21);
+        body.type = 'triangle';
+        body.frequency.setValueAtTime(195, time);
+        body.frequency.exponentialRampToValueAtTime(112, time + 0.08);
+        bg.gain.setValueAtTime(0.0001, time);
+        bg.gain.linearRampToValueAtTime(vel * 0.45, time + 0.002);
+        bg.gain.exponentialRampToValueAtTime(0.0001, time + 0.11);
         src.connect(bp);
         bp.connect(g);
         g.connect(gen.gain);
+        body.connect(bg);
+        bg.connect(gen.gain);
         src.start(time);
-        src.stop(time + 0.21);
-        register(gen, src, [src, bp, g], [src]);
+        src.stop(time + 0.23);
+        body.start(time);
+        body.stop(time + 0.13);
+        register(gen, src, [src, bp, g, body, bg], [src, body]);
     }
 
     function rHat(gen, time, vel, open) {
@@ -1185,23 +1232,32 @@
     function rBass(gen, time, midi, dur, vel, wave) {
         var f = midiToFreq(midi);
         var osc = ctx.createOscillator();
+        var sub = ctx.createOscillator();
+        var subG = ctx.createGain();
         var lp = ctx.createBiquadFilter();
         var g = ctx.createGain();
         osc.type = wave || 'sawtooth';
         osc.frequency.value = f;
+        sub.type = 'sine';
+        sub.frequency.value = f * 0.5;
+        subG.gain.value = 0.52;
         lp.type = 'lowpass';
-        lp.Q.value = 6;
-        lp.frequency.setValueAtTime(Math.min(4000, f * 8), time);
-        lp.frequency.exponentialRampToValueAtTime(Math.max(120, f * 2), time + dur);
+        lp.Q.value = 4.8;
+        lp.frequency.setValueAtTime(Math.min(3400, f * 6.5), time);
+        lp.frequency.exponentialRampToValueAtTime(Math.max(110, f * 1.8), time + dur);
         g.gain.setValueAtTime(0.0001, time);
         g.gain.linearRampToValueAtTime(vel, time + 0.008);
         g.gain.exponentialRampToValueAtTime(0.0001, time + dur);
         osc.connect(lp);
+        sub.connect(subG);
+        subG.connect(g);
         lp.connect(g);
         g.connect(gen.gain);
         osc.start(time);
+        sub.start(time);
         osc.stop(time + dur + 0.02);
-        register(gen, osc, [osc, lp, g], [osc]);
+        sub.stop(time + dur + 0.02);
+        register(gen, osc, [osc, sub, subG, lp, g], [osc, sub]);
     }
 
     function rPluck(gen, time, midi, dur, vel, bright) {
@@ -1736,8 +1792,24 @@
         sub2.connect(subGain);
         subGain.connect(a.gain);
 
+        /* 雨声环境层：随天气/湿润度平滑淡入，进车内自动低通闷化（GTA IV 车厢听雨感） */
+        var rainSrc = ctx.createBufferSource();
+        rainSrc.buffer = noiseBuf;
+        rainSrc.loop = true;
+        rainSrc.playbackRate.value = 1.05;
+        var rainBp = ctx.createBiquadFilter();
+        rainBp.type = 'bandpass';
+        rainBp.frequency.value = 2200;
+        rainBp.Q.value = 0.45;
+        var rainGain = ctx.createGain();
+        rainGain.gain.value = 0.0001;
+        rainSrc.connect(rainBp);
+        rainBp.connect(rainGain);
+        rainGain.connect(a.gain);
+
         rumbleSrc.start(t);
         trafficSrc.start(t);
+        rainSrc.start(t);
         drift.start(t);
         sub.start(t);
         sub2.start(t);
@@ -1747,10 +1819,12 @@
             rumbleGain: rumbleGain,
             trafficGain: trafficGain,
             subGain: subGain,
+            rainGain: rainGain,
+            rainBp: rainBp,
             rumbleLp: rumbleLp,
             trafficBp: trafficBp
         };
-        a.noiseSrc = [rumbleSrc, trafficSrc];
+        a.noiseSrc = [rumbleSrc, trafficSrc, rainSrc];
     }
 
     /** 「远处的」一声：全部经低通 + 小音量，听起来有距离 */
@@ -1794,6 +1868,33 @@
             setTimeout(function () {
                 try { lp.disconnect(); cry.disconnect(); } catch (e) { /* 忽略 */ }
             }, 800);
+        } else if (name === 'ferry') {
+            /* 两江渡轮远处低沉汽笛（重庆江雾 + Liberty City 海港氛围） */
+            var f1 = ctx.createOscillator();
+            var f2 = ctx.createOscillator();
+            var fg = ctx.createGain();
+            var flp = ctx.createBiquadFilter();
+            f1.type = 'sawtooth';
+            f2.type = 'triangle';
+            f1.frequency.setValueAtTime(86, t);
+            f1.frequency.linearRampToValueAtTime(83, t + 2.8);
+            f2.frequency.setValueAtTime(129.5, t);
+            f2.frequency.linearRampToValueAtTime(125, t + 2.8);
+            flp.type = 'lowpass';
+            flp.frequency.value = 340;
+            fg.gain.setValueAtTime(0.0001, t);
+            fg.gain.linearRampToValueAtTime(0.075, t + 0.55);
+            fg.gain.setValueAtTime(0.068, t + 1.9);
+            fg.gain.exponentialRampToValueAtTime(0.0001, t + 3.0);
+            f1.connect(flp);
+            f2.connect(flp);
+            flp.connect(fg);
+            fg.connect(cry);
+            f1.start(t);
+            f2.start(t);
+            f1.stop(t + 3.1);
+            f2.stop(t + 3.1);
+            onEnd(f1, [f1, f2, flp, fg, lp, cry]);
         } else {
             /* 车辆掠过：带通噪声由远及近再远去 */
             var src = ctx.createBufferSource();
@@ -1850,16 +1951,24 @@
         }
 
         var bed = amb.bed;
-        bed.rumbleGain.gain.setTargetAtTime(0.055 * night, t, 1.2);
-        bed.trafficGain.gain.setTargetAtTime(0.022 * night, t, 1.6);
-        bed.subGain.gain.setTargetAtTime(0.012 * night, t, 2.0);
+        var inCar = !!(G && G.player && G.player.inVehicle);
+        var wet = G && typeof G.roadWetness === 'number' ? clamp01(G.roadWetness) : 0;
+        var rainMix = (G && G.weather && (G.weather.kind === 'rain' || G.weather.kind === 'storm'))
+            ? Math.max(wet, 0.55) : wet * 0.4;
+        bed.rumbleGain.gain.setTargetAtTime(0.055 * night * (inCar ? 0.72 : 1), t, 1.2);
+        bed.trafficGain.gain.setTargetAtTime(0.022 * night * (inCar ? 0.65 : 1), t, 1.6);
+        bed.subGain.gain.setTargetAtTime(0.013 * night, t, 2.0);
+        if (bed.rainGain) {
+            bed.rainBp.frequency.setTargetAtTime(inCar ? 780 : 2350, t, 0.45);
+            bed.rainGain.gain.setTargetAtTime(0.0001 + rainMix * (inCar ? 0.032 : 0.055), t, 0.9);
+        }
 
-        /* 偶发街声：8~20 秒一次，夜里少一半 */
+        /* 偶发街声：8~20 秒一次，夜里/雾天加入两江渡轮汽笛 */
         ambTimer -= dt;
         if (ambTimer <= 0) {
-            ambTimer = (8 + chatRnd() * 12) * (night < 0.85 ? 1.7 : 1);
+            ambTimer = (8 + chatRnd() * 12) * (night < 0.85 ? 1.6 : 1);
             var pick = chatRnd();
-            var kind = pick < 0.42 ? 'swoosh' : (pick < 0.78 ? 'honk' : 'siren');
+            var kind = pick < 0.34 ? 'swoosh' : (pick < 0.64 ? 'honk' : (pick < 0.84 ? 'siren' : 'ferry'));
             try {
                 distantVoice(kind, t + 0.05);
             } catch (e) { /* 单个街声异常不影响主循环 */ }

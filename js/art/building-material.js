@@ -102,8 +102,23 @@ function wallBay(ctx, x, y, style, column, floor, rng, light) {
     ctx.fillRect(left + 2, top + Math.round(height * 0.62), width - 4, 1.6);
     ctx.fillStyle = '#d0c6b4';
     ctx.fillRect(left - 2, top + height + 1, width + 4, 2);
-    ctx.fillStyle = 'rgba(82,76,61,0.15)';
-    ctx.fillRect(left + 3, top + height + 4, 3 + (column & 1) * 2, 7 + floor);
+    /* 雨渍与窗台滴水阴影（山城潮湿旧楼质感） */
+    ctx.fillStyle = 'rgba(62,58,48,0.19)';
+    ctx.fillRect(left + 2, top + height + 3, 3 + (column & 1) * 2, 8 + floor);
+    ctx.fillRect(left + width - 5, top + height + 3, 2.5, 6 + ((column + floor) & 3));
+    /* 重庆老楼/公寓常见窗外空调外机剪影（零额外三角面） */
+    if ((style === FACADE.apartment || style === FACADE.plaster || style === FACADE.brick) && rng() < 0.30) {
+      const acX = (column & 1) ? left + width - 11 : left + 1;
+      const acY = top + height + 3;
+      ctx.fillStyle = 'rgba(42,45,42,0.38)';
+      ctx.fillRect(acX + 1, acY + 1, 10, 7);
+      ctx.fillStyle = '#9aa09a';
+      ctx.fillRect(acX, acY, 10, 6.5);
+      ctx.fillStyle = '#4c5452';
+      ctx.fillRect(acX + 1.5, acY + 1.2, 4.5, 4.2);
+      ctx.fillStyle = 'rgba(220,224,218,0.35)';
+      ctx.fillRect(acX, acY, 10, 1);
+    }
   }
 }
 
@@ -127,8 +142,9 @@ function roofAndPlinth(ctx, x, y, style, rng) {
     if (!metal) {
       for (let j = 0; j < TILE; j += plinth ? 16 : 64) ctx.fillRect(x, y + j, TILE, 0.9);
       for (let i = 0; i < 90; i++) {
-        ctx.fillStyle = i % 2 ? 'rgba(96,104,85,0.09)' : 'rgba(195,185,162,0.13)';
+        ctx.fillStyle = i % 2 ? 'rgba(84,92,76,0.11)' : 'rgba(195,185,162,0.12)';
         const px = x + Math.floor(rng() * (TILE - 14)), py = y + Math.floor(rng() * (TILE - 16));
+        ctx.fillRect(px, py, 5 + (i % 9), 4 + ((i * 3) % 11));
       }
     }
   }
@@ -206,8 +222,11 @@ export function createBuildingMaterial() {
         if (windowLight > 0.0 && facade.a > 0.0) {
           vec2 pane = floor(vFacadeUv);
           float brightness = fract(47.13 * fract(dot(pane, vec2(0.06711, 0.00584))));
-          totalEmissiveRadiance += facade.a * windowLight * smoothstep(0.20, 0.82, brightness)
-            * mix(vec3(1.0, 0.59, 0.24), vec3(0.62, 0.77, 1.0), reflectiveGlass);
+          float tempHash = fract(91.7 * fract(dot(pane, vec2(0.0317, 0.0791))));
+          vec3 warmHome = mix(vec3(1.0, 0.56, 0.21), vec3(1.0, 0.76, 0.42), smoothstep(0.25, 0.85, tempHash));
+          vec3 coolOffice = mix(vec3(0.58, 0.76, 1.0), vec3(0.84, 0.90, 0.98), smoothstep(0.3, 0.8, tempHash));
+          vec3 tint = mix(warmHome, coolOffice, clamp(reflectiveGlass + step(0.86, tempHash) * 0.65, 0.0, 1.0));
+          totalEmissiveRadiance += facade.a * windowLight * smoothstep(0.18, 0.82, brightness) * tint;
         }`);
     if (this.isMeshStandardMaterial) {
       shader.fragmentShader = shader.fragmentShader

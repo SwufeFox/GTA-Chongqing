@@ -1131,6 +1131,17 @@ export function createVehicleModel({
     }
     chrome.push({ geo: new THREE.CylinderGeometry(0.055, 0.065, 0.16, 8), x: -L * 0.50, y: 0.33, z: W * 0.28, rotZ: Math.PI / 2, color: 0xaab4c2 });
     chrome.push({ geo: new THREE.CylinderGeometry(0.055, 0.065, 0.16, 8), x: -L * 0.50, y: 0.33, z: -W * 0.28, rotZ: Math.PI / 2, color: 0xaab4c2 });
+    /* 底盘消音鼓 + 后差速器轴（爬坡/刹车俯仰时车底更有机械厚重感，零额外 draw call） */
+    trim.push({ geo: new THREE.BoxGeometry(0.42, 0.11, 0.28), x: -L * 0.36, y: 0.29, z: W * 0.24, color: 0x262a32 });
+    trim.push({ geo: new THREE.BoxGeometry(0.14, 0.10, W * 0.62), x: -L * 0.32, y: Math.max(0.24, wR - 0.06), color: 0x1a1d24 });
+    /* 运动/肌肉车后扩散器导流鳍片 + 轿车/警车鲨鱼鳍天线 */
+    if (kind === 'sports' || kind === 'muscle') {
+      for (const sz of [-0.22, -0.075, 0.075, 0.22]) {
+        trim.push({ geo: new THREE.BoxGeometry(0.14, 0.10, 0.022), x: -L * 0.485, y: 0.32, z: W * sz, color: 0x101218 });
+      }
+    } else if (kind === 'sedan' || kind === 'taxi' || kind === 'police' || kind === 'suv') {
+      trim.push({ geo: new THREE.BoxGeometry(0.14, 0.055, 0.032), x: -L * 0.18, y: roofY + 0.028, rotZ: -0.22, color: 0x181b22 });
+    }
     trim.push({ geo: new THREE.BoxGeometry(0.16, 0.22, W * 0.98), x: L * 0.49, y: 0.50, color: 0x12141a });
     trim.push({ geo: new THREE.BoxGeometry(0.16, 0.22, W * 0.98), x: -L * 0.49, y: 0.50, color: 0x12141a });
 
@@ -1527,27 +1538,45 @@ const _wheelE = new THREE.Euler(0, 0, 0, 'YZX');
 const _wheelP = new THREE.Vector3();
 const _wheelS = new THREE.Vector3(1, 1, 1);
 
-export function updateVehicleModel(mesh, dt, speed, steerAngle, headlights, brakeLight) {
+export function updateVehicleModel(mesh, dt, speed, steerAngle, headlights, brakeLight, loadPitch = 0, bodyRoll = 0, suspHeave = 0) {
   const ud = mesh.userData.vparts;
   if (!ud) return false;
 
   // 修复车轮旋转方向：沿 +X 前进需负向绕 Z 轴转动 (-roll)
   const wR = ud.wheelR ?? WHEEL_R;
-  // 车轮：4 个实例共 1 次绘制；只有近/中距离可见时才推进矩阵
+  // 车轮：4 个实例共 1 次绘制；静止且姿态未变时跳过实例矩阵上传（省 GPU 带宽）
   const wheels = ud.wheels;
   if (wheels && wheels.visible) {
-    ud.motion.wheelRoll = (ud.motion.wheelRoll || 0) - (speed / wR) * dt;
-    const slots = ud.wheelSlots;
-    for (let i = 0; i < slots.length; i++) {
-      const slot = slots[i];
-      _wheelE.set(0, slot.front ? -steerAngle : 0, ud.motion.wheelRoll);
-      _wheelQ.setFromEuler(_wheelE);
-      _wheelP.set(slot.x, slot.y, slot.z);
-      _wheelS.set(1, 1, slot.mirror || 1);
-      _wheelM.compose(_wheelP, _wheelQ, _wheelS);
-      wheels.setMatrixAt(i, _wheelM);
+    const moving = Math.abs(speed) > 0.005;
+    const poseDirty = ud._lastSteer === undefined
+      || Math.abs(steerAngle - ud._lastSteer) > 0.002
+      || Math.abs(loadPitch - (ud._lastPitch || 0)) > 0.0015
+      || Math.abs(bodyRoll - (ud._lastRoll || 0)) > 0.0015
+      || Math.abs(suspHeave - (ud._lastHeave || 0)) > 0.001;
+    if (moving || poseDirty) {
+      ud.motion.wheelRoll = (ud.motion.wheelRoll || 0) - (speed / wR) * dt;
+      ud._lastSteer = steerAngle;
+      ud._lastPitch = loadPitch;
+      ud._lastRoll = bodyRoll;
+      ud._lastHeave = suspHeave;
+      const slots = ud.wheelSlots;
+      for (let i = 0; i < slots.length; i++) {
+        const slot = slots[i];
+        // GTA IV 悬挂车轮反向行程补偿：车身点头/侧倾/起伏时车轮贴地伸缩
+        let wy = slot.y;
+        if (loadPitch || bodyRoll || suspHeave) {
+          const travel = -slot.x * loadPitch + slot.z * bodyRoll - suspHeave;
+          wy += travel < -0.07 ? -0.07 : (travel > 0.08 ? 0.08 : travel);
+        }
+        _wheelE.set(0, slot.front ? -steerAngle : 0, ud.motion.wheelRoll);
+        _wheelQ.setFromEuler(_wheelE);
+        _wheelP.set(slot.x, wy, slot.z);
+        _wheelS.set(1, 1, slot.mirror || 1);
+        _wheelM.compose(_wheelP, _wheelQ, _wheelS);
+        wheels.setMatrixAt(i, _wheelM);
+      }
+      wheels.instanceMatrix.needsUpdate = true;
     }
-    wheels.instanceMatrix.needsUpdate = true;
   }
 
   // 车灯：单块网格，刹车/熄灭切换共享材质（不增加绘制次数）

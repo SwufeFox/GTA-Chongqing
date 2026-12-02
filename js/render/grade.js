@@ -23,23 +23,23 @@
  */
 export const GRADE_PRESETS = {
   low: {
-    saturation: 1.05, contrast: 1.035, vignette: 0.08,
-    aberration: 0, grain: 0.0045,
+    saturation: 1.02, contrast: 1.045, vignette: 0.10,
+    aberration: 0, grain: 0.0048,
   },
   medium: {
-    saturation: 1.07, contrast: 1.05, vignette: 0.13,
-    aberration: 0, grain: 0.0055,
+    saturation: 1.03, contrast: 1.065, vignette: 0.16,
+    aberration: 0, grain: 0.0058,
   },
   high: {
-    saturation: 1.09, contrast: 1.06, vignette: 0.14,
-    aberration: 0.55, grain: 0.0062,
+    saturation: 1.04, contrast: 1.080, vignette: 0.18,
+    aberration: 0.58, grain: 0.0063,
   },
 };
 
-/** 阴影偏青、高光偏暖：显示域上的 lift / gain（数组，构造 Pass 时再转 Vector3） */
+/** GTA IV 雾都冷硬胶片分离：阴影偏冷青灰、高光偏暖琥珀钠灯 */
 export const GRADE_TINT = {
-  lift: [-0.008, 0.001, 0.014],
-  gain: [1.035, 1.0, 0.962],
+  lift: [-0.011, 0.001, 0.017],
+  gain: [1.046, 1.002, 0.950],
 };
 
 /** 一档的最终 uniform 数值（纯函数：lookcheck 直接断言） */

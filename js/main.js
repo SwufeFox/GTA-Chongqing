@@ -364,6 +364,7 @@ const UI = {
 };
 
 const Audio = window.NB?.Audio ?? null;
+let lastRadioCar = null;
 G.audio = Audio;
 
 /* ============================================================
@@ -775,15 +776,15 @@ function updateCamera(dt) {
   const shX = Math.cos(activeYaw) * camShoulder;
   const shZ = -Math.sin(activeYaw) * camShoulder;
 
+  const recoilKick = (!inVeh && player.recoil > 0.01 && player.weapon !== 'fists')
+    ? player.recoil * (player.weapon === 'shotgun' || player.weapon === 'sniper' ? 0.032 : 0.012)
+    : 0;
   // 球坐标：绕玩家一圈，pitch 越小越平视
   const effPitch = clamp(camPitch + recoilKick, -0.14, 0.72);
   const back = camDistance * Math.cos(effPitch);
   const up = camDistance * Math.sin(effPitch);
 
   const landDip = (!inVeh && player.landSquash > 0) ? -Math.sin((player.landSquash / 0.18) * Math.PI) * 0.14 : 0;
-  const recoilKick = (!inVeh && player.recoil > 0.01 && player.weapon !== 'fists')
-    ? player.recoil * (player.weapon === 'shotgun' || player.weapon === 'sniper' ? 0.032 : 0.012)
-    : 0;
   const lookY = ty + (inVeh ? 1.8 : (ads ? 1.56 : 1.45)) + landDip;
   cameraAnchor.set(tx, lookY, tz);
   cameraGoal.set(tx + shX + Math.sin(activeYaw) * back, ty + camHeight + up,
@@ -938,6 +939,7 @@ G.ejectBurningPlayer = (v) => {
   player.vz = (ez - v.z) * 2.8;
   player.vy = 3.2;
   player.grounded = false;
+  lastRadioCar = null;
   Audio?.stopRadio();
   Audio?.setEngine(false);
 };
@@ -1287,6 +1289,7 @@ function resetRunState() {
   UI.controls?.classList.add('hidden');
   mapReturnMode = null;
 
+  lastRadioCar = null;
   Audio?.setEngine(false);
   Audio?.setSiren(false);
   Audio?.stopRadio();
@@ -2049,8 +2052,8 @@ function render(dtReal, simSteps, alpha) {
     // 暂停 / 商店 / 地图 / 简报 / 过场 / 结算 / 死亡：持续音必须停，
     // 若在街上步行且刚下车的载具在 14m 内，保留低通闷响的车外漏音
     Audio?.setEngine(false);
-    if (G.mode === 'play' && lastRadioCar && !lastRadioCar.destroyed && player) {
-      const dist = Math.hypot(player.x - lastRadioCar.x, player.z - lastRadioCar.z);
+    if (G.mode === 'play' && lastRadioCar && player) {
+      const dist = lastRadioCar.destroyed ? Infinity : Math.hypot(player.x - lastRadioCar.x, player.z - lastRadioCar.z);
       if (dist < 14) {
         Audio?.setRadioExterior?.(1, clamp(1 - dist / 14, 0, 1) * 0.45);
       } else {

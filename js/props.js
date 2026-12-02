@@ -289,12 +289,17 @@ export function buildStreetProps(scene, map, existingColliders = []) {
     const q = new THREE.Quaternion();
     const s = new THREE.Vector3();
     const p = new THREE.Vector3();
+    const pCol = new THREE.Color();
     planters.forEach((it, i) => {
       p.set(it.x, it.y, it.z);
       s.set(it.s, it.s, it.s);
       m.compose(p, q, s);
       mesh.setMatrixAt(i, m);
+      const tone = 0.90 + ((i * 73) % 21) * 0.01;
+      pCol.setRGB(tone, tone * (0.98 + ((i * 19) % 5) * 0.01), tone * 0.97);
+      mesh.setColorAt(i, pCol);
     });
+    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
     mesh.castShadow = true;
     mesh.receiveShadow = true;
     scene.add(mesh);
@@ -336,12 +341,18 @@ export function buildStreetProps(scene, map, existingColliders = []) {
     const sVec = new THREE.Vector3();
     const q = new THREE.Quaternion();
     const pVec = new THREE.Vector3();
+    const tCol = new THREE.Color();
     trees.forEach((it, i) => {
       pVec.set(it.x, it.y, it.z);
-      sVec.set(it.s, it.s, it.s);
+      q.setFromAxisAngle(new THREE.Vector3(0, 1, 0), ((i * 137) % 360) * Math.PI / 180);
+      sVec.set(it.s, it.s * (0.92 + ((i * 29) % 17) * 0.01), it.s);
       m.compose(pVec, q, sVec);
       mesh.setMatrixAt(i, m);
+      const gShift = 0.88 + ((i * 53) % 25) * 0.01;
+      tCol.setRGB(gShift * 0.95, gShift * 1.03, gShift * 0.92);
+      mesh.setColorAt(i, tCol);
     });
+    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
     mesh.castShadow = true;
     scene.add(mesh);
   }

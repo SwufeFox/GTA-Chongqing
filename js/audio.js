@@ -283,6 +283,31 @@
             tone(t, { type: 'square', freq: 280, freqEnd: 90, dur: 0.06, gain: 0.26 * v });
         },
 
+        /* 霰弹枪：重低音炸膛冲击 + 拉泵机械余韵 */
+        shot_shotgun: function (t, v) {
+            noise(t, { type: 'lowpass', freq: 2200, freqEnd: 260, dur: 0.34, gain: 0.68 * v, rate: 0.72 });
+            noise(t, { type: 'bandpass', freq: 1100, freqEnd: 320, q: 0.9, dur: 0.28, gain: 0.42 * v, rate: 0.85 });
+            tone(t, { type: 'sine', freq: 135, freqEnd: 34, dur: 0.22, gain: 0.50 * v });
+            noise(t + 0.14, { type: 'lowpass', freq: 950, freqEnd: 280, dur: 0.28, gain: 0.18 * v, rate: 0.75 });
+            noise(t + 0.34, { type: 'bandpass', freq: 2100, q: 2.2, dur: 0.07, gain: 0.12 * v, rate: 1.15 });
+        },
+
+        /* 步枪：清脆超音速裂响 + 山城楼宇短回声 */
+        shot_rifle: function (t, v) {
+            noise(t, { type: 'bandpass', freq: 2900, freqEnd: 900, q: 0.75, dur: 0.13, gain: 0.52 * v, rate: 1.15 });
+            noise(t, { type: 'highpass', freq: 5200, dur: 0.045, gain: 0.28 * v, rate: 1.3 });
+            tone(t, { type: 'sawtooth', freq: 240, freqEnd: 62, dur: 0.09, gain: 0.32 * v });
+            noise(t + 0.08, { type: 'lowpass', freq: 1300, freqEnd: 380, dur: 0.20, gain: 0.15 * v, rate: 0.8 });
+        },
+
+        /* 狙击枪：高能裂空音爆 + 远山峡谷长回响 */
+        shot_sniper: function (t, v) {
+            noise(t, { type: 'bandpass', freq: 3400, freqEnd: 420, q: 0.65, dur: 0.26, gain: 0.70 * v, rate: 1.05 });
+            noise(t, { type: 'highpass', freq: 5600, dur: 0.06, gain: 0.36 * v, rate: 1.35 });
+            tone(t, { type: 'sawtooth', freq: 210, freqEnd: 38, dur: 0.22, gain: 0.46 * v });
+            noise(t + 0.16, { type: 'lowpass', freq: 1100, freqEnd: 240, dur: 0.48, gain: 0.22 * v, rate: 0.68 });
+        },
+
         /* 拾取现金 / 道具：上行两音 */
         pickup: function (t, v) {
             tone(t, { type: 'triangle', freq: 660, dur: 0.08, gain: 0.28 * v });
@@ -412,10 +437,11 @@
             tone(t, { type: 'sine', freq: 140, freqEnd: 48, dur: 0.09, gain: 0.32 * v });
         },
 
-        /* 鸣笛 */
+        /* 鸣笛（双音三度汽车气喇叭和弦） */
         horn: function (t, v) {
-            tone(t, { type: 'sawtooth', freq: 380, dur: 0.16, gain: 0.18 * v });
-            tone(t, { type: 'sawtooth', freq: 475, dur: 0.16, gain: 0.14 * v });
+            tone(t, { type: 'sawtooth', freq: 392, dur: 0.18, gain: 0.17 * v, attack: 0.012 });
+            tone(t, { type: 'sawtooth', freq: 494, dur: 0.18, gain: 0.15 * v, attack: 0.012 });
+            tone(t, { type: 'triangle', freq: 196, dur: 0.18, gain: 0.10 * v, attack: 0.012 });
         },
 
         /* 中弹闷哼：短带通气声 + 80→120 Hz 三角波喉音 */

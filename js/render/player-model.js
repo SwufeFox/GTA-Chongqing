@@ -520,7 +520,12 @@ export function createPlayerModel() {
     grip.rotation.x = 0.24;
     const bead = new THREE.Mesh(new THREE.BoxGeometry(0.010, 0.012, 0.014), matOptic);
     bead.position.set(0, 0.052, 0.54);
-    shotgunModel.add(rec, barrel, tube, pump, stock, grip, bead);
+    const pad = new THREE.Mesh(new THREE.BoxGeometry(0.050, 0.100, 0.022), matGunGrip);
+    pad.position.set(0, -0.032, -0.32);
+    pad.rotation.x = 0.14;
+    const shield = new THREE.Mesh(new THREE.BoxGeometry(0.038, 0.020, 0.24), matGunDark);
+    shield.position.set(0, 0.048, 0.28);
+    shotgunModel.add(rec, barrel, tube, pump, stock, grip, bead, pad, shield);
     shotgunModel.visible = false;
   }
 
@@ -542,7 +547,14 @@ export function createPlayerModel() {
     mountA.position.set(0, 0.058, -0.01);
     const mountB = new THREE.Mesh(new THREE.BoxGeometry(0.018, 0.030, 0.020), matGunSteel);
     mountB.position.set(0, 0.058, 0.09);
-    sniperModel.add(scope, lens, mountA, mountB);
+    const hood = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.022, 0.045, 10), matGunDark);
+    hood.rotation.x = Math.PI / 2;
+    hood.position.set(0, 0.086, 0.125);
+    const bipodL = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.014, 0.14), matGunSteel);
+    bipodL.position.set(-0.022, -0.022, 0.22);
+    const bipodR = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.014, 0.14), matGunSteel);
+    bipodR.position.set(0.022, -0.022, 0.22);
+    sniperModel.add(scope, lens, mountA, mountB, hood, bipodL, bipodR);
   }
   sniperModel.visible = false;
 

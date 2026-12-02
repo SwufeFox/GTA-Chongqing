@@ -32,9 +32,9 @@ export const WEAPONS = {
   fists:   { name: '拳头',     dmg: 8,  rate: 0.35, range: 2.6, spread: 0,   auto: false, ammo: null, sfx: 'shot_smg' },
   pistol:  { name: '手枪',     dmg: 26, rate: 0.22, range: 60,  spread: 0.035, auto: false, ammo: 'pistol', sfx: 'shot' },
   smg:     { name: '冲锋枪',   dmg: 16, rate: 0.075, range: 48, spread: 0.075, auto: true,  ammo: 'smg', sfx: 'shot_smg' },
-  shotgun: { name: '霰弹枪',   dmg: 12, rate: 0.85, range: 26,  spread: 0.16, auto: false, ammo: 'shotgun', sfx: 'shot' },
-  rifle:   { name: '步枪',     dmg: 22, rate: 0.11, range: 70,  spread: 0.045, auto: true, ammo: 'rifle', sfx: 'shot_smg' },
-  sniper:  { name: '狙击枪',   dmg: 85, rate: 1.2,  range: 200, spread: 0,     auto: false, ammo: 'sniper', sfx: 'shot' },
+  shotgun: { name: '霰弹枪',   dmg: 12, rate: 0.85, range: 26,  spread: 0.16, auto: false, ammo: 'shotgun', sfx: 'shot_shotgun' },
+  rifle:   { name: '步枪',     dmg: 22, rate: 0.11, range: 70,  spread: 0.045, auto: true, ammo: 'rifle', sfx: 'shot_rifle' },
+  sniper:  { name: '狙击枪',   dmg: 85, rate: 1.2,  range: 200, spread: 0,     auto: false, ammo: 'sniper', sfx: 'shot_sniper' },
 };
 
 /* ---------- 翻滚（Ctrl）：4 米闪避，前 0.25 秒走 80% ---------- */

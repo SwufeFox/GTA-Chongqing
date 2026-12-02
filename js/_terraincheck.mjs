@@ -8,19 +8,21 @@ import assert from 'node:assert/strict';
 import {
   buildMap, MAP_W, MAP_H, CELL, CELL_WATER, CELL_BRIDGE, CELL_LAND, WORLD_MIN_X, WORLD_MIN_Z,
 } from './mapdata.js';
-import { G, buildColliderIndex, groundHeight, terrainHeightAt, surfaceHeightAt } from './state.js';
+import { G, buildColliderIndex, groundHeight, isDrivableAt, terrainHeightAt, surfaceHeightAt, worldToCell } from './state.js';
 import {
   TERRAIN_SUBDIV as N, terrainHeightAt as sampleTerrainHeight, surfaceHeightAt as sampleSurfaceHeight,
-  isStoryBridgeSurface,
+  isStoryBridgeSurface, riverEmbankmentsFor, riverShoreFor,
 } from './world/terrain.js';
 import { ASPHALT_LIFT } from './world/streets.js';
 import { bridge } from './world/storybridge.js';
+import { BANK_STEP, BANK_SUBDIV, WATER_SURFACE_LIFT } from './world/shoreline.js';
 
 const map = buildMap();
 G.map = map;
+const shore = riverShoreFor(map);
 
 /** 按渲染网格的三角面计算高度 */
-function meshHeight(wx, wz) {
+function meshHeight(wx, wz, N) {
   const fx = (wx - WORLD_MIN_X) / CELL;
   const fz = (wz - WORLD_MIN_Z) / CELL;
   const gx = fx * N, gz = fz * N;
@@ -42,11 +44,12 @@ let sampleCursor = 0;
 for (let cy = 0; cy < MAP_H; cy++) {
   for (let cx = 0; cx < MAP_W; cx++) {
     if ((sampleCursor++ % sampleStride) !== 0) continue;
+    const subdivisions = shore.fineCells.has(cy * MAP_W + cx) ? BANK_SUBDIV : N;
     for (let j = 0; j < samples; j++) {
       for (let i = 0; i < samples; i++) {
         const wx = (cx + (i + 0.5) / samples) * CELL + WORLD_MIN_X;
         const wz = (cy + (j + 0.5) / samples) * CELL + WORLD_MIN_Z;
-        const err = Math.abs(meshHeight(wx, wz) - terrainHeightAt(wx, wz));
+        const err = Math.abs(meshHeight(wx, wz, subdivisions) - terrainHeightAt(wx, wz));
         maxErr = Math.max(maxErr, err);
         sumErr += err;
         n++;
@@ -54,11 +57,12 @@ for (let cy = 0; cy < MAP_H; cy++) {
     }
   }
 }
-console.log(`细分 N=${N}：抽样 ${n} 点，最大误差 ${maxErr.toFixed(4)}m，平均 ${(sumErr / n).toFixed(4)}m`);
+console.log(`地形细分 ${N} / 岸坡细分 ${BANK_SUBDIV}：抽样 ${n} 点，最大误差 ${maxErr.toFixed(4)}m，平均 ${(sumErr / n).toFixed(4)}m`);
 const maxAllowedError = 0.002;
 assert.ok(maxErr < maxAllowedError, `地形最大误差 ${maxErr.toFixed(4)}m 超出 ${maxAllowedError}m 上限`);
 console.log(`✓ 地形最大误差低于 ${maxAllowedError}m（与渲染三角面一致）`);
 for (let i = 0; i < map.height.length; i += sampleStride) {
+  if (shore.heightTiles.has(i)) continue;
   const x = WORLD_MIN_X + (i % MAP_W + 0.5) * CELL;
   const z = WORLD_MIN_Z + (Math.floor(i / MAP_W) + 0.5) * CELL;
   assert.ok(Math.abs(terrainHeightAt(x, z) - map.height[i]) < 0.002, `SRTM sample is shifted at cell ${i}`);
@@ -68,6 +72,20 @@ assert.ok(map.water.some(({ kind, polygons }) => kind === 'reservoir' && polygon
   'inland reservoirs must retain their measured elevation above the rivers');
 assert.ok(['长江', '嘉陵江'].every((name) => map.riverLabels.some((label) => label.name === name)), 'both main river labels are retained');
 console.log('✓ SRTM 格中心对齐，内陆水体使用独立高程，两江标签保留');
+
+// The Liziba river polygon passes through raster cells also marked as bridge approaches.
+let submergedSamples = 0;
+let shallowest = -Infinity;
+for (let x = -4460; x < -3570; x += 5) {
+  for (let z = 490; z < 920; z += 5) {
+    const distance = shore.distance(x, z);
+    if (distance < BANK_STEP * Math.SQRT2 || distance > 23 || !shore.containsWater(x, z)) continue;
+    submergedSamples++;
+    shallowest = Math.max(shallowest, terrainHeightAt(x, z));
+  }
+}
+assert.ok(submergedSamples > 100 && shallowest < WATER_SURFACE_LIFT, `李子坝江床露出水面：${shallowest.toFixed(3)} m`);
+console.log(`✓ 李子坝岸线内 ${submergedSamples} 个江床采样均在水下`);
 
 // 坡度分布
 let walk = 0, steep = 0;
@@ -162,6 +180,57 @@ for (const id of bridge.osmWayIds) {
   assert.ok(overRiver, `${id} 未覆盖水域格，无法校验桥面`);
 }
 console.log('✓ 重庆长江大桥的双向行驶面连续跨过水域格');
+
+// Survey an actual waterfront viaduct through its abutment and over the river.
+{
+  const id = 'way/177942749';
+  const road = map.roads.find((candidate) => candidate.id === id);
+  const bank = riverEmbankmentsFor(map);
+  const pieces = bank.byRoad.get(id);
+  assert.ok(road?.viaduct && road.bridge && pieces?.length > 20, '嘉陵江滨江路缺少高架线形');
+  let wet = 0, layered = 0, maxGrade = 0;
+  for (const { a, b, length, raised } of pieces) {
+    const x = (a.p[0] + b.p[0]) / 2, z = (a.p[1] + b.p[1]) / 2;
+    const { cx, cy } = worldToCell(x, z);
+    maxGrade = Math.max(maxGrade, Math.abs(b.y - a.y) / length);
+    if (!raised) continue;
+    const deck = sampleSurfaceHeight(map, x, z, undefined, id);
+    assert.ok(Math.abs(deck - (a.y + b.y) * 0.5 - ASPHALT_LIFT) < 0.002, `${id} 车道离开高架桥面`);
+    assert.ok(isDrivableAt(x, z), `${id} 未连接到可行驶面`);
+    const ground = sampleTerrainHeight(map, x, z);
+    assert.ok(deck >= ground - 0.001, `${id} 路面穿入岸坡`);
+    if (shore.waterAt(x, z, cx, cy) === true) {
+      assert.ok(deck > 3.6, `${id} 跨水面缺少净空`);
+      wet++;
+    } else if (deck - ground > 2.5) {
+      assert.ok(Math.abs(sampleSurfaceHeight(map, x, z, ground) - ground) <= ASPHALT_LIFT + 1e-6,
+        `${id} 桥下采样跳到桥面`);
+      layered++;
+    }
+  }
+  assert.ok(wet > 0 && layered > 0 && maxGrade <= 0.15001, '李子坝高架纵坡或上下层覆盖异常');
+  const approach = bank.byRoad.get('way/482912402');
+  assert.ok(approach?.at(-1).raised && Math.abs(approach.at(-1).b.y - pieces[0].a.y) < 0.002,
+    '沿江匝道与高架路交汇处高度连续');
+  let clearance = Infinity;
+  for (const way of ['way/177942748', id]) {
+    for (const { a, b, halfWidth } of bank.byRoad.get(way)) {
+      for (const t of [0.25, 0.5, 0.75]) {
+        for (const side of [-0.85, 0.85]) {
+          const x = a.p[0] + (b.p[0] - a.p[0]) * t + (a.nx + (b.nx - a.nx) * t) * halfWidth * side;
+          const z = a.p[1] + (b.p[1] - a.p[1]) * t + (a.nz + (b.nz - a.nz) * t) * halfWidth * side;
+          const { cx, cy } = worldToCell(x, z);
+          const deck = bank.heightAt(x, z, cx, cy, way);
+          assert.ok(deck !== undefined, `${way} 车道外缘未落在高架桥面`);
+          clearance = Math.min(clearance, deck + ASPHALT_LIFT - sampleTerrainHeight(map, x, z));
+        }
+      }
+    }
+  }
+  assert.ok(clearance > 0, `车道外缘有岸坡穿入：${clearance.toFixed(3)} m`);
+  console.log(`✓ 李子坝双幅车道边缘净空 ${clearance.toFixed(3)} m`);
+  console.log(`✓ 李子坝高架纵坡 ${(maxGrade * 100).toFixed(1)}%，${wet} 个跨水段和 ${layered} 个桥下断面`);
+}
 
 // 索引之间的查询结果不共享，同一索引仍复用结果数组。
 {

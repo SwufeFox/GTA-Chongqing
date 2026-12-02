@@ -161,6 +161,7 @@ const { surfaceHeightAt } = await import('./state.js');
 const surfaceAt = (x, z) => surfaceHeightAt(x, z);
 /** 四轮平均路面高度（与 updateVehicle 的四角采样一致） */
 function wheelAvgAt(v) {
+  const roadId = v.driver === 'ai' ? v.lane?.seg?.road?.id : undefined;
   const halfL = v.spec.len * 0.42, halfW = v.spec.wid * 0.42;
   const c = Math.cos(v.angle), s = Math.sin(v.angle);
   const rx = -s, rz = c;
@@ -171,9 +172,9 @@ function wheelAvgAt(v) {
     [v.x - c * halfL + rx * halfW, v.z - s * halfL + rz * halfW],
   ];
   let sum = 0;
-  for (const [px, pz] of pts) sum += surfaceHeightAt(px, pz);
+  for (const [px, pz] of pts) sum += surfaceHeightAt(px, pz, v.y, roadId);
   // 与 groundRestY() 同一定义：车心不能沉到脚下的路面里
-  return Math.max(surfaceHeightAt(v.x, v.z), sum * 0.25);
+  return Math.max(surfaceHeightAt(v.x, v.z, v.y, roadId), sum * 0.25);
 }
 const ai = G.vehicles.filter((v) => v.driver === 'ai' && !v.destroyed);
 let stuck = 0;

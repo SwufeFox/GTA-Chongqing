@@ -68,6 +68,8 @@ function sanitizeCheckpoint(raw, { chapters, ammoLimits }) {
     veh: typeof raw.veh === 'string' ? raw.veh : null,
     chapter,
   };
+  const y = num(raw.y, NaN);
+  if (Number.isFinite(y)) checkpoint.y = y;
   if (ch.checkpointLayout) {
     const approach = ch.objectives.some((obj) => obj.entries?.some((entry) => entry.id === raw.approach));
     checkpoint.layout = intIn(raw.layout, 0, 0, ch.checkpointLayout);
@@ -147,6 +149,7 @@ function saveGame(game, getStorage, catalog) {
     armor: game.player?.armor ?? 0,
     x: game.player?.x ?? 0,
     z: game.player?.z ?? 0,
+    y: game.player?.inVehicle?.y ?? game.player?.y,
     radioIndex: game.radioIndex,
     time: game.time,
     timeOfDay: game.timeOfDay,
@@ -255,6 +258,7 @@ function applySave(game, d, getStorage, catalog) {
   game.savedPlayer = {
     x: Number.isFinite(px) ? px : 0,
     z: Number.isFinite(pz) ? pz : 0,
+    y: num(data.y, undefined),
     health: numIn(data.health, 100, 1, 100),
     armor: numIn(data.armor, 0, 0, 100),
     weapon: VALID_WEAPONS.has(data.weapon) ? data.weapon : 'fists',

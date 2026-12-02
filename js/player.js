@@ -124,13 +124,13 @@ export function createPlayer() {
 }
 
 /** 让玩家出现在世界某点 */
-export function placePlayer(p, x, z) {
+export function placePlayer(p, x, z, nearY) {
   cancelVehicleTransfer(p);
   p.motion.brake = 0;
   p.motion.impact = 0;
   p.motion.impactSide = 0;
   p.x = x; p.z = z; p.vx = 0; p.vz = 0; p.vy = 0;
-  p.y = surfaceHeightAt(x, z);
+  p.y = surfaceHeightAt(x, z, nearY);
   p.grounded = true;
   p.aimAngle = p.angle;
   p.speed = 0;
@@ -312,7 +312,7 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
     if (aiming) sp *= AIM_SPEED_MUL;
 
     // 山城手感：上坡略慢，下坡略快
-    const ahead = surfaceHeightAt(p.x + dx * 2.2, p.z + dz * 2.2);
+    const ahead = surfaceHeightAt(p.x + dx * 2.2, p.z + dz * 2.2, p.y);
     const grade = (ahead - p.y) / 2.2;
     if (grade > 0.12) sp *= clamp(1 - (grade - 0.12) * 1.9, 0.35, 1);
     else if (grade < -0.12) sp *= 1.12;
@@ -376,12 +376,12 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
       p.vz = (r.dirZ * dist) / Math.max(1e-5, dt);
     }
   } else if (p.vx !== 0 || p.vz !== 0) {
-    let surface = surfaceHeightAt(p.x, p.z);
+    let surface = surfaceHeightAt(p.x, p.z, p.y);
     if (p.vx !== 0) {
       const nextX = p.x + p.vx * dt;
       if (canStepOnSurface(p.x, p.z, nextX, p.z, surface)) {
         p.x = nextX;
-        if (p.vz !== 0) surface = surfaceHeightAt(p.x, p.z);
+        if (p.vz !== 0) surface = surfaceHeightAt(p.x, p.z, surface);
       } else blockVelocity(p, -Math.sign(p.vx), 0);
     }
     if (p.vz !== 0) {
@@ -436,7 +436,7 @@ export function updatePlayer(p, dt, input, camera, canvas, ctx) {
 
   // 垂直物理 + 落地屈膝缓冲触发（采用含人行道抬升的 surfaceHeightAt，鞋底不陷路沿）
   const wasGrounded = p.grounded;
-  const groundY = surfaceHeightAt(p.x, p.z);
+  const groundY = surfaceHeightAt(p.x, p.z, p.y);
   if (!p.grounded || p.y > groundY + 0.14) {
     p.grounded = false;
     p.vy = (p.vy || 0) - 19.5 * dt;

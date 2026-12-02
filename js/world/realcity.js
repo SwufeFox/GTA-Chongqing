@@ -1,7 +1,7 @@
 /* ============================================================
    realcity.js — 真实重庆矢量城市
    ------------------------------------------------------------
-   · 地形：SRTM 30 m 栅格，按 900 m 分块，2×2 子格三角面
+   · 地形：SRTM 30 m 高程，900 m 分块，近江岸用 OSM 轮廓细化至 5 m
    · 道路：OSM 中心线挤出，真实宽度 / 桥面 / 隧道
    · 建筑：OSM 足迹挤出，高度读标签，缺失时确定性回退
    · 水系：OSM 多边形三角化，单独一张合并网格
@@ -11,12 +11,16 @@
 
 import * as THREE from '../../vendor/three.module.js';
 import {
-  MAP_W, MAP_H, CELL, CELL_WATER, CELL_LAND, WORLD_MIN_X, WORLD_MIN_Z,
+  MAP_W, MAP_H, CELL, CELL_WATER, CELL_LAND, WORLD_MIN_X, WORLD_MIN_Z, WORLD_W, WORLD_H, WALL_STEP,
   DISTRICTS, LANDMARKS, START_WORLD,
 } from '../mapdata.js';
-import { TERRAIN_SUBDIV, bridgeDeckHeightAt, terrainHeightAt as sampleTerrainHeight } from './terrain.js';
+import { TERRAIN_SUBDIV, bridgeDeckHeightAt, hillsideStairsFor, riverEmbankmentsFor, riverShoreFor, terrainHeightAt as sampleTerrainHeight } from './terrain.js';
 import { LAND_COVER, landCoverForKind } from './land-cover.js';
+import { BANK_SUBDIV, BANK_STEP, RIVER_DISTANCE_SPAN, WATER_SURFACE_LIFT } from './shoreline.js';
 import { DAY, DUSK, NIGHT, BLOOM, EXPOSURE } from '../art/palette.js';
+import { createRiverMaterial } from '../art/river-material.js';
+import { addRoadPaint } from '../art/road-markings.js';
+import { createTerrainMaterial } from '../art/terrain-material.js';
 import { ASPHALT_LIFT, WALK_LIFT } from './streets.js';
 import { texture } from '../assets.js';
 import { authoredSites, storySites, storyStairs, storyTreadHeight } from './storysites.js';
@@ -35,6 +39,7 @@ const CAMERA_TERRAIN_MARGIN = 24;
 const ATTRIBUTE_BATCH = 12_288;
 const TERRAIN_STEP = CELL / TERRAIN_SUBDIV;
 const DISTANT_TERRAIN_STEP = CELL * 5;
+const DISTANT_CHUNK_RADIUS = 8; // Beyond the play camera's 6 km far plane plus a chunk margin.
 
 /** 会铺人行道的车行道等级 */
 const MOTOR_WITH_WALK = new Set([
@@ -48,6 +53,7 @@ const CENTER_LINE_ROADS = new Set([
   'secondary', 'secondary_link', 'tertiary', 'tertiary_link',
 ]);
 const LAMP_ROADS = new Set(['primary', 'secondary', 'tertiary', 'trunk', 'motorway', 'residential']);
+const TRAIL_SURFACES = new Set(['steps', 'footway', 'path', 'track', 'cycleway']);
 const FRONTAGE_ROADS = new Set([
   'primary', 'primary_link', 'secondary', 'secondary_link', 'tertiary', 'tertiary_link',
   'residential', 'living_street', 'unclassified', 'service',
@@ -92,20 +98,59 @@ function chunkKeyAtWorld(x, z) {
 /* ------------------------------------------------------------
    几何缓冲
    ------------------------------------------------------------ */
+function growAttribute(buffer, length) {
+  const grown = new buffer.constructor(length);
+  grown.set(buffer);
+  return grown;
+}
+
 class GeoBuilder {
-  constructor(textured = true) {
-    this.pos = [];
-    this.nor = [];
-    this.uv = textured ? [] : null;
-    this.col = [];
+  constructor(textured = true, surface = null) {
+    // Keep world-grid positions at source precision until the geometry is built.
+    this.pos = new Float64Array(0);
+    this.nor = new Float32Array(0);
+    this.uv = textured ? new Float32Array(0) : null;
+    this.surface = surface === 'ground' ? new Uint8Array(0) : null;
+    this.paint = surface === 'road' ? new Uint16Array(0) : null;
+    this.col = new Float32Array(0);
     this.idx = [];
     this.count = 0;
   }
-  vertex(x, y, z, nx, ny, nz, u, v, color) {
-    this.pos.push(x, y, z);
-    this.nor.push(nx, ny, nz);
-    if (this.uv) this.uv.push(u, v);
-    this.col.push(color[0], color[1], color[2]);
+
+  grow() {
+    const capacity = Math.max(256, Math.ceil(this.count * 1.5));
+    this.pos = growAttribute(this.pos, capacity * 3);
+    this.nor = growAttribute(this.nor, capacity * 3);
+    this.col = growAttribute(this.col, capacity * 3);
+    if (this.uv) this.uv = growAttribute(this.uv, capacity * 2);
+    if (this.surface) this.surface = growAttribute(this.surface, capacity * 4);
+    if (this.paint) this.paint = growAttribute(this.paint, capacity * 3);
+  }
+
+  vertex(x, y, z, nx, ny, nz, u, v, color, plant, rock, silt) {
+    const i = this.count * 3;
+    if (i === this.pos.length) this.grow();
+    this.pos[i] = x;
+    this.pos[i + 1] = y;
+    this.pos[i + 2] = z;
+    this.nor[i] = nx;
+    this.nor[i + 1] = ny;
+    this.nor[i + 2] = nz;
+    this.col[i] = color[0];
+    this.col[i + 1] = color[1];
+    this.col[i + 2] = color[2];
+    if (this.uv) {
+      const j = this.count * 2;
+      this.uv[j] = u;
+      this.uv[j + 1] = v;
+    }
+    if (this.surface) {
+      const j = this.count * 4;
+      this.surface[j] = plant === undefined ? 0 : 255;
+      this.surface[j + 1] = plant ?? 0;
+      this.surface[j + 2] = rock ?? 0;
+      this.surface[j + 3] = silt ?? 0;
+    }
     return this.count++;
   }
   triangle(a, b, c) { this.idx.push(a, b, c); }
@@ -121,13 +166,13 @@ class GeoBuilder {
   *buildSteps() {
     if (this.empty) return null;
     const geo = new THREE.BufferGeometry();
-    const positions = new Float32Array(this.pos.length);
+    const positions = new Float32Array(this.count * 3);
     let minX = Infinity, minY = Infinity, minZ = Infinity;
     let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
     for (let first = 0; first < positions.length; first += ATTRIBUTE_BATCH) {
       const last = Math.min(first + ATTRIBUTE_BATCH, positions.length);
+      positions.set(this.pos.subarray(first, last), first);
       for (let i = first; i < last; i += 3) {
-        positions[i] = this.pos[i]; positions[i + 1] = this.pos[i + 1]; positions[i + 2] = this.pos[i + 2];
         const x = positions[i], y = positions[i + 1], z = positions[i + 2];
         minX = Math.min(minX, x); minY = Math.min(minY, y); minZ = Math.min(minZ, z);
         maxX = Math.max(maxX, x); maxY = Math.max(maxY, y); maxZ = Math.max(maxZ, z);
@@ -135,24 +180,28 @@ class GeoBuilder {
       if (last < positions.length) yield;
     }
     geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    geo.setAttribute('normal', yield* buildAttribute(this.nor, Float32Array, 3));
-    if (this.uv) geo.setAttribute('uv', yield* buildAttribute(this.uv, Float32Array, 2));
-    geo.setAttribute('color', yield* buildAttribute(this.col, Float32Array, 3));
-    geo.setIndex(yield* buildAttribute(this.idx, this.count > 65000 ? Uint32Array : Uint16Array, 1));
+    geo.setAttribute('normal', new THREE.BufferAttribute(this.nor.subarray(0, this.count * 3), 3));
+    if (this.uv) geo.setAttribute('uv', new THREE.BufferAttribute(this.uv.subarray(0, this.count * 2), 2));
+    geo.setAttribute('color', new THREE.BufferAttribute(this.col.subarray(0, this.count * 3), 3));
+    if (this.surface) {
+      geo.setAttribute('terrainSurface', new THREE.BufferAttribute(this.surface.subarray(0, this.count * 4), 4, true));
+    }
+    if (this.paint) geo.setAttribute('roadMarking', new THREE.BufferAttribute(this.paint.subarray(0, this.count * 3), 3));
+    geo.setIndex(yield* buildIndex(this.idx, this.count > 65000 ? Uint32Array : Uint16Array));
     geo.boundingBox = new THREE.Box3(new THREE.Vector3(minX, minY, minZ), new THREE.Vector3(maxX, maxY, maxZ));
     geo.boundingSphere = geo.boundingBox.getBoundingSphere(new THREE.Sphere());
     return geo;
   }
 }
 
-function* buildAttribute(values, Type, itemSize) {
+function* buildIndex(values, Type) {
   const array = new Type(values.length);
   for (let first = 0; first < array.length; first += ATTRIBUTE_BATCH) {
     const last = Math.min(first + ATTRIBUTE_BATCH, array.length);
     for (let i = first; i < last; i++) array[i] = values[i];
     if (last < array.length) yield;
   }
-  return new THREE.BufferAttribute(array, itemSize);
+  return new THREE.BufferAttribute(array, 1);
 }
 
 const BOX_FACES = [
@@ -180,28 +229,37 @@ function addBox(builder, x, y, z, w, h, d, hex, uvScale = 1, ux = 1, uz = 0) {
   }
 }
 
+const CYLINDER_DIRECTIONS = new Map();
+
 function addCylinder(builder, x, y, z, r, h, hex, sides = 6, topRadius = r, cap = false) {
   const color = hexToLinear(hex);
+  let directions = CYLINDER_DIRECTIONS.get(sides);
+  if (!directions) {
+    directions = Array.from({ length: sides }, (_, i) => {
+      const edge = i * Math.PI * 2 / sides, middle = (i + 0.5) * Math.PI * 2 / sides;
+      return [Math.cos(edge), Math.sin(edge), Math.cos(middle), Math.sin(middle)];
+    });
+    CYLINDER_DIRECTIONS.set(sides, directions);
+  }
   const top = cap ? builder.vertex(x, y + h, z, 0, 1, 0, 0, 0, color) : -1;
+  const rim = builder.count;
+  if (cap) {
+    for (const [c, s] of directions) builder.vertex(x + c * topRadius, y + h, z + s * topRadius, 0, 1, 0, 0, 0, color);
+  }
   const slope = (r - topRadius) / h;
-  const n = 1 / Math.hypot(1, slope);
+  const n = 1 / Math.hypot(1, slope), ny = slope * n;
   for (let i = 0; i < sides; i++) {
-    const a0 = (i / sides) * Math.PI * 2;
-    const a1 = ((i + 1) / sides) * Math.PI * 2;
-    const c0 = Math.cos(a0), s0 = Math.sin(a0), c1 = Math.cos(a1), s1 = Math.sin(a1);
-    const nx = Math.cos((a0 + a1) / 2) * n, nz = Math.sin((a0 + a1) / 2) * n;
-    const ny = slope * n;
+    const next = (i + 1) % sides;
+    const [c0, s0, centerX, centerZ] = directions[i];
+    const [c1, s1] = directions[next];
+    const nx = centerX * n, nz = centerZ * n;
     const b = builder.count;
     builder.vertex(x + c0 * r, y, z + s0 * r, nx, ny, nz, 0, 0, color);
     builder.vertex(x + c1 * r, y, z + s1 * r, nx, ny, nz, 1, 0, color);
     builder.vertex(x + c1 * topRadius, y + h, z + s1 * topRadius, nx, ny, nz, 1, 1, color);
     builder.vertex(x + c0 * topRadius, y + h, z + s0 * topRadius, nx, ny, nz, 0, 1, color);
     builder.quad(b, b + 3, b + 2, b + 1);
-    if (cap) {
-      const p = builder.vertex(x + c1 * topRadius, y + h, z + s1 * topRadius, 0, 1, 0, 0, 0, color);
-      const q = builder.vertex(x + c0 * topRadius, y + h, z + s0 * topRadius, 0, 1, 0, 0, 0, color);
-      builder.triangle(top, p, q);
-    }
+    if (cap) builder.triangle(top, rim + next, rim + i);
   }
 }
 
@@ -340,6 +398,16 @@ function assetTexture(name) {
 export function buildRealCity(scene, map, opts = {}) {
   const terrainHeightAtRaw = (x, z) => sampleTerrainHeight(map, x, z);
   const bridgeHeightAt = (x, z) => bridgeDeckHeightAt(map, x, z) ?? terrainHeightAtRaw(x, z);
+  const shore = riverShoreFor(map);
+  const embankments = riverEmbankmentsFor(map);
+  const hillsideStairs = hillsideStairsFor(map);
+  const shoreCellsByChunk = new Map();
+  for (const cell of shore?.heightTiles.keys() ?? []) {
+    const key = chunkIndex(Math.floor((cell % MAP_W) / CHUNK_CELLS), Math.floor(cell / MAP_W / CHUNK_CELLS));
+    let cells = shoreCellsByChunk.get(key);
+    if (!cells) shoreCellsByChunk.set(key, cells = []);
+    cells.push(cell);
+  }
   // 街区细节用 3 m 对齐的缓存；地形网格直接采样真实顶点坐标。
   const heightCache = new Map();
   function terrainHeightAt(x, z) {
@@ -393,14 +461,13 @@ export function buildRealCity(scene, map, opts = {}) {
   const texFacade = ownTexture(assetTexture('facade_concrete') || canvasTexture('facade'), 12.8);
   const texGround = ownTexture(canvasTexture('ground'), 9);
 
-  const matGround = new THREE.MeshStandardMaterial({
-    map: texGround, vertexColors: true, roughness: 0.95, metalness: 0,
-  });
+  const matGround = createTerrainMaterial(texGround);
   const matRoad = new THREE.MeshStandardMaterial({
     map: texAsphalt, vertexColors: true, roughness: 0.85, metalness: 0.14,
     envMapIntensity: 0.4,
     polygonOffset: true, polygonOffsetFactor: -1.5, polygonOffsetUnits: -1.5,
   });
+  addRoadPaint(matRoad);
   const matBuilding = new THREE.MeshStandardMaterial({
     map: texFacade, vertexColors: true, roughness: 0.86, metalness: 0.02,
     emissive: 0xffc48a, emissiveIntensity: 0,
@@ -408,13 +475,8 @@ export function buildRealCity(scene, map, opts = {}) {
   const matProp = new THREE.MeshStandardMaterial({
     vertexColors: true, roughness: 0.8, metalness: 0.05,
   });
-  /* 标线不单独成 mesh（每块多一个 draw call 会顶破 308 的预算），
-     而是并进 road builder：同一个材质，靠顶点色与 `polygonOffset` 区分。 */
-  const matWater = new THREE.MeshStandardMaterial({
-    color: 0x16294a, roughness: 0.18, metalness: 0.1,
-    emissive: 0x0a1428, emissiveIntensity: 0, transparent: true, opacity: 0.94,
-  });
-  ownedMaterials.push(matGround, matRoad, matBuilding, matProp, matWater);
+  // 沥青标线由路面材质绘制，斑马线与停车线合并进同一个网格。
+  ownedMaterials.push(matGround, matRoad, matBuilding, matProp);
 
   /* ---------------- 天空 / 光照 ---------------- */
   const skyGeo = new THREE.SphereGeometry(4200, 24, 12);
@@ -561,22 +623,52 @@ export function buildRealCity(scene, map, opts = {}) {
   }
 
   const roadsByChunk = new Map();
+  function indexRoad(road, a, b, along, embankment, stair) {
+    const key = chunkKeyAtWorld((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5);
+    let list = roadsByChunk.get(key);
+    if (!list) roadsByChunk.set(key, list = []);
+    list.push({ road, a, b, along, embankment, stair });
+  }
+
   for (const road of map.roads) {
     if (road.highway === 'construction' || road.highway === 'proposed'
       || road.highway === 'platform' || road.highway === 'corridor'
       || road.highway === 'elevator' || road.highway === 'ladder') continue;
+    const deck = embankments?.byRoad.get(road.id);
+    if (deck) {
+      for (const piece of deck) {
+        indexRoad(road, piece.a.p, piece.b.p, piece.along, piece.raised ? piece : undefined);
+        for (const rail of piece.rails || []) {
+          const { x0, z0, x1, z1, length } = rail;
+          const count = Math.ceil(length / 0.7);
+          const hw = Math.abs(x1 - x0) / (2 * count) + 0.12;
+          const hd = Math.abs(z1 - z0) / (2 * count) + 0.12;
+          for (let i = 0; i < count; i++) {
+            const t = (i + 0.5) / count;
+            const y = lerp(piece.a.y, piece.b.y, t) + ROAD_LIFT;
+            colliders.push({ x: lerp(x0, x1, t), z: lerp(z0, z1, t), hw, hd, baseY: y - 0.16, h: y + 0.89, rail: true });
+          }
+        }
+      }
+      continue;
+    }
     const pts = road.centerline;
     const pieceSize = isStoryBridgeRoad(road) ? (road.bridge ? 18 : 4) : 0;
+    const flights = hillsideStairs?.flights.get(road.id);
+    let along = 0;
     for (let i = 1; i < pts.length; i++) {
       const a = pts[i - 1], b = pts[i];
+      if (flights?.[i - 1]) {
+        indexRoad(road, a, b, along, undefined, flights[i - 1]);
+        along += flights[i - 1].length;
+        continue;
+      }
       const pieces = pieceSize ? Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / pieceSize)) : 1;
       let start = a;
       for (let j = 1; j <= pieces; j++) {
         const end = j === pieces ? b : [lerp(a[0], b[0], j / pieces), lerp(a[1], b[1], j / pieces)];
-        const key = chunkKeyAtWorld((start[0] + end[0]) / 2, (start[1] + end[1]) / 2);
-        let list = roadsByChunk.get(key);
-        if (!list) roadsByChunk.set(key, list = []);
-        list.push({ road, a: start, b: end });
+        indexRoad(road, start, end, along);
+        along += Math.hypot(end[0] - start[0], end[1] - start[1]);
         start = end;
       }
     }
@@ -778,7 +870,7 @@ export function buildRealCity(scene, map, opts = {}) {
 
   /* ---------------- 水系（整张合并网格） ---------------- */
   const waterBuilder = new GeoBuilder();
-  const waterColor = hexToLinear('#1d3d5c');
+  const waterColor = hexToLinear('#68705e');
   for (const feature of map.water) {
     if (feature.centerline) {
       const line = feature.centerline;
@@ -788,7 +880,7 @@ export function buildRealCity(scene, map, opts = {}) {
         let start = a;
         for (let part = 1; part <= parts; part++) {
           const end = part === parts ? b : [lerp(a[0], b[0], part / parts), lerp(a[1], b[1], part / parts)];
-          addRoadRibbon(waterBuilder, start, end, feature.widthMeters, '#1d3d5c', 0.07, feature, terrainHeightAtRaw);
+          addRoadRibbon(waterBuilder, start, end, feature.widthMeters, '#68705e', 0.07, feature, terrainHeightAtRaw);
           start = end;
         }
       }
@@ -800,14 +892,22 @@ export function buildRealCity(scene, map, opts = {}) {
       const faces = THREE.ShapeUtils.triangulateShape(contour, islands);
       const base = waterBuilder.count;
       for (const ring of [contour, ...islands]) {
-        for (const p of ring) waterBuilder.vertex(p.x, levelMeters + 0.12, -p.y, 0, 1, 0, p.x * 0.01, p.y * 0.01, waterColor);
+        for (const p of ring) waterBuilder.vertex(p.x, levelMeters + WATER_SURFACE_LIFT, -p.y, 0, 1, 0, 0, 0, waterColor);
       }
       for (const [a, b, c] of faces) waterBuilder.triangle(base + a, base + b, base + c);
     }
   }
   const waterGeo = waterBuilder.build();
+  let river;
   if (waterGeo) {
-    const water = new THREE.Mesh(waterGeo, matWater);
+    const distance = shore?.distanceRaster() ?? { data: new Uint8Array([255]), width: 1, height: 1 };
+    const distanceMap = new THREE.DataTexture(distance.data, distance.width, distance.height, THREE.RedFormat);
+    distanceMap.minFilter = distanceMap.magFilter = THREE.LinearFilter;
+    distanceMap.needsUpdate = true;
+    ownedTextures.push(distanceMap);
+    river = createRiverMaterial({ distanceMap, worldMinX: WORLD_MIN_X, worldMinZ: WORLD_MIN_Z, worldWidth: WORLD_W, worldDepth: WORLD_H });
+    ownedMaterials.push(river.material);
+    const water = new THREE.Mesh(waterGeo, river.material);
     water.name = 'Water';
     water.receiveShadow = false;
     group.add(water);
@@ -870,14 +970,15 @@ export function buildRealCity(scene, map, opts = {}) {
   const chunkMaterials = { ground: matGround, road: matRoad, building: matBuilding, prop: matProp, details: matProp };
 
   const groundColors = [];
-  groundColors[LAND_COVER.unknown] = hexToLinear('#6b6b54');
-  groundColors[LAND_COVER.developed] = hexToLinear('#767977');
-  groundColors[LAND_COVER.fields] = hexToLinear('#777e52');
-  groundColors[LAND_COVER.grass] = hexToLinear('#65724d');
-  groundColors[LAND_COVER.forest] = hexToLinear('#425840');
-  const rockColor = hexToLinear('#807469');
-  const bankColor = hexToLinear('#8b795f');
-  const riverBedLinear = hexToLinear('#1d3d5c');
+  groundColors[LAND_COVER.unknown] = hexToLinear('#7c8165');
+  groundColors[LAND_COVER.developed] = hexToLinear('#787873');
+  groundColors[LAND_COVER.fields] = hexToLinear('#8b8a5c');
+  groundColors[LAND_COVER.grass] = hexToLinear('#72844f');
+  groundColors[LAND_COVER.forest] = hexToLinear('#4c6647');
+  const vegetationByCover = [0.49, 0.04, 0.56, 0.84, 1];
+  const rockColor = hexToLinear('#968377');
+  const siltColor = hexToLinear('#a19376');
+  const riverBedLinear = hexToLinear('#67695c');
 
   function prepareSiteSolids(blocks) {
     const solids = [];
@@ -905,8 +1006,10 @@ export function buildRealCity(scene, map, opts = {}) {
     const clipped = [];
     for (let i = 0; i < ring.length; i++) {
       const prev = ring[(i + ring.length - 1) % ring.length], next = ring[i];
-      const before = (prev[axis] - value) * sign, after = (next[axis] - value) * sign;
-      if ((before < 0) !== (after < 0)) {
+      const a = axis === 2 ? prev[0] + prev[1] : prev[axis];
+      const b = axis === 2 ? next[0] + next[1] : next[axis];
+      const before = (a - value) * sign, after = (b - value) * sign;
+      if ((before < 0 && after > 0) || (before > 0 && after < 0)) {
         const t = before / (before - after);
         clipped.push([lerp(prev[0], next[0], t), lerp(prev[1], next[1], t)]);
       }
@@ -962,13 +1065,202 @@ export function buildRealCity(scene, map, opts = {}) {
     }
   }
 
+  function addDrapedRing(builder, ring, uv, tint, lift, masonry = false) {
+    let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
+    for (const [x, z] of ring) {
+      x0 = Math.min(x0, x); x1 = Math.max(x1, x);
+      z0 = Math.min(z0, z); z1 = Math.max(z1, z);
+    }
+    const cx0 = Math.floor((x0 - WORLD_MIN_X) / CELL), cx1 = Math.floor((x1 - WORLD_MIN_X) / CELL);
+    const cz0 = Math.floor((z0 - WORLD_MIN_Z) / CELL), cz1 = Math.floor((z1 - WORLD_MIN_Z) / CELL);
+    for (let cz = cz0; cz <= cz1; cz++) {
+      for (let cx = cx0; cx <= cx1; cx++) {
+        const tileX = WORLD_MIN_X + cx * CELL, tileZ = WORLD_MIN_Z + cz * CELL;
+        const refined = cx >= 0 && cx < MAP_W && cz >= 0 && cz < MAP_H && shore?.fineCells.has(cz * MAP_W + cx);
+        const step = refined ? BANK_STEP : TERRAIN_STEP;
+        const startX = tileX + Math.max(0, Math.floor((x0 - tileX) / step)) * step;
+        const startZ = tileZ + Math.max(0, Math.floor((z0 - tileZ) / step)) * step;
+        const endX = Math.min(x1, tileX + CELL), endZ = Math.min(z1, tileZ + CELL);
+        for (let z = startZ; z < endZ; z += step) {
+          const row = clipSitePolygon(clipSitePolygon(ring, 1, z, 1), 1, z + step, -1);
+          if (row.length < 3) continue;
+          for (let x = startX; x < endX; x += step) {
+            const clipped = clipSitePolygon(clipSitePolygon(row, 0, x, 1), 0, x + step, -1);
+            if (clipped.length < 3) continue;
+            const diagonal = x + z + step;
+            let low = Infinity, high = -Infinity;
+            for (const p of clipped) { const sum = p[0] + p[1]; low = Math.min(low, sum); high = Math.max(high, sum); }
+            const upper = low < diagonal - 1e-6, lower = high > diagonal + 1e-6;
+            const right = terrainHeightAtRaw(x + step, z), bottom = terrainHeightAtRaw(x, z + step);
+            const near = upper ? terrainHeightAtRaw(x, z) : 0;
+            const far = lower ? terrainHeightAtRaw(x + step, z + step) : 0;
+            // One polygon is enough when both terrain triangles share a plane.
+            if (upper && lower && Math.abs(near + far - right - bottom) < 0.002) {
+              addSurfaceFace(builder, clipped, uv, tint, lift, masonry, x, z, near, (right - near) / step, (bottom - near) / step);
+              continue;
+            }
+            if (upper) {
+              const polygon = lower ? clipSitePolygon(clipped, 2, diagonal, -1) : clipped;
+              addSurfaceFace(builder, polygon, uv, tint, lift, masonry, x, z, near, (right - near) / step, (bottom - near) / step);
+            }
+            if (lower) {
+              const polygon = upper ? clipSitePolygon(clipped, 2, diagonal, 1) : clipped;
+              addSurfaceFace(builder, polygon, uv, tint, lift, masonry, x + step, z + step, far, (far - bottom) / step, (far - right) / step);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  function addSurfaceFace(builder, ring, uv, tint, lift, masonry, ax, az, h, dx, dz) {
+    if (ring.length < 3) return;
+    const first = builder.count, ny = 1 / Math.hypot(1, dx, dz);
+    for (const [x, z] of ring) {
+      const y = h + (x - ax) * dx + (z - az) * dz + lift;
+      const u = (x - uv.x) * uv.nx + (z - uv.z) * uv.nz;
+      const v = (z - uv.z) * uv.nx - (x - uv.x) * uv.nz;
+      builder.vertex(x, y, z, -dx * ny, ny, -dz * ny, u, masonry ? y : v + (uv.along || 0), tint, undefined, masonry ? 255 : 0);
+    }
+    for (let i = 2; i < ring.length; i++) builder.triangle(first, first + i - 1, first + i);
+  }
+
+  function addSurfaceStrip(builder, ax, az, bx, bz, cx, cz, dx, dz, ay, by, cy, dy, uv, tint, lift) {
+    // A flat or uniformly sloped strip needs only four vertices.
+    const variation = Math.max(ay, by, cy, dy) - Math.min(ay, by, cy, dy);
+    const byRiver = (shore?.distance((ax + cx) * 0.5, (az + cz) * 0.5) ?? RIVER_DISTANCE_SPAN) < 38;
+    if (!byRiver && variation < 0.55) return false;
+    const tolerance = byRiver ? 0.045 : 0.14;
+    const differs = (x, z, y, xx, zz, yy) =>
+      Math.abs(terrainHeightAtRaw((x + xx) * 0.5, (z + zz) * 0.5) + lift - (y + yy) * 0.5) > tolerance;
+    if (differs(ax, az, ay, cx, cz, cy) || differs(ax, az, ay, bx, bz, by) || differs(bx, bz, by, cx, cz, cy)
+      || differs(cx, cz, cy, dx, dz, dy) || differs(dx, dz, dy, ax, az, ay)) {
+      addDrapedRing(builder, [[ax, az], [bx, bz], [cx, cz], [dx, dz]], uv, tint, lift);
+      return true;
+    }
+    return false;
+  }
+
+  const coverAt = (k) => map.cover[k] || (map.road[k] ? LAND_COVER.developed : LAND_COVER.unknown);
+
+  function addGroundVertex(builder, x, h, z, nx, nz, color) {
+    const normalY = 1 / Math.sqrt(1 + nx * nx + nz * nz);
+    const fx = clamp((x - WORLD_MIN_X) / CELL - 0.5, 0, MAP_W - 1);
+    const fz = clamp((z - WORLD_MIN_Z) / CELL - 0.5, 0, MAP_H - 1);
+    const cx = Math.min(MAP_W - 2, Math.floor(fx)), cz = Math.min(MAP_H - 2, Math.floor(fz));
+    const u = fx - cx, v = fz - cz, i = cz * MAP_W + cx;
+    const ca = coverAt(i), cb = coverAt(i + 1), cc = coverAt(i + MAP_W), cd = coverAt(i + MAP_W + 1);
+    const a = groundColors[ca], b = groundColors[cb], c = groundColors[cc], d = groundColors[cd];
+    const vegetation = lerp(lerp(vegetationByCover[ca], vegetationByCover[cb], u),
+      lerp(vegetationByCover[cc], vegetationByCover[cd], u), v);
+    const bank = shore?.distance(x, z) ?? RIVER_DISTANCE_SPAN;
+    const silt = clamp(1 - bank / 24, 0, 1) * clamp(1 - (h - WATER_SURFACE_LIFT) / 12, 0, 1);
+    const exposed = clamp((0.91 - normalY) / 0.30, 0, 1) * (1 - silt * 0.55);
+    const k = cellIndexAtWorld(x, z);
+    const submerged = map.cells[k] !== CELL_LAND && bank > 10 && h <= map.height[k] + 0.15;
+    for (let channel = 0; channel < 3; channel++) {
+      const cover = lerp(lerp(a[channel], b[channel], u), lerp(c[channel], d[channel], u), v);
+      color[channel] = submerged ? riverBedLinear[channel]
+        : lerp(lerp(cover, rockColor[channel], exposed * 0.82), siltColor[channel], silt * 0.82);
+    }
+    return builder.vertex(x, h, z, nx * normalY, normalY, nz * normalY, x / 9, z / 9, color,
+      Math.round(vegetation * (1 - exposed * 0.82) * (1 - silt) * 255), Math.round(exposed * 255), Math.round(silt * 255));
+  }
+
+  function addBankCell(builder, cx, cz, heights, color) {
+    const x0 = WORLD_MIN_X + cx * CELL, z0 = WORLD_MIN_Z + cz * CELL;
+    const size = BANK_SUBDIV + 1, start = builder.count;
+    for (let j = 0; j < size; j++) {
+      const z = z0 + j * BANK_STEP;
+      for (let i = 0; i < size; i++) {
+        const x = x0 + i * BANK_STEP;
+        const index = j * size + i;
+        const interior = i > 0 && j > 0 && i < BANK_SUBDIV && j < BANK_SUBDIV;
+        const nx = interior ? (heights[index - 1] - heights[index + 1]) / (2 * BANK_STEP)
+          : (terrainHeightAtRaw(x - TERRAIN_STEP, z) - terrainHeightAtRaw(x + TERRAIN_STEP, z)) / (2 * TERRAIN_STEP);
+        const nz = interior ? (heights[index - size] - heights[index + size]) / (2 * BANK_STEP)
+          : (terrainHeightAtRaw(x, z - TERRAIN_STEP) - terrainHeightAtRaw(x, z + TERRAIN_STEP)) / (2 * TERRAIN_STEP);
+        addGroundVertex(builder, x, heights[index], z, nx, nz, color);
+      }
+    }
+    for (let j = 0; j < BANK_SUBDIV; j++) {
+      for (let i = 0; i < BANK_SUBDIV; i++) {
+        const a = start + j * size + i, b = a + 1, c = a + size;
+        builder.triangle(a, c, b);
+        builder.triangle(b, c, c + 1);
+      }
+    }
+  }
+
+  function addTerrainBoundaryVertex(builder, x, y, z, color) {
+    const x0 = Math.max(WORLD_MIN_X, x - TERRAIN_STEP), x1 = Math.min(WORLD_MIN_X + WORLD_W, x + TERRAIN_STEP);
+    const z0 = Math.max(WORLD_MIN_Z, z - TERRAIN_STEP), z1 = Math.min(WORLD_MIN_Z + WORLD_H, z + TERRAIN_STEP);
+    return addGroundVertex(builder, x, y, z, (terrainHeightAtRaw(x0, z) - terrainHeightAtRaw(x1, z)) / (2 * TERRAIN_STEP),
+      (terrainHeightAtRaw(x, z0) - terrainHeightAtRaw(x, z1)) / (2 * TERRAIN_STEP), color);
+  }
+
+  function addDistantEdge(builder, start, end, vertices, color) {
+    const ax = builder.pos[start * 3], az = builder.pos[start * 3 + 2];
+    const bx = builder.pos[end * 3], bz = builder.pos[end * 3 + 2];
+    const length = Math.abs(bx - ax) + Math.abs(bz - az), alongX = az === bz;
+    const ux = Math.sign(bx - ax), uz = Math.sign(bz - az);
+    const increment = shore ? BANK_STEP : TERRAIN_STEP;
+    let anchor = 0, anchorY = builder.pos[start * 3 + 1];
+    let pending = 0, pendingY = anchorY;
+    for (let d = increment; ; d += increment) {
+      const endOfEdge = d >= length - 0.001;
+      const distance = endOfEdge ? length : d;
+      const x = ax + ux * distance, z = az + uz * distance;
+      if (!endOfEdge && d % TERRAIN_STEP !== 0) {
+        const cx = Math.floor((x - WORLD_MIN_X + 0.01) / CELL), cz = Math.floor((z - WORLD_MIN_Z + 0.01) / CELL);
+        const cell = cz * MAP_W + cx, across = alongX ? MAP_W : 1;
+        if (!shore.fineCells.has(cell) && !shore.fineCells.has(cell - across)) continue;
+      }
+      const y = endOfEdge ? builder.pos[end * 3 + 1] : terrainHeightAtRaw(x, z);
+      // Retain every bend of the shared boundary, and omit collinear samples.
+      if (pending > anchor && Math.abs(pendingY - lerp(anchorY, y, (pending - anchor) / (distance - anchor))) > 1e-5) {
+        vertices.push(addTerrainBoundaryVertex(builder, ax + ux * pending, pendingY, az + uz * pending, color));
+        anchor = pending;
+        anchorY = pendingY;
+      }
+      if (endOfEdge) break;
+      pending = distance;
+      pendingY = y;
+    }
+  }
+
+  function addDistantFace(builder, a, b, c, ab, bc, ca, color) {
+    if (!ab && !bc && !ca) { builder.triangle(a, b, c); return; }
+    if (ab && !bc && !ca) { addDistantFace(builder, c, a, b, false, true, false, color); return; }
+    if (ca && !ab && !bc) { addDistantFace(builder, b, c, a, false, true, false, color); return; }
+    if (!ab && !ca) {
+      const edge = [b];
+      addDistantEdge(builder, b, c, edge, color);
+      edge.push(c);
+      for (let i = 1; i < edge.length; i++) builder.triangle(a, edge[i - 1], edge[i]);
+      return;
+    }
+    // At the corners, a fan from the original plane splits both outer edges.
+    const x = (builder.pos[a * 3] + builder.pos[b * 3] + builder.pos[c * 3]) / 3;
+    const y = (builder.pos[a * 3 + 1] + builder.pos[b * 3 + 1] + builder.pos[c * 3 + 1]) / 3;
+    const z = (builder.pos[a * 3 + 2] + builder.pos[b * 3 + 2] + builder.pos[c * 3 + 2]) / 3;
+    const middle = addTerrainBoundaryVertex(builder, x, y, z, color);
+    const edge = [a];
+    if (ab) addDistantEdge(builder, a, b, edge, color);
+    edge.push(b);
+    if (bc) addDistantEdge(builder, b, c, edge, color);
+    edge.push(c);
+    if (ca) addDistantEdge(builder, c, a, edge, color);
+    edge.push(a);
+    for (let i = 1; i < edge.length; i++) builder.triangle(middle, edge[i - 1], edge[i]);
+  }
+
   function* addTerrainChunk(builder, cx0, cy0, cx1, cy1, step = TERRAIN_STEP) {
     const width = (cx1 - cx0 + 1) * CELL, depth = (cy1 - cy0 + 1) * CELL;
     const nx = Math.ceil(width / step) + 1, nz = Math.ceil(depth / step) + 1;
-    const originX = WORLD_MIN_X + cx0 * CELL;
-    const originZ = WORLD_MIN_Z + cy0 * CELL;
-    const firstVertex = builder.count;
-    const vertexColor = [0, 0, 0];
+    const originX = WORLD_MIN_X + cx0 * CELL, originZ = WORLD_MIN_Z + cy0 * CELL;
+    const firstVertex = builder.count, vertexColor = [0, 0, 0];
+    const detailed = step === TERRAIN_STEP;
     const heights = new Float32Array(nx * nz);
     for (let j = 0; j < nz; j++) {
       const z = originZ + Math.min(j * step, depth);
@@ -979,70 +1271,79 @@ export function buildRealCity(scene, map, opts = {}) {
       if ((j & 7) === 7) yield;
     }
     for (let j = 0; j < nz; j++) {
-      const zOffset = Math.min(j * step, depth);
-      const z = originZ + zOffset;
-      const cellY = Math.min(cy0 + Math.floor(zOffset / CELL), MAP_H - 1);
+      const z = originZ + Math.min(j * step, depth), row = j * nx;
       for (let i = 0; i < nx; i++) {
-        const xOffset = Math.min(i * step, width);
-        const x = originX + xOffset;
-        const row = j * nx;
-        const h = heights[row + i];
+        const x = originX + Math.min(i * step, width), h = heights[row + i];
+        if (!detailed && (i === 0 || j === 0 || i === nx - 1 || j === nz - 1)) {
+          addTerrainBoundaryVertex(builder, x, h, z, vertexColor);
+          continue;
+        }
         const hL = i ? heights[row + i - 1] : cx0 ? terrainHeightAtRaw(x - step, z) : h;
         const hR = i + 1 < nx ? heights[row + i + 1] : cx1 + 1 < MAP_W ? terrainHeightAtRaw(x + step, z) : h;
         const hU = j ? heights[row + i - nx] : cy0 ? terrainHeightAtRaw(x, z - step) : h;
         const hD = j + 1 < nz ? heights[row + i + nx] : cy1 + 1 < MAP_H ? terrainHeightAtRaw(x, z + step) : h;
-        const nxv = (hL - hR) / (2 * step);
-        const nzv = (hU - hD) / (2 * step);
-        const slopeSquared = nxv * nxv + nzv * nzv;
-        const normalScale = 1 / Math.sqrt(1 + slopeSquared);
-        const cellX = Math.min(cx0 + Math.floor(xOffset / CELL), MAP_W - 1);
-        const k = cellY * MAP_W + cellX;
-        const dry = map.cells[k] === CELL_LAND;
-        const cover = map.cover[k] || (map.road[k] && LAND_COVER.developed);
-        const tint = dry ? groundColors[cover] : riverBedLinear;
-        let exposed = 0, bank = 0;
-        if (dry) {
-          const slope = Math.sqrt(slopeSquared);
-          exposed = clamp((slope - 0.53) / 0.4, 0, 1);
-          let waterEdge = -Infinity;
-          if (cellX > 0 && map.cells[k - 1] !== CELL_LAND) waterEdge = map.height[k - 1];
-          if (cellX < MAP_W - 1 && map.cells[k + 1] !== CELL_LAND) waterEdge = Math.max(waterEdge, map.height[k + 1]);
-          if (cellY > 0 && map.cells[k - MAP_W] !== CELL_LAND) waterEdge = Math.max(waterEdge, map.height[k - MAP_W]);
-          if (cellY < MAP_H - 1 && map.cells[k + MAP_W] !== CELL_LAND) waterEdge = Math.max(waterEdge, map.height[k + MAP_W]);
-          bank = clamp(1 - (h - waterEdge) / 12, 0, 0.85);
-        }
-        const relief = 0.86 + normalScale * 0.14;
-        for (let channel = 0; channel < 3; channel++) {
-          vertexColor[channel] = lerp(lerp(tint[channel], bankColor[channel], bank), rockColor[channel], exposed) * relief;
-        }
-        builder.vertex(x, h, z, nxv * normalScale, normalScale, nzv * normalScale, x / 9, z / 9, vertexColor);
+        addGroundVertex(builder, x, h, z, (hL - hR) / (2 * step), (hU - hD) / (2 * step), vertexColor);
       }
       if ((j & 7) === 7) yield;
     }
-    for (let j = 0; j < nz - 1; j++) {
-      for (let i = 0; i < nx - 1; i++) {
-        const a = firstVertex + j * nx + i, b = a + 1;
-        const c = a + nx, d = c + 1;
-        // 对角线必须是 b–c：高度查询也按 (a,c,b)/(b,c,d) 切分，
-        // 换一条对角线会让渲染坡面比查询高度高出几十厘米，沥青直接被地形盖住。
-        builder.triangle(a, c, b);
-        builder.triangle(b, c, d);
+    if (!detailed) {
+      for (let j = 0; j < nz - 1; j++) {
+        for (let i = 0; i < nx - 1; i++) {
+          const a = firstVertex + j * nx + i, b = a + 1, c = a + nx;
+          addDistantFace(builder, a, c, b, i === 0, false, j === 0, vertexColor);
+          addDistantFace(builder, b, c, c + 1, false, j === nz - 2, i === nx - 2, vertexColor);
+        }
+        if ((j & 7) === 7) yield;
       }
-      if ((j & 15) === 15) yield;
+      return;
+    }
+
+    for (let cz = cy0; cz <= cy1; cz++) {
+      const j = (cz - cy0) * TERRAIN_SUBDIV;
+      for (let cx = cx0; cx <= cx1; cx++) {
+        const i = (cx - cx0) * TERRAIN_SUBDIV, cell = cz * MAP_W + cx;
+        const bank = shore?.heightTiles.get(cell);
+        if (bank?.length === (BANK_SUBDIV + 1) ** 2) {
+          addBankCell(builder, cx, cz, bank, vertexColor);
+          continue;
+        }
+        if (shore && !bank && map.cells[cell] === CELL_WATER) {
+          const x = originX + (i + TERRAIN_SUBDIV * 0.5) * step;
+          const z = originZ + (j + TERRAIN_SUBDIV * 0.5) * step;
+          let submerged = shore.distance(x, z) > CELL * Math.SQRT1_2 && shore.containsWater(x, z);
+          for (let dz = 0; submerged && dz <= TERRAIN_SUBDIV; dz++) {
+            const row = (j + dz) * nx + i;
+            for (let dx = 0; dx <= TERRAIN_SUBDIV; dx++) submerged &&= heights[row + dx] < WATER_SURFACE_LIFT;
+          }
+          // The opaque river covers the entire cell at every viewing angle above the surface.
+          if (submerged) continue;
+        }
+        for (let dz = 0; dz < TERRAIN_SUBDIV; dz++) {
+          for (let dx = 0; dx < TERRAIN_SUBDIV; dx++) {
+            const a = firstVertex + (j + dz) * nx + i + dx, b = a + 1, c = a + nx;
+            // The b–c diagonal is shared with the height query.
+            builder.triangle(a, c, b);
+            builder.triangle(b, c, c + 1);
+          }
+        }
+      }
+      if ((j & 7) === 8 - TERRAIN_SUBDIV) yield;
     }
   }
 
   function buildDistantTerrain() {
-    const builder = new GeoBuilder();
+    const builder = new GeoBuilder(true, 'ground');
     const offsets = new Uint32Array(CHUNK_COLS * CHUNK_ROWS + 1);
     for (let cy = 0; cy < CHUNK_ROWS; cy++) {
       for (let cx = 0; cx < CHUNK_COLS; cx++) {
         const cx0 = cx * CHUNK_CELLS, cy0 = cy * CHUNK_CELLS;
         const cx1 = Math.min(MAP_W, cx0 + CHUNK_CELLS) - 1;
         const cy1 = Math.min(MAP_H, cy0 + CHUNK_CELLS) - 1;
-        const terrain = addTerrainChunk(builder, cx0, cy0, cx1, cy1, DISTANT_TERRAIN_STEP);
+        const key = chunkIndex(cx, cy);
+        const step = shoreCellsByChunk.has(key) ? DISTANT_TERRAIN_STEP / 2 : DISTANT_TERRAIN_STEP;
+        const terrain = addTerrainChunk(builder, cx0, cy0, cx1, cy1, step);
         while (!terrain.next().done) { /* The coarse terrain is ready at the first frame. */ }
-        offsets[chunkIndex(cx, cy) + 1] = builder.idx.length;
+        offsets[key + 1] = builder.idx.length;
       }
     }
     const mesh = new THREE.Mesh(builder.build(), matGround);
@@ -1050,20 +1351,33 @@ export function buildRealCity(scene, map, opts = {}) {
     const index = mesh.geometry.index;
     index.setUsage(THREE.DynamicDrawUsage);
     group.add(mesh);
-    return { index, offsets, fullIndex: index.array.slice() };
+    const allIndices = index.array.slice();
+    const tiles = Array.from({ length: offsets.length - 1 }, (_, i) => allIndices.subarray(offsets[i], offsets[i + 1]));
+    return { mesh, index, tiles, key: -1, dirty: true };
   }
 
-  function showDistantTerrain(key, visible) {
-    const { index, offsets, fullIndex } = distantTerrain;
-    const start = offsets[key], end = offsets[key + 1];
-    // Degenerate the coarse tile once its precise ground mesh is ready. Both use one material.
-    if (visible) index.array.set(fullIndex.subarray(start, end), start);
-    else index.array.fill(0, start, end);
-    index.addUpdateRange(start, end - start);
+  function refreshDistantTerrain() {
+    const { mesh, index, tiles, key, dirty } = distantTerrain;
+    if (!dirty && key === lastChunk) return;
+    const cx = lastChunk % CHUNK_COLS, cy = Math.floor(lastChunk / CHUNK_COLS);
+    let count = 0;
+    for (let z = Math.max(0, cy - DISTANT_CHUNK_RADIUS); z <= Math.min(CHUNK_ROWS - 1, cy + DISTANT_CHUNK_RADIUS); z++) {
+      for (let x = Math.max(0, cx - DISTANT_CHUNK_RADIUS); x <= Math.min(CHUNK_COLS - 1, cx + DISTANT_CHUNK_RADIUS); x++) {
+        const tile = z * CHUNK_COLS + x;
+        if (chunkGroups.get(tile)?.meshes.ground) continue;
+        index.array.set(tiles[tile], count);
+        count += tiles[tile].length;
+      }
+    }
+    mesh.geometry.setDrawRange(0, count);
+    index.clearUpdateRanges();
+    index.addUpdateRange(0, count);
     index.needsUpdate = true;
+    distantTerrain.key = lastChunk;
+    distantTerrain.dirty = false;
   }
 
-  function addRoadRibbon(builder, a, b, width, colorHex, lift, road, heightAt = terrainHeightAt) {
+  function addRoadRibbon(builder, a, b, width, colorHex, lift, road, heightAt, along = 0) {
     const dx = b[0] - a[0], dz = b[1] - a[1];
     const len = Math.hypot(dx, dz);
     if (len < 0.5) return;
@@ -1077,13 +1391,19 @@ export function buildRealCity(scene, map, opts = {}) {
     const ayR = heightAt(ax - nx * hw, az - nz * hw) + lift;
     const byR = heightAt(bx - nx * hw, bz - nz * hw) + lift;
     const byL = heightAt(bx + nx * hw, bz + nz * hw) + lift;
-    const base = builder.count;
-    const uW = width / 4, vL = len / 4;
-    builder.vertex(ax + nx * hw, ayL, az + nz * hw, 0, 1, 0, 0, 0, color);
-    builder.vertex(ax - nx * hw, ayR, az - nz * hw, 0, 1, 0, uW, 0, color);
-    builder.vertex(bx - nx * hw, byR, bz - nz * hw, 0, 1, 0, uW, vL, color);
-    builder.vertex(bx + nx * hw, byL, bz + nz * hw, 0, 1, 0, 0, vL, color);
-    builder.quad(base, base + 3, base + 2, base + 1);
+    const base = builder.count, station = along / 4;
+    const draped = heightAt === terrainHeightAtRaw && road.highway && addSurfaceStrip(builder,
+      ax + nx * hw, az + nz * hw, bx + nx * hw, bz + nz * hw, bx - nx * hw, bz - nz * hw, ax - nx * hw, az - nz * hw,
+      ayL, byL, byR, ayR, { x: ax + nx * hw, z: az + nz * hw, nx: -nx / 4, nz: -nz / 4, along: station }, color, lift);
+    if (!draped) {
+      const uW = width / 4, end = station + len / 4;
+      builder.vertex(ax + nx * hw, ayL, az + nz * hw, 0, 1, 0, 0, station, color);
+      builder.vertex(ax - nx * hw, ayR, az - nz * hw, 0, 1, 0, uW, station, color);
+      builder.vertex(bx - nx * hw, byR, bz - nz * hw, 0, 1, 0, uW, end, color);
+      builder.vertex(bx + nx * hw, byL, bz + nz * hw, 0, 1, 0, 0, end, color);
+      builder.quad(base, base + 3, base + 2, base + 1);
+    }
+    markAsphalt(builder, base, road, width);
     if (road.bridge && road.highway !== 'footway') {
       for (const side of [1, -1]) {
         const ox = nx * (hw - 0.25) * side, oz = nz * (hw - 0.25) * side;
@@ -1138,28 +1458,27 @@ export function buildRealCity(scene, map, opts = {}) {
     }
   }
 
-  function addSidewalkRibbons(builder, curbBuilder, a, b, roadWidth, walkWidth, colorHex, road) {
+  function addSidewalkRibbons(builder, a, b, roadWidth, walkWidth, colorHex) {
     const dx = b[0] - a[0], dz = b[1] - a[1];
     const len = Math.hypot(dx, dz);
     if (len < 0.5) return;
     const nx = -dz / len, nz = dx / len;
     const inner = roadWidth / 2, outer = inner + walkWidth;
     const color = hexToLinear(colorHex);
-    const curb = hexToLinear('#8a877f');
     for (const side of [1, -1]) {
       const ax = a[0] + nx * inner * side, az = a[1] + nz * inner * side;
       const bx = b[0] + nx * inner * side, bz = b[1] + nz * inner * side;
       const ox = a[0] + nx * outer * side, oz = a[1] + nz * outer * side;
       const px = b[0] + nx * outer * side, pz = b[1] + nz * outer * side;
-      // 同样按各自角点取高：人行道跨在坡上时，只用中线高程会一半埋进地里。
       const ai = terrainHeightAtRaw(ax, az) + WALK_LIFT_LOCAL;
       const ao = terrainHeightAtRaw(ox, oz) + WALK_LIFT_LOCAL;
       const bo = terrainHeightAtRaw(px, pz) + WALK_LIFT_LOCAL;
       const bi = terrainHeightAtRaw(bx, bz) + WALK_LIFT_LOCAL;
-      /* 人行道也进 ground 缓冲（省一个 draw call），但地形贴图是按 9 m 平铺的，
-         直接沿用就会把 1 m 见方的铺装板放大成 9 m 的色斑。
-         这里单独用 1.6 m 的平铺尺度：颗粒密度立刻变成「可以踩的板」，
-         与旁边粗颗粒的地表拉开材质层次。 */
+      const uv = { x: ax, z: az, nx: nx * side / 1.6, nz: nz * side / 1.6 };
+      const draped = side > 0
+        ? addSurfaceStrip(builder, ax, az, ox, oz, px, pz, bx, bz, ai, ao, bo, bi, uv, color, WALK_LIFT_LOCAL)
+        : addSurfaceStrip(builder, ax, az, bx, bz, px, pz, ox, oz, ai, bi, bo, ao, uv, color, WALK_LIFT_LOCAL);
+      if (draped) continue;
       const base = builder.count;
       const uW = walkWidth / 1.6, vL = len / 1.6;
       builder.vertex(ax, ai, az, 0, 1, 0, 0, 0, color);
@@ -1168,95 +1487,152 @@ export function buildRealCity(scene, map, opts = {}) {
       builder.vertex(bx, bi, bz, 0, 1, 0, 0, vL, color);
       if (side > 0) builder.quad(base, base + 1, base + 2, base + 3);
       else builder.quad(base, base + 3, base + 2, base + 1);
-      // 路缘石：从沥青面抬到人行道面，正面朝车道。进 prop（无贴图、只吃顶点色），
-      // 人行道本身进 ground（石板贴图），这样两者都不会被沥青贴图染成同一条黑带。
-      if (curbBuilder) {
-        const r0 = curbBuilder.count;
-        const roadAy = terrainHeightAt(ax, az) + ROAD_LIFT;
-        const roadBy = terrainHeightAt(bx, bz) + ROAD_LIFT;
-        curbBuilder.vertex(ax, roadAy, az, -nx * side, 0, -nz * side, 0, 0, curb);
-        curbBuilder.vertex(bx, roadBy, bz, -nx * side, 0, -nz * side, 1, 0, curb);
-        curbBuilder.vertex(bx, bi, bz, -nx * side, 0, -nz * side, 1, 1, curb);
-        curbBuilder.vertex(ax, ai, az, -nx * side, 0, -nz * side, 0, 1, curb);
-        curbBuilder.quad(r0, r0 + 1, r0 + 2, r0 + 3);
-      }
     }
   }
 
-  /** 一条与路面平行的细带（车道线 / 边线）。offset 为相对中线的横向米数。 */
-  function addStripe(builder, a, b, nx, nz, offset, half, color, heightAt = terrainHeightAt) {
-    const liftY = ROAD_LIFT + 0.035;
-    const axL = a[0] + nx * (offset + half), azL = a[1] + nz * (offset + half);
-    const axR = a[0] + nx * (offset - half), azR = a[1] + nz * (offset - half);
-    const bxL = b[0] + nx * (offset + half), bzL = b[1] + nz * (offset + half);
-    const bxR = b[0] + nx * (offset - half), bzR = b[1] + nz * (offset - half);
-    const p = builder.count;
-    builder.vertex(axL, heightAt(axL, azL) + liftY, azL, 0, 1, 0, 0, 0, color);
-    builder.vertex(axR, heightAt(axR, azR) + liftY, azR, 0, 1, 0, 0, 1, color);
-    builder.vertex(bxR, heightAt(bxR, bzR) + liftY, bzR, 0, 1, 0, 1, 1, color);
-    builder.vertex(bxL, heightAt(bxL, bzL) + liftY, bzL, 0, 1, 0, 1, 0, color);
-    builder.quad(p, p + 3, p + 2, p + 1);
-  }
-
-  /**
-   * 车道标线：白边线 + 中央双黄 + 车道虚线。
-   *
-   * 只在路面子段（≤24 m）内绘制：长直线一次画完，虚线按 8 m 周期在该子段内均匀排布
-   * （24 m = 3 个整周期，相位不会错位），避免逐 6 m 切段把三角形翻几倍。
-   */
-  function addRoadMarkings(builder, a, b, width, road, heightAt = terrainHeightAt) {
+  function markAsphalt(builder, base, road, width) {
+    if (!builder.paint || !road.highway || road.tunnel) return;
     const profiled = isStoryBridgeRoad(road);
-    if ((road.bridge && !profiled) || road.tunnel) return;
-    const dx = b[0] - a[0], dz = b[1] - a[1];
-    const len = Math.hypot(dx, dz);
-    if (len < 4) return;
-    const nx = -dz / len, nz = dx / len;
-    const halfW = width / 2;
-    const lanes = Math.max(2, Math.min(8, Math.round(Number(road.lanes) || 2)));
-    const white = hexToLinear('#9a988f');
-    const yellow = hexToLinear('#8a7638');
     const major = CENTER_LINE_ROADS.has(road.highway);
+    const lanes = clamp(Math.round(Number(road.lanes) || 2), 1, 8);
+    if (width < 7 || (!major && lanes <= 2)) return;
+    const style = profiled ? 4 : road.oneway ? 3 : major ? 2 : 1;
+    const decimeters = Math.round(width * 10);
+    for (let i = base * 3; i < builder.count * 3; i += 3) {
+      builder.paint[i] = decimeters;
+      builder.paint[i + 1] = lanes;
+      builder.paint[i + 2] = style;
+    }
+  }
 
-    if (major && width >= 7) {
-      const edge = halfW - (profiled ? 0.54 : 0.34), lineWidth = profiled ? 0.075 : 0.055;
-      addStripe(builder, a, b, nx, nz, edge, lineWidth, white, heightAt);
-      addStripe(builder, a, b, nx, nz, -edge, lineWidth, white, heightAt);
-    }
-    if (major && !profiled) {
-      if (width >= 9) {
-        addStripe(builder, a, b, nx, nz, 0.10, 0.04, yellow, heightAt);
-        addStripe(builder, a, b, nx, nz, -0.10, 0.04, yellow, heightAt);
-      } else {
-        addStripe(builder, a, b, nx, nz, 0, 0.045, yellow, heightAt);
-      }
-    }
-    if (profiled) {
-      // Keep the painted lane divider in phase across the streamed pieces of each carriageway.
-      const origin = road.centerline[0];
-      const distance = Math.hypot(a[0] - origin[0], a[1] - origin[1]);
-      for (let d = Math.floor(distance / 12) * 12 - distance; d < len; d += 12) {
-        const t0 = Math.max(0, d / len), t1 = Math.min(1, (d + 5) / len);
-        if (t1 <= t0) continue;
-        addStripe(builder, [a[0] + dx * t0, a[1] + dz * t0], [a[0] + dx * t1, a[1] + dz * t1],
-          nx, nz, 0, 0.07, white, heightAt);
-      }
-      return;
-    }
-    if (lanes <= 2 || width < 9) return;
-
-    const perSide = lanes / 2;
-    const cycle = 8, dash = 3;
-    for (let s = 0; s < 2; s++) {
-      const sign = s ? -1 : 1;
-      for (let i = 1; i < perSide; i++) {
-        const off = sign * (halfW * (i / perSide));
-        for (let d = 0; d + dash <= len + 1e-6; d += cycle) {
-          const t0 = d / len, t1 = Math.min(1, (d + dash) / len);
-          const pa = [a[0] + dx * t0, a[1] + dz * t0];
-          const pb = [a[0] + dx * t1, a[1] + dz * t1];
-          addStripe(builder, pa, pb, nx, nz, off, 0.055, white, heightAt);
+  function addEmbankmentDeck(builders, road, { a, b, halfWidth, along, length, rails }) {
+    const [ax, az] = a.p, [bx, bz] = b.p;
+    const pavement = road.pier ? builders.ground : builders.road, retaining = builders.ground;
+    const uvScale = road.pier ? 1.4 : 4;
+    const wide = halfWidth * 2 / uvScale, start = along / uvScale, end = (along + length) / uvScale;
+    const yA = a.y + ROAD_LIFT, yB = b.y + ROAD_LIFT;
+    const asphalt = hexToLinear(road.pier ? '#8e8978' : '#a19e96');
+    const wetStone = hexToLinear('#716e62'), stone = hexToLinear('#a19b89');
+    const base = pavement.count;
+    pavement.vertex(ax + a.nx * halfWidth, yA, az + a.nz * halfWidth, 0, 1, 0, 0, start, asphalt);
+    pavement.vertex(bx + b.nx * halfWidth, yB, bz + b.nz * halfWidth, 0, 1, 0, 0, end, asphalt);
+    pavement.vertex(bx, yB, bz, 0, 1, 0, wide * 0.5, end, asphalt);
+    pavement.vertex(ax, yA, az, 0, 1, 0, wide * 0.5, start, asphalt);
+    pavement.vertex(bx - b.nx * halfWidth, yB, bz - b.nz * halfWidth, 0, 1, 0, wide, end, asphalt);
+    pavement.vertex(ax - a.nx * halfWidth, yA, az - a.nz * halfWidth, 0, 1, 0, wide, start, asphalt);
+    pavement.quad(base, base + 1, base + 2, base + 3);
+    pavement.quad(base + 3, base + 2, base + 4, base + 5);
+    markAsphalt(pavement, base, road, halfWidth * 2);
+    const concrete = road.viaduct || road.pier;
+    const beamDepth = road.pier ? 0.28 : 1.1;
+    if (concrete && Math.max(a.y - a.ground, b.y - b.ground) > 0.65) {
+      const soffit = hexToLinear('#777976'), beam = builders.prop, first = beam.count;
+      beam.vertex(ax + a.nx * halfWidth, yA - beamDepth, az + a.nz * halfWidth, 0, -1, 0, 0, 0, soffit);
+      beam.vertex(ax - a.nx * halfWidth, yA - beamDepth, az - a.nz * halfWidth, 0, -1, 0, 0, 0, soffit);
+      beam.vertex(bx - b.nx * halfWidth, yB - beamDepth, bz - b.nz * halfWidth, 0, -1, 0, 0, 0, soffit);
+      beam.vertex(bx + b.nx * halfWidth, yB - beamDepth, bz + b.nz * halfWidth, 0, -1, 0, 0, 0, soffit);
+      beam.quad(first, first + 1, first + 2, first + 3);
+      const spacing = road.pier ? 5.5 : 24;
+      const at = Math.ceil(along / spacing) * spacing;
+      if (at < along + length) {
+        const t = (at - along) / length;
+        const x = lerp(ax, bx, t), z = lerp(az, bz, t);
+        const top = lerp(yA, yB, t) - beamDepth;
+        if (road.pier === 2) {
+          addBox(beam, x, top - 0.31, z, 2.05, 0.62, halfWidth * 2.1, '#585d56', 1,
+            (bx - ax) / length, (bz - az) / length);
+        } else {
+          const floor = terrainHeightAtRaw(x, z) - 0.45;
+          const width = road.pier ? 0.48 : 1.65, depth = road.pier ? 0.48 : 1.85;
+          if (top - floor > 0.35) addBox(beam, x, (floor + top) * 0.5, z, width, top - floor, depth, '#95978f');
+          if (!road.pier && top - floor > 0.6) {
+            addBox(beam, x, top - 0.21, z, 1.9, 0.48, halfWidth * 1.6, '#a2a39b', 1,
+              (bx - ax) / length, (bz - az) / length);
+          }
         }
       }
+    }
+    for (const side of [-1, 1]) {
+      const x0 = ax + side * a.nx * halfWidth, z0 = az + side * a.nz * halfWidth;
+      const x1 = bx + side * b.nx * halfWidth, z1 = bz + side * b.nz * halfWidth;
+      const floor0 = terrainHeightAtRaw(x0, z0) - 0.08, floor1 = terrainHeightAtRaw(x1, z1) - 0.08;
+      const g0 = Math.min(yA, concrete ? Math.max(floor0, yA - beamDepth) : floor0);
+      const g1 = Math.min(yB, concrete ? Math.max(floor1, yB - beamDepth) : floor1);
+      if (Math.max(yA - g0, yB - g1) < 0.18) continue;
+      const len = Math.hypot(x1 - x0, z1 - z0);
+      if (len < 0.01) continue;
+      const nx = (z0 - z1) / len * side, nz = (x1 - x0) / len * side;
+      const wall = concrete ? builders.prop : retaining;
+      const bottom = concrete ? hexToLinear('#8b8d86') : wetStone;
+      const top = concrete ? hexToLinear('#a4a69f') : stone;
+      const p = wall.count;
+      wall.vertex(x0, g0, z0, nx, 0, nz, along, g0, bottom, undefined, 255);
+      wall.vertex(x1, g1, z1, nx, 0, nz, along + length, g1, bottom, undefined, 255);
+      wall.vertex(x1, yB, z1, nx, 0, nz, along + length, yB, top, undefined, 255);
+      wall.vertex(x0, yA, z0, nx, 0, nz, along, yA, top, undefined, 255);
+      if (side > 0) wall.quad(p, p + 1, p + 2, p + 3);
+      else wall.quad(p, p + 3, p + 2, p + 1);
+    }
+    const rail = builders.prop, tint = hexToLinear('#747976');
+    for (const { x0, z0, x1, z1, nx, nz } of rails) {
+      for (let at = Math.ceil(along / 3.8) * 3.8; at < along + length; at += 3.8) {
+        const t = (at - along) / length;
+        addBox(rail, lerp(x0, x1, t), lerp(yA, yB, t) + 0.43, lerp(z0, z1, t),
+          0.14, 0.86, 0.14, '#96968d', 1, nz, -nx);
+      }
+      const first = rail.count;
+      rail.vertex(x0, yA + 0.66, z0, nx, 0, nz, 0, 0, tint);
+      rail.vertex(x1, yB + 0.66, z1, nx, 0, nz, 0, 0, tint);
+      rail.vertex(x1, yB + 0.83, z1, nx, 0, nz, 0, 0, tint);
+      rail.vertex(x0, yA + 0.83, z0, nx, 0, nz, 0, 0, tint);
+      rail.quad(first, first + 1, first + 2, first + 3);
+      rail.quad(first, first + 3, first + 2, first + 1);
+    }
+  }
+
+  function addHillsideFlight(builder, { a, ux, uz, halfWidth, steps }) {
+    const [ax, az] = a, nx = -uz * halfWidth, nz = ux * halfWidth;
+    const stones = ['#a39e8b', '#a19b87', '#969485', '#aaa38f'].map(hexToLinear);
+    const riser = hexToLinear('#85816f');
+    let previous = steps[0].top;
+    let startX = ax, startZ = az;
+    let leftGround = terrainHeightAtRaw(ax + nx, az + nz) - 0.08;
+    let rightGround = terrainHeightAtRaw(ax - nx, az - nz) - 0.08;
+    for (const { from, end, top } of steps) {
+      const x = ax + ux * end, z = az + uz * end;
+      const leftEnd = terrainHeightAtRaw(x + nx, z + nz) - 0.08;
+      const rightEnd = terrainHeightAtRaw(x - nx, z - nz) - 0.08;
+      const stone = stones[(Math.imul(Math.round((ax + az + from) * 73), 0x45d9f3b) >>> 14) & 3];
+      const first = builder.count;
+      builder.vertex(startX + nx, top, startZ + nz, 0, 1, 0, 0, from, stone, undefined, 255);
+      builder.vertex(x + nx, top, z + nz, 0, 1, 0, 0, end, stone, undefined, 255);
+      builder.vertex(x - nx, top, z - nz, 0, 1, 0, halfWidth * 2, end, stone, undefined, 255);
+      builder.vertex(startX - nx, top, startZ - nz, 0, 1, 0, halfWidth * 2, from, stone, undefined, 255);
+      builder.quad(first, first + 1, first + 2, first + 3);
+      if (Math.abs(top - previous) > 0.003) {
+        const face = builder.count, faceDirection = Math.sign(previous - top);
+        builder.vertex(startX + nx, previous, startZ + nz, ux * faceDirection, 0, uz * faceDirection, 0, previous, riser);
+        builder.vertex(startX - nx, previous, startZ - nz, ux * faceDirection, 0, uz * faceDirection, halfWidth * 2, previous, riser);
+        builder.vertex(startX - nx, top, startZ - nz, ux * faceDirection, 0, uz * faceDirection, halfWidth * 2, top, riser);
+        builder.vertex(startX + nx, top, startZ + nz, ux * faceDirection, 0, uz * faceDirection, 0, top, riser);
+        builder.quad(face, face + 3, face + 2, face + 1);
+      }
+      for (const side of [-1, 1]) {
+        const low0 = Math.min(top, side > 0 ? leftGround : rightGround);
+        const low1 = Math.min(top, side > 0 ? leftEnd : rightEnd);
+        if (top - Math.min(low0, low1) < 0.055) continue;
+        const face = builder.count, sx = nx * side, sz = nz * side;
+        const normalX = -uz * side, normalZ = ux * side;
+        builder.vertex(startX + sx, low0, startZ + sz, normalX, 0, normalZ, from, low0, riser, undefined, 255);
+        builder.vertex(x + sx, low1, z + sz, normalX, 0, normalZ, end, low1, riser, undefined, 255);
+        builder.vertex(x + sx, top, z + sz, normalX, 0, normalZ, end, top, riser, undefined, 255);
+        builder.vertex(startX + sx, top, startZ + sz, normalX, 0, normalZ, from, top, riser, undefined, 255);
+        if (side > 0) builder.quad(face, face + 1, face + 2, face + 3);
+        else builder.quad(face, face + 3, face + 2, face + 1);
+      }
+      startX = x; startZ = z;
+      leftGround = leftEnd; rightGround = rightEnd;
+      previous = top;
     }
   }
 
@@ -1512,43 +1888,33 @@ export function buildRealCity(scene, map, opts = {}) {
     }
   }
 
-  function addRetainingWall(builder, a, b, width, road) {
-    if (road.bridge || road.tunnel || road.highway === 'footway' || road.highway === 'steps') return;
-    const dx = b[0] - a[0], dz = b[1] - a[1];
-    const len = Math.hypot(dx, dz);
-    if (len < 4) return;
+  function addRetainingWall(builder, a, b, width, walk, road) {
+    if (road.bridge || road.tunnel || !MOTOR_WITH_WALK.has(road.highway)) return;
+    const dx = b[0] - a[0], dz = b[1] - a[1], len = Math.hypot(dx, dz);
+    if (len < 2) return;
     const nx = -dz / len, nz = dx / len;
-    const hw = width / 2 + 1.0;
+    const edge = width / 2 + walk + 0.28, outside = edge + 4.2;
+    const mx = (a[0] + b[0]) * 0.5, mz = (a[1] + b[1]) * 0.5;
+    const byRiver = (shore?.distance(mx, mz) ?? RIVER_DISTANCE_SPAN) < 60;
+    const threshold = byRiver ? 2.6 : WALL_STEP;
+    const color = hexToLinear(byRiver ? '#98917d' : '#a3998a');
     for (const side of [1, -1]) {
-      const ax = a[0] + nx * hw * side, az = a[1] + nz * hw * side;
-      const bx = b[0] + nx * hw * side, bz = b[1] + nz * hw * side;
-      const gA = terrainHeightAtRaw(ax, az), gB = terrainHeightAtRaw(bx, bz);
-      const rA = terrainHeightAtRaw(a[0], a[1]) + ROAD_LIFT;
-      const rB = terrainHeightAtRaw(b[0], b[1]) + ROAD_LIFT;
-      const lowA = Math.min(gA, rA), lowB = Math.min(gB, rB);
-      const rawHighA = Math.max(gA, rA), rawHighB = Math.max(gB, rB);
-      if (rawHighA - lowA < 6 && rawHighB - lowB < 6) continue;
-      // The wall covers the road cut. Leave the hillside above it on the measured surface.
-      const highA = Math.min(rawHighA, lowA + 8);
-      const highB = Math.min(rawHighB, lowB + 8);
-      const col = hexToLinear('#d0d2d6');
-      const p = builder.count;
-      builder.vertex(ax, lowA, az, -nx * side, 0, -nz * side, 0, 0, col);
-      builder.vertex(bx, lowB, bz, -nx * side, 0, -nz * side, 1, 0, col);
-      builder.vertex(bx, highB, bz, -nx * side, 0, -nz * side, 1, 1, col);
-      builder.vertex(ax, highA, az, -nx * side, 0, -nz * side, 0, 1, col);
-      builder.quad(p, p + 1, p + 2, p + 3);
-      // 压顶：一条横挑到坡侧的浅色带，让挡土墙有厚度。
-      const capW = 0.9 * side;
-      const c0 = builder.count;
-      const capCol = hexToLinear('#e2e4e8');
-      builder.vertex(ax, highA, az, 0, 1, 0, 0, 0, capCol);
-      builder.vertex(bx, highB, bz, 0, 1, 0, 1, 0, capCol);
-      builder.vertex(bx + nx * capW, highB, bz + nz * capW, 0, 1, 0, 1, 1, capCol);
-      builder.vertex(ax + nx * capW, highA, az + nz * capW, 0, 1, 0, 0, 1, capCol);
-      const capCrossY = (bx - ax) * (az + nz * capW - az) - (bz - az) * (ax + nx * capW - ax);
-      if (capCrossY > 0) builder.quad(c0, c0 + 3, c0 + 2, c0 + 1);
-      else builder.quad(c0, c0 + 1, c0 + 2, c0 + 3);
+      const acrossX = nx * side, acrossZ = nz * side;
+      const hInner = terrainHeightAtRaw(mx + acrossX * edge, mz + acrossZ * edge);
+      const hOuter = terrainHeightAtRaw(mx + acrossX * outside, mz + acrossZ * outside);
+      if (Math.abs(hInner - hOuter) < threshold) continue;
+      const innerAtA = [a[0] + acrossX * edge, a[1] + acrossZ * edge];
+      const outerAtA = [a[0] + acrossX * outside, a[1] + acrossZ * outside];
+      const outerAtB = [b[0] + acrossX * outside, b[1] + acrossZ * outside];
+      const innerAtB = [b[0] + acrossX * edge, b[1] + acrossZ * edge];
+      if (occHits(Math.min(innerAtA[0], innerAtB[0], outerAtA[0], outerAtB[0]),
+        Math.min(innerAtA[1], innerAtB[1], outerAtA[1], outerAtB[1]),
+        Math.max(innerAtA[0], innerAtB[0], outerAtA[0], outerAtB[0]),
+        Math.max(innerAtA[1], innerAtB[1], outerAtA[1], outerAtB[1]), 0.05)) continue;
+      // Both the lip and toe use the same measured triangles as the shoulder.
+      const polygon = [innerAtA, outerAtA, outerAtB, innerAtB];
+      if (side < 0) polygon.reverse();
+      addDrapedRing(builder, polygon, { x: 0, z: 0, nx: dx / len, nz: dz / len }, color, 0.065, true);
     }
   }
 
@@ -1929,44 +2295,144 @@ export function buildRealCity(scene, map, opts = {}) {
     if (balcony) addBalconies(builder, record, (facade && facade.len > balcony.len * 0.72) ? facade : balcony);
   }
 
-  /* 行道树 / 山体植被。
-     原来全城只有一种树：0.28 m 树干 + 2 m 球冠，远看是一排同一个绿球。
-     真实的重青山城：黄葛树冠幅大、树干矮粗；边坡上多是细高的杂木。
-     这里按坐标散开树干粗细、冠幅、冠层数和叶色，尺寸差异本身就能读出层次。 */
+  // 城区树冠较开阔，山坡混交林的树高、冠幅和密度随坡面变化。
   const TREE_TRUNK = ['#4a3a2a', '#443429', '#51402f', '#3d3226'];
   const TREE_LEAF = ['#31512f', '#3a5c34', '#2b472b', '#456a3a', '#3f6136'];
-  function addTree(builder, x, y, z, hash) {
-    const h = (hash >>> 0);
-    const trunkH = 2.4 + (h % 7) * 0.55;
-    const trunkR = 0.16 + ((h >>> 4) % 5) * 0.045;
-    const spread = 1.35 + ((h >>> 7) % 6) * 0.32;
+  const crownX = Array.from({ length: 7 }, (_, i) => Math.cos(i * Math.PI * 2 / 7));
+  const crownZ = Array.from({ length: 7 }, (_, i) => Math.sin(i * Math.PI * 2 / 7));
+
+  function addWoodlandCrown(builder, x, y, z, radius, height, hash) {
+    const shade = hexToLinear(TREE_LEAF[(hash >>> 17) % TREE_LEAF.length]);
+    const lit = hexToLinear(TREE_LEAF[(hash >>> 5) % TREE_LEAF.length]);
+    const base = builder.count, sides = crownX.length;
+    const tipX = ((hash & 15) - 7.5) * radius * 0.046, tipZ = (((hash >>> 10) & 15) - 7.5) * radius * 0.046;
+    const turn = (hash & 63) * (Math.PI / 32), c = Math.cos(turn), s = Math.sin(turn);
+    const spreadX = 0.78 + ((hash >>> 21) & 15) * 0.027;
+    const spreadZ = 1.52 - spreadX * 0.50;
+    for (let i = 0; i < sides; i++) {
+      let grit = Math.imul(hash ^ i, 0x45d9f3b) >>> 0;
+      grit ^= grit >>> 16;
+      const r = radius * (0.68 + (grit & 31) * 0.018);
+      const h = (((grit >>> 13) & 15) - 7.5) * height * 0.043;
+      const dx = crownX[i] * c - crownZ[i] * s, dz = crownX[i] * s + crownZ[i] * c;
+      const rx = dx * r * spreadX, rz = dz * r * spreadZ;
+      const upper = 0.51 + ((grit >>> 6) & 15) * 0.023;
+      builder.vertex(x + rx, y + height * 0.10 + h, z + rz, dx * 0.98, -0.2, dz * 0.98, 0, 0, i & 1 ? shade : lit);
+      builder.vertex(x + tipX * 0.55 + rx * upper, y + height * 0.78 + h, z + tipZ * 0.55 + rz * upper,
+        dx * 0.72, 0.69, dz * 0.72, 0, 0, i % 3 ? lit : shade);
+    }
+    const bottom = builder.vertex(x, y - height * 0.38, z, 0, -1, 0, 0, 0, shade);
+    const top = builder.vertex(x + tipX, y + height * 1.16, z + tipZ, 0, 1, 0, 0, 0, lit);
+    for (let i = 0; i < sides; i++) {
+      const a = base + i * 2, b = base + ((i + 1) % sides) * 2;
+      builder.triangle(bottom, a, b);
+      builder.quad(a, a + 1, b + 1, b);
+      builder.triangle(top, b + 1, a + 1);
+    }
+  }
+  function addTree(builder, x, y, z, hash, hillside = false) {
+    const h = hash >>> 0;
+    const trunkH = hillside ? 2.3 + (h % 13) * 0.37 : 2.4 + (h % 7) * 0.55;
+    const trunkR = 0.14 + ((h >>> 4) % 5) * 0.044;
+    const spread = hillside ? 2.4 + ((h >>> 7) % 9) * 0.47 : 1.58 + ((h >>> 7) % 9) * 0.23;
     const trunkCol = TREE_TRUNK[(h >>> 3) % TREE_TRUNK.length];
     const leafCol = TREE_LEAF[(h >>> 9) % TREE_LEAF.length];
-    addCylinder(builder, x, y - 0.3, z, trunkR, trunkH + 0.3, trunkCol, 4);
+    addCylinder(builder, x, y - 0.3, z, trunkR, trunkH + 0.3, trunkCol, 4, trunkR * 0.5);
     const crown = y + trunkH;
-    addCylinder(builder, x, crown - 0.65, z, spread * 0.42, 1.05, leafCol, 5, spread);
-    addCylinder(builder, x, crown + 0.4, z, spread, 1.3 + spread * 0.24, leafCol, 5, spread * 0.28, true);
+    if (hillside) {
+      const height = (0.73 + ((h >>> 23) & 7) * 0.12) * (1.7 + spread * 0.36);
+      addWoodlandCrown(builder, x, crown - 0.45, z, spread, height, h);
+    } else {
+      addCylinder(builder, x, crown - 0.95, z, spread * 0.48, 1.33, leafCol, 6, spread);
+      addCylinder(builder, x, crown + 0.32, z, spread * 0.94, 1.22 + spread * 0.26, leafCol, 6, spread * 0.38, true);
+    }
   }
 
   function* addLandcoverTrees(propBuilder, key, x0, z0, x1, z1) {
-    const step = 28;
     const planted = new Set();
     let work = 0;
     for (const { outer, holes, bounds, forest } of greenByChunk.get(key) || []) {
+      const step = forest ? 21 : 29;
       const endX = Math.min(bounds.x1, x1), endZ = Math.min(bounds.z1, z1);
       for (let x = Math.ceil(Math.max(bounds.x0, x0) / step) * step; x < endX; x += step) {
         for (let z = Math.ceil(Math.max(bounds.z0, z0) / step) * step; z < endZ; z += step) {
           if (++work % 64 === 0) yield;
           const hash = Math.imul(x, 73856093) ^ Math.imul(z, 19349663);
-          if ((hash >>> 8) % 100 >= (forest ? 58 : 25) || planted.has(hash)) continue;
-          const px = x + ((hash >>> 3) % 11) - 5, pz = z + ((hash >>> 15) % 11) - 5;
+          const patch = (Math.imul(Math.floor(x / 92), 733) ^ Math.imul(Math.floor(z / 92), 1619)) & 31;
+          if ((hash >>> 8) % 100 >= (forest ? 53 + patch : 22 + patch / 3) || planted.has(hash)) continue;
+          const px = x + ((hash >>> 3) % 19) - 9, pz = z + ((hash >>> 15) % 19) - 9;
           if (chunkKeyAtWorld(px, pz) !== key) continue;
           const k = cellIndexAtWorld(px, pz);
           if (map.cells[k] !== CELL_LAND || map.road[k] || occHits(px, pz, px, pz, 0.7)) continue;
           if (!footprintContains(px, pz, outer, holes)) continue;
           planted.add(hash);
-          addTree(propBuilder, px, terrainHeightAt(px, pz), pz, hash);
+          addTree(propBuilder, px, terrainHeightAtRaw(px, pz), pz, hash, forest);
         }
+      }
+    }
+  }
+
+  const bankGrasses = ['#526343', '#647348', '#697957'];
+  const trailGrasses = ['#526942', '#748054', '#415b35', '#687244'];
+
+  function addGrassClump(builder, x, y, z, radius, height, hash, tint, blades) {
+    for (let leaf = 0; leaf < blades; leaf++) {
+      const angle = (hash & 31) * 0.21 + leaf * 2.40;
+      const dx = Math.cos(angle), dz = Math.sin(angle), base = builder.count;
+      const width = radius * (0.28 + (leaf & 1) * 0.12);
+      builder.vertex(x + dz * width, y - 0.03, z - dx * width, -dx, 0.6, -dz, 0, 0, tint);
+      builder.vertex(x + dx * radius, y + height * (1 - leaf * 0.10), z + dz * radius, 0, 1, 0, 0, 0, tint);
+      builder.vertex(x - dz * width, y - 0.03, z + dx * width, dx, 0.6, dz, 0, 0, tint);
+      builder.triangle(base, base + 1, base + 2);
+      builder.triangle(base, base + 2, base + 1);
+    }
+  }
+
+  function addTrailShoulders(builder, { a, ux, uz, length, halfWidth }) {
+    for (let d = 1.4; d < length; d += 2.3) {
+      const x = a[0] + ux * d, z = a[1] + uz * d;
+      const hash = (Math.imul(Math.round(x * 13), 73856093) ^ Math.imul(Math.round(z * 17), 19349663)) >>> 0;
+      const side = hash & 1 ? -1 : 1;
+      const offset = side * (halfWidth + 0.65 + ((hash >>> 8) & 15) * 0.20);
+      const px = x - uz * offset, pz = z + ux * offset;
+      const cell = cellIndexAtWorld(px, pz), cover = coverAt(cell);
+      if ((cover !== LAND_COVER.forest && cover !== LAND_COVER.grass) || map.cells[cell] !== CELL_LAND
+        || map.road[cell] || occHits(px, pz, px, pz, 0.5)) continue;
+      const y = terrainHeightAtRaw(px, pz), radius = 0.22 + ((hash >>> 16) & 31) * 0.014;
+      if ((hash & 7) === 2) {
+        addCylinder(builder, px, y - 0.13, pz, radius, 0.20 + radius * 0.30, '#86806b', 5, radius * 0.53, true);
+      } else {
+        addGrassClump(builder, px, y, pz, radius, 0.24 + radius * 0.9, hash, hexToLinear(trailGrasses[(hash >>> 22) & 3]), 5);
+      }
+    }
+  }
+
+  function* addBankDetails(builder, key) {
+    const cells = shoreCellsByChunk.get(key);
+    if (!cells) return;
+    let planted = 0, scanned = 0;
+    const stones = ['#7b7565', '#8d8170', '#746d61', '#9a8d74'];
+    for (const cell of cells) {
+      if (++scanned % 32 === 0) yield;
+      if (map.road[cell] || planted >= 130) continue;
+      const cx = cell % MAP_W, cz = Math.floor(cell / MAP_W);
+      for (let j = 0; j < 4; j++) {
+        const hash = (Math.imul(cell ^ (j + 1) * 4373, 0x2c1b3c6d) ^ Math.imul(cell + j, 0x27d4eb2d)) >>> 0;
+        const x = WORLD_MIN_X + (cx + (1 + (hash & 255)) / 257) * CELL;
+        const z = WORLD_MIN_Z + (cz + (1 + ((hash >>> 8) & 255)) / 257) * CELL;
+        const distance = shore.distance(x, z);
+        if (distance < 2.5 || distance > 26 || shore.waterAt(x, z, cx, cz) !== false || occHits(x, z, x, z, 0.7)) continue;
+        const y = terrainHeightAtRaw(x, z);
+        if (y < WATER_SURFACE_LIFT + 0.15 || y > 16) continue;
+        const radius = 0.23 + (hash >>> 24) / 530;
+        if (coverAt(cell) !== LAND_COVER.developed && y < 4.2 && (hash & 3) !== 0) {
+          const tint = hexToLinear(bankGrasses[(hash >>> 20) % bankGrasses.length]);
+          addGrassClump(builder, x, y, z, radius, 0.48 + radius, hash, tint, 3);
+        } else {
+          addCylinder(builder, x, y - 0.17, z, radius, 0.25 + radius * 0.35,
+            stones[(hash >>> 22) % stones.length], 5, radius * 0.48, true);
+        }
+        planted++;
       }
     }
   }
@@ -1997,7 +2463,7 @@ export function buildRealCity(scene, map, opts = {}) {
 
   function installChunkMesh(chunk, name, geo) {
     if (!geo) return;
-    if (name === 'ground' && !chunk.meshes.ground) showDistantTerrain(chunkIndex(chunk.cx, chunk.cy), false);
+    if (name === 'ground' && !chunk.meshes.ground) distantTerrain.dirty = true;
     removeChunkMesh(chunk, name);
     const mesh = new THREE.Mesh(geo, chunkMaterials[name]);
     mesh.name = `${name === 'building' ? 'Buildings' : name}#${chunk.cx},${chunk.cy}`;
@@ -2023,7 +2489,7 @@ export function buildRealCity(scene, map, opts = {}) {
   function ensureTerrain(key) {
     const chunk = getOrCreateChunk(key);
     if (chunk.meshes.ground) return;
-    const builder = new GeoBuilder();
+    const builder = new GeoBuilder(true, 'ground');
     const terrain = addTerrainChunk(builder, chunk.cx0, chunk.cy0, chunk.cx1, chunk.cy1);
     while (!terrain.next().done) { /* 地形必须在镜头到达前可用。 */ }
     chunk.groundBuilder = builder;
@@ -2034,8 +2500,8 @@ export function buildRealCity(scene, map, opts = {}) {
     const chunk = getOrCreateChunk(key);
     const { cx0, cy0, cx1, cy1 } = chunk;
     const builders = {
-      ground: chunk.groundBuilder || new GeoBuilder(),
-      road: new GeoBuilder(), building: new GeoBuilder(), prop: new GeoBuilder(false),
+      ground: chunk.groundBuilder || new GeoBuilder(true, 'ground'),
+      road: new GeoBuilder(true, 'road'), building: new GeoBuilder(), prop: new GeoBuilder(false),
     };
     chunk.groundBuilder = null;
     if (builders.ground.empty) yield* addTerrainChunk(builders.ground, cx0, cy0, cx1, cy1);
@@ -2044,31 +2510,52 @@ export function buildRealCity(scene, map, opts = {}) {
     yield;
     let work = 0;
     const roads = roadsByChunk.get(key) || [];
-    for (const { road, a, b } of roads) {
+    for (const { road, a, b, along, embankment, stair } of roads) {
+      if (stair) {
+        addHillsideFlight(builders.ground, stair);
+        addTrailShoulders(builders.prop, stair);
+        if (++work % 24 === 0) yield;
+        continue;
+      }
+      if (embankment) {
+        addEmbankmentDeck(builders, road, embankment);
+        if (++work % 24 === 0) yield;
+        continue;
+      }
       const width = roadWidth(road);
       const profiled = isStoryBridgeRoad(road);
       const heightAt = profiled
         ? (x, z) => storyBridgeHeightAt(map, x, z, sampleTerrainHeight, road.id) ?? terrainHeightAtRaw(x, z)
         : road.bridge ? bridgeHeightAt : terrainHeightAtRaw;
-      const walk = profiled ? 0 : sidewalkWidth(road, width);
+      const walk = profiled || road.bridge ? 0 : sidewalkWidth(road, width);
       // 一条 OSM 线段可能长过几百米：按 24 m 折点切开，路面/人行道才能贴住分级后的地形，
       // 否则单块四边形会用两端高程插值，在坡上翘成浮板。
       const segLen = Math.hypot(b[0] - a[0], b[1] - a[1]);
-      const steps = road.bridge || road.tunnel ? 1 : Math.max(1, Math.ceil(segLen / 24));
+      const naturalPath = !road.bridge && !road.tunnel && TRAIL_SURFACES.has(road.highway);
+      const byWater = naturalPath && (shore?.distance((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5) ?? RIVER_DISTANCE_SPAN) < 45;
+      const steps = road.bridge || road.tunnel ? 1 : Math.max(1, Math.ceil(segLen / (byWater ? 6 : 24)));
       for (let k = 0; k < steps; k++) {
         const t0 = k / steps, t1 = (k + 1) / steps;
         const pa = [a[0] + (b[0] - a[0]) * t0, a[1] + (b[1] - a[1]) * t0];
         const pb = [a[0] + (b[0] - a[0]) * t1, a[1] + (b[1] - a[1]) * t1];
+        if (naturalPath) {
+          const x = (pa[0] + pb[0]) * 0.5, z = (pa[1] + pb[1]) * 0.5;
+          const cell = cellIndexAtWorld(x, z);
+          if (shore && (map.cells[cell] !== CELL_LAND || shore.fineCells.has(cell)) && shore.containsWater(x, z)) continue;
+          addRoadRibbon(builders.ground, pa, pb, road.widthMeters,
+            road.highway === 'track' || road.highway === 'path' ? '#85806e' : '#908b7c', 0.055, road, heightAt);
+          if (++work % 24 === 0) yield;
+          continue;
+        }
         // 人行道进 ground builder：地形贴图是细颗粒、无网格线的中性灰，
         // 配浅混凝土顶点色就与粗糙的沥青分开；放进 road builder 会和车行道同材质。
-        if (walk) addSidewalkRibbons(builders.ground, null, pa, pb, width, walk, '#7c7f82', road);
+        if (walk) addSidewalkRibbons(builders.ground, pa, pb, width, walk, '#7c7f82');
         /* 顶点色是沥青贴图的乘数：贴图本身已是中灰（≈#8f），
            再乘 #efeee9 等于把路面拉到接近纯白（线性 0.86）——阳光下就是一片白楔子。
            沥青用 0.52 的中灰压暗，桥面混凝土略亮一点。 */
-        addRoadRibbon(builders.road, pa, pb, width, road.bridge ? '#c2c5cb' : '#a19e96', ROAD_LIFT, road, heightAt);
-        addRoadMarkings(builders.road, pa, pb, width, road, heightAt);
+        addRoadRibbon(builders.road, pa, pb, width, road.bridge ? '#c2c5cb' : '#a19e96', ROAD_LIFT, road, heightAt, along + segLen * t0);
         if (profiled) addStoryBridgeDetails(builders.prop, road, pa, pb, width, heightAt);
-        else addRetainingWall(builders.prop, pa, pb, width, road);
+        else addRetainingWall(builders.ground, pa, pb, width, walk, road);
         if (++work % 24 === 0) yield;
       }
     }
@@ -2107,6 +2594,7 @@ export function buildRealCity(scene, map, opts = {}) {
     }
     yield* addLandcoverTrees(builders.prop, key, WORLD_MIN_X + cx0 * CELL, WORLD_MIN_Z + cy0 * CELL,
       WORLD_MIN_X + (cx1 + 1) * CELL, WORLD_MIN_Z + (cy1 + 1) * CELL);
+    yield* addBankDetails(builders.prop, key);
     // 路灯：沿主干道每 70 m 一盏，只在当前块内
     for (const { road, a, b } of roads) {
       if (++work % 48 === 0) yield;
@@ -2177,7 +2665,7 @@ export function buildRealCity(scene, map, opts = {}) {
 
   function disposeChunk(key) {
     const chunk = chunkGroups.get(key);
-    if (chunk.meshes.ground && !disposed) showDistantTerrain(key, true);
+    if (chunk.meshes.ground && !disposed) distantTerrain.dirty = true;
     for (const name of Object.keys(chunk.meshes)) removeChunkMesh(chunk, name);
     group.remove(chunk.group);
     chunkGroups.delete(key);
@@ -2246,6 +2734,7 @@ export function buildRealCity(scene, map, opts = {}) {
       }
     }
     if (sync) while (queue.length) advanceChunkJob();
+    refreshDistantTerrain();
   }
 
   function advanceChunkJob() {
@@ -2264,8 +2753,9 @@ export function buildRealCity(scene, map, opts = {}) {
     const deadline = performance.now() + STREAM_BUDGET_MS;
     // Stop after one finished job, or as soon as the time slice ends between batches.
     for (let step = 0; step < 24; step++) {
-      if (advanceChunkJob() || performance.now() >= deadline) return;
+      if (advanceChunkJob() || performance.now() >= deadline) break;
     }
+    refreshDistantTerrain();
   }
 
   /* ---------------- 昼夜 ---------------- */
@@ -2347,7 +2837,8 @@ export function buildRealCity(scene, map, opts = {}) {
     matBuilding.emissiveIntensity = Math.min(k.neon, 0.55) * 0.22 * (1 - blackout);
     // 白天（k.sun > 1.2）完全关掉窗灯自发光，否则整面墙被暖色提亮成棕色
     if (k.sun > 1.2) matBuilding.emissiveIntensity = 0;
-    matWater.emissiveIntensity = 0.05 + k.neon * 0.06;
+    river?.setLighting({ skyColor: sky.skyHor, sunColor: sky.sun, sunDirection: _sunDir,
+      day: clamp((k.sun - 0.68) / 1.6, 0, 1), rain: wetState });
     // 湿路：更光滑 + 更强环境反射（干 0.85/0.4 → 湿 0.42/1.25）
     matRoad.roughness = lerp(0.85, 0.42, wetState);
     matRoad.envMapIntensity = lerp(0.4, 1.25, wetState);
@@ -2383,6 +2874,7 @@ export function buildRealCity(scene, map, opts = {}) {
 
   function update(dt, timeOfDay) {
     if (disposed) return;
+    river?.advance(dt);
     blackout += (blackoutTarget - blackout) * Math.min(1, dt * 2.5);
     readPlayerPosition();
     updateShadows(playerPos.x, playerPos.z);

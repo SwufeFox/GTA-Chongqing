@@ -64,12 +64,13 @@ globalThis.localStorage = {
 /* ---------- 跑测试 ---------- */
 const THREE = await import('../vendor/three.module.js');
 const {
-  buildMap, START_WORLD, CELL, CELL_LAND, MAP_W, WORLD_MIN_X, WORLD_MIN_Z, WORLD_MAX_X, WORLD_MAX_Z,
+  buildMap, START_WORLD, CELL, CELL_LAND, MAP_W, WORLD_MIN_X, WORLD_MIN_Z,
 } = await import('./mapdata.js');
 const { buildCity } = await import('./city.js');
 const { buildRoadNetwork } = await import('./world/roadnet.js');
-const { G, buildColliderIndex, circleVsBox, lineOfSight } = await import('./state.js');
-const { terrainHeightAt, surfaceHeightAt } = await import('./world/terrain.js');
+const { G, buildColliderIndex, circleVsBox, isDrivableAt, lineOfSight } = await import('./state.js');
+const { hillsideStairsFor, riverEmbankmentsFor, terrainHeightAt, surfaceHeightAt } = await import('./world/terrain.js');
+const { canStepOnSurface } = await import('./world/vehicle-transfer.js');
 const { createRoadGuide, updateRoadGuide } = await import('./mission/road-guide.js');
 
 let fail = 0;
@@ -183,6 +184,72 @@ const riverDeck = riverRay.intersectObjects(bridgeRoadMeshes, false)[0]?.point.y
 ok('桥面独立跨过江面，江心洲露出水面', Math.abs(waterY - 0.12) < 0.002 && riverDeck - waterY > 3
   && bridgeRay.intersectObject(waterMesh, false).length === 0);
 
+const riverbankRay = new THREE.Raycaster(new THREE.Vector3(0, 500, 0), new THREE.Vector3(0, -1, 0));
+const originalMap = G.map;
+G.map = map;
+const bankDecks = riverEmbankmentsFor(map);
+let dryBank = 0, wetBank = 0, profileError = 0, boundaryError = 0;
+for (let z = 405; z <= 509; z += 3.25) {
+  const x = -3820.43;
+  riverbankRay.ray.origin.set(x, 500, z);
+  const ground = groundMesh(city, { x, z });
+  const floor = riverbankRay.intersectObject(ground).find(({ face }) => ground.geometry.attributes.terrainSurface.getX(face.a) === 1);
+  profileError = Math.max(profileError, Math.abs(floor?.point.y - terrainHeightAt(map, x, z)) || (floor ? 0 : Infinity));
+  const water = riverbankRay.intersectObject(waterMesh, false)[0];
+  if (water) wetBank++; else dryBank++;
+  const bankY = bankDecks.heightAt(x, z, Math.floor((x - WORLD_MIN_X) / CELL), Math.floor((z - WORLD_MIN_Z) / CELL));
+  if (isDrivableAt(x, z) !== (!water || bankY !== undefined)) boundaryError++;
+}
+let deckMeshError = 0, riverSections = 0;
+const bankWay = 'way/177942749';
+for (const { a, b } of bankDecks.byRoad.get(bankWay) || []) {
+  if (!a.wet || !b.wet) continue;
+  const x = (a.p[0] + b.p[0]) / 2, z = (a.p[1] + b.p[1]) / 2;
+  const y = surfaceHeightAt(map, x, z, undefined, bankWay);
+  riverbankRay.ray.origin.set(x, y + 0.08, z);
+  const surface = riverbankRay.intersectObjects(bridgeRoadMeshes, false)[0];
+  deckMeshError = Math.max(deckMeshError, Math.abs((surface?.point.y ?? Infinity) - y));
+  if (++riverSections >= 12) break;
+}
+const stairWay = 'way/1217981037'; // 清水溪步道，南山
+const stairs = hillsideStairsFor(map).flights.get(stairWay)?.find((flight) => flight?.steps.length >= 24);
+let stairError = Infinity, stairRise = 0, walkable = false;
+if (stairs) {
+  const { a, ux, uz, steps } = stairs;
+  const walk = steps.slice(0, 24).map(({ from, end, top }) => ({ x: a[0] + ux * (from + end) / 2, z: a[1] + uz * (from + end) / 2, top }));
+  stairError = 0;
+  walkable = true;
+  for (let i = 0; i < walk.length; i++) {
+    const { x, z, top } = walk[i];
+    riverbankRay.ray.origin.set(x, 500, z);
+    const tread = riverbankRay.intersectObject(groundMesh(city, { x, z }))[0];
+    stairError = Math.max(stairError, Math.abs((tread?.point.y ?? Infinity) - surfaceHeightAt(map, x, z)));
+    if (i === 0) continue;
+    const last = walk[i - 1];
+    stairRise = Math.max(stairRise, Math.abs(top - last.top));
+    walkable &&= canStepOnSurface(last.x, last.z, x, z, last.top) && canStepOnSurface(x, z, last.x, last.z, top);
+  }
+}
+const pier = bankDecks.byRoad.get('way/1499726167')?.find(({ a, b }) => a.wet && b.wet);
+if (pier) {
+  const x = (pier.a.p[0] + pier.b.p[0]) / 2, z = (pier.a.p[1] + pier.b.p[1]) / 2;
+  const deckY = surfaceHeightAt(map, x, z);
+  riverbankRay.ray.origin.set(x, deckY + 0.07, z);
+  const deckMesh = riverbankRay.intersectObject(groundMesh(city, { x, z }))[0]?.point.y;
+  const riverY = riverbankRay.intersectObject(waterMesh)[0]?.point.y;
+  ok('朝天门浮桥在江面上可步行，车道停在岸上', isDrivableAt(x, z) && !isDrivableAt(x, z, true)
+    && deckY > riverY + 0.55 && Math.abs(deckMesh - deckY) < 0.003);
+} else {
+  ok('朝天门浮桥在江面上可步行，车道停在岸上', false, '缺少测绘浮桥');
+}
+G.map = originalMap;
+ok('李子坝江岸脚下高程与 5 米地形面一致', profileError < 0.002, `${profileError.toFixed(4)} m`);
+ok('水面和可走陆地共用 OSM 岸线', dryBank > 0 && wetBank > 0 && !boundaryError, `${dryBank} 陆 / ${wetBank} 水，${boundaryError} 分歧`);
+ok('李子坝高架桥面网格与车轮采样一致', riverSections === 12 && deckMeshError < 0.003,
+  `跨水采样 ${riverSections} 点，最大误差 ${deckMeshError.toFixed(4)} m`);
+ok('清水溪步道石阶双向可走，落脚与网格一致', walkable && stairRise > 0.04 && stairRise < 0.18 && stairError < 0.003,
+  `台阶最大高度 ${stairRise.toFixed(3)} m，网格误差 ${stairError.toFixed(4)} m`);
+
 console.log('\n== 随机路点 ==');
 const rp = city.randomRoadPoint();
 ok('randomRoadPoint 有坐标', rp && Number.isFinite(rp.x) && Number.isFinite(rp.z));
@@ -250,8 +317,8 @@ const landmark = other.landmarks.market;
 const snap = (v) => Math.round(v / 3) * 3;
 ok('街区细节仍按 3 m 对齐取样', Math.abs(landmark.y - terrainHeightAt(otherMap, snap(landmark.x), snap(landmark.z))) < 1e-6);
 
-tracked.x = WORLD_MAX_X - CELL * 5;
-tracked.z = WORLD_MAX_Z - CELL * 5;
+tracked.x = spawnGround.geometry.boundingBox.min.x + 5 * CELL * 30 + 150;
+tracked.z = spawnGround.geometry.boundingBox.min.z + 150;
 const distant = other.group.getObjectByName('DistantTerrain');
 const farRay = new THREE.Raycaster(new THREE.Vector3(tracked.x, 8000, tracked.z), new THREE.Vector3(0, -1, 0));
 const farGround = farRay.intersectObject(distant)[0]?.point.y;

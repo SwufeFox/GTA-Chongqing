@@ -137,8 +137,8 @@ export function posePlayerTransfer(p, t, seat, reach, sampleSurface) {
     const stagger = i === lead ? 0.10 : -0.10;
     const x = t.groundX + cos * off + sin * stagger;
     const z = t.groundZ - sin * off + cos * stagger;
-    const heel = sampleSurface(x - sin * 0.10, z - cos * 0.10);
-    const toe = sampleSurface(x + sin * 0.18, z + cos * 0.18);
+    const heel = sampleSurface(x - sin * 0.10, z - cos * 0.10, t.groundY);
+    const toe = sampleSurface(x + sin * 0.18, z + cos * 0.18, t.groundY);
     const tilt = -clamp(Math.atan2(toe - heel, 0.28), -0.48, 0.48);
     const y = lerp(heel, toe, 0.10 / 0.28) + 0.142 / Math.cos(tilt);
     const k = i === lead ? smooth((seat - 0.08) / 0.59) : smooth((seat - 0.42) / 0.58);

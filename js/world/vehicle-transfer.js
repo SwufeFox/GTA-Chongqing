@@ -19,15 +19,17 @@ export function canStepOnSurface(x, z, nextX, nextZ, here) {
   if (distance < 1e-6) return true;
   // A short, fixed slope probe lets a walking player clear a curb at any frame speed.
   const probe = Math.max(distance, 0.5);
-  const ahead = probe === distance ? surfaceHeightAt(nextX, nextZ) :
-    surfaceHeightAt(x + dx * probe / distance, z + dz * probe / distance);
-  return ahead - here <= 1.19 * probe && surfaceHeightAt(nextX, nextZ) - here >= -0.35 - 1.19 * probe;
+  const nextY = surfaceHeightAt(nextX, nextZ, here);
+  const ahead = probe === distance ? nextY :
+    surfaceHeightAt(x + dx * probe / distance, z + dz * probe / distance, here);
+  return ahead - here <= 1.19 * probe && nextY - here >= -0.35 - 1.19 * probe;
 }
 
 function clearOfObstacles(x, z, y, radius, ignoredVehicle) {
   const boxes = G.colliders?.query(x, z, radius);
   if (boxes) {
     for (const box of boxes) {
+      if (box.rail && (y >= box.h || y + 1.65 <= box.baseY)) continue;
       if (circleVsBox(x, z, radius, box)?.depth > 0.002) return false;
     }
   }
@@ -40,21 +42,21 @@ function clearOfObstacles(x, z, y, radius, ignoredVehicle) {
   return true;
 }
 
-function clearGround(x, z, radius, ignoredVehicle) {
-  return isDrivableAt(x, z) && clearOfObstacles(x, z, surfaceHeightAt(x, z), radius, ignoredVehicle);
+function clearGround(x, z, y, radius, ignoredVehicle) {
+  return isDrivableAt(x, z) && clearOfObstacles(x, z, y, radius, ignoredVehicle);
 }
 
-function clearPath(x, z, toX, toZ, radius) {
+function clearPath(x, z, toX, toZ, radius, level) {
   const steps = Math.max(1, Math.ceil(Math.hypot(toX - x, toZ - z) / 0.28));
-  let lastX = x, lastZ = z, lastY = surfaceHeightAt(x, z);
+  let lastX = x, lastZ = z, lastY = surfaceHeightAt(x, z, level);
   for (let i = 1; i <= steps; i++) {
     const nextX = lerp(x, toX, i / steps), nextZ = lerp(z, toZ, i / steps);
-    const nextY = surfaceHeightAt(nextX, nextZ);
+    const nextY = surfaceHeightAt(nextX, nextZ, lastY);
     if (!canStepOnSurface(lastX, lastZ, nextX, nextZ, lastY) ||
-        !clearOfObstacles(nextX, nextZ, nextY, radius, null)) return false;
+        !clearOfObstacles(nextX, nextZ, nextY, radius, null)) return undefined;
     lastX = nextX; lastZ = nextZ; lastY = nextY;
   }
-  return true;
+  return lastY;
 }
 
 function smooth(t) {
@@ -89,7 +91,7 @@ function locateGround(t) {
   const c = Math.cos(v.angle), s = Math.sin(v.angle);
   t.groundX = v.x + c * t.stepX - s * t.stepZ;
   t.groundZ = v.z + s * t.stepX + c * t.stepZ;
-  t.groundY = surfaceHeightAt(t.groundX, t.groundZ);
+  t.groundY = surfaceHeightAt(t.groundX, t.groundZ, v.y);
   const forward = Math.PI * 0.5 - v.angle;
   t.groundAngle = t.bike ? forward - t.side * 0.46 :
     forward + Math.atan2(-(t.hingeZ + t.handleZ - t.stepZ), t.hingeX + t.handleX - t.stepX);
@@ -97,7 +99,7 @@ function locateGround(t) {
 
 function clearDoor(t, radius) {
   const v = t.vehicle;
-  if (!clearGround(t.groundX, t.groundZ, radius, v) || Math.abs(t.groundY - v.y) > 0.85) return false;
+  if (!clearGround(t.groundX, t.groundZ, t.groundY, radius, v) || Math.abs(t.groundY - v.y) > 0.85) return false;
   if (t.bike) return true;
   const c = Math.cos(v.angle), s = Math.sin(v.angle);
   const sillZ = -t.side * v.wid * 0.5;
@@ -123,11 +125,14 @@ function clearDoor(t, radius) {
 function checkRoute(player, v, path, limit) {
   const c = Math.cos(v.angle), s = Math.sin(v.angle);
   let x = player.x, z = player.z, distance = 0;
+  let y = player.y;
   for (const point of path) {
     const nextX = v.x + c * point.x - s * point.z;
     const nextZ = v.z + s * point.x + c * point.z;
     distance += Math.hypot(nextX - x, nextZ - z);
-    if (distance >= limit || !clearPath(x, z, nextX, nextZ, player.radius)) return Infinity;
+    if (distance >= limit) return Infinity;
+    y = clearPath(x, z, nextX, nextZ, player.radius, y);
+    if (y === undefined) return Infinity;
     x = nextX; z = nextZ;
   }
   return distance;
@@ -136,7 +141,7 @@ function checkRoute(player, v, path, limit) {
 export function beginVehicleEntry(player, v) {
   if (!player?.alive || !player.grounded || player.inVehicle || player.entering || player.roll ||
       !v || v.destroyed || v.onFire || v.expired || v.driver === 'player' || Math.abs(v.speed) > 6.5 ||
-      Math.hypot(player.x - v.x, player.z - v.z) > APPROACH_LIMIT) return false;
+      Math.abs(player.y - v.y) > 1.65 || Math.hypot(player.x - v.x, player.z - v.z) > APPROACH_LIMIT) return false;
 
   const c = Math.cos(v.angle), s = Math.sin(v.angle);
   const localZ = -(player.x - v.x) * s + (player.z - v.z) * c;
@@ -175,14 +180,14 @@ function chooseExit(player, v, preferredSide, fast) {
   for (const side of [preferredSide, -preferredSide]) {
     const t = createTransfer(v, side, player.radius);
     locateGround(t);
-    if (fast ? clearGround(t.groundX, t.groundZ, player.radius, v) : clearDoor(t, player.radius)) return t;
+    if (fast ? clearGround(t.groundX, t.groundZ, t.groundY, player.radius, v) : clearDoor(t, player.radius)) return t;
   }
   if (fast) {
     const t = createTransfer(v, preferredSide, player.radius);
     t.stepX = -(v.len * 0.5 + player.radius + 0.70);
     t.stepZ = 0;
     locateGround(t);
-    if (clearGround(t.groundX, t.groundZ, player.radius, v)) return t;
+    if (clearGround(t.groundX, t.groundZ, t.groundY, player.radius, v)) return t;
   }
   return null;
 }
@@ -221,8 +226,9 @@ function moveToDoor(player, t, dt) {
   const travel = t.approachSpeed * dt;
   const scale = distance > travel ? travel / distance : 1;
   const nextX = oldX + dx * scale, nextZ = oldZ + dz * scale;
-  if (!clearPath(oldX, oldZ, nextX, nextZ, player.radius)) return false;
-  player.x = nextX; player.z = nextZ; player.y = surfaceHeightAt(nextX, nextZ);
+  const nextY = clearPath(oldX, oldZ, nextX, nextZ, player.radius, player.y);
+  if (nextY === undefined) return false;
+  player.x = nextX; player.z = nextZ; player.y = nextY;
   player.vx = (nextX - oldX) / dt; player.vz = (nextZ - oldZ) / dt;
   player.speed = t.approachSpeed;
   player.angle = dampAngle(player.angle, atDoor && distance < 0.35 ? t.groundAngle : Math.atan2(dx, dz), 16, dt);
@@ -292,7 +298,7 @@ function updateEntry(player, t, dt, ctx) {
     return true;
   }
   if (Math.hypot(player.x - t.groundX, player.z - t.groundZ) > 0.48 ||
-      !clearGround(t.groundX, t.groundZ, player.radius, v)) return false;
+      !clearGround(t.groundX, t.groundZ, t.groundY, player.radius, v)) return false;
   if (t.phase === 'latch') {
     const progress = smooth(t.time / LATCH_TIME);
     player.angle = player.aimAngle = t.startAngle + angleDiff(t.groundAngle, t.startAngle) * progress;

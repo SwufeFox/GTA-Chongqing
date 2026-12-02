@@ -18,7 +18,7 @@
 import * as THREE from '../vendor/three.module.js';
 import { obbVsAABB, obbVsOBB } from './physics.js';
 import { MAP_W, MAP_H, CELL_BRIDGE } from './mapdata.js';
-import { G, worldToCell, isDrivable, isDrivableAt, isRoad, surfaceHeightAt } from './state.js';
+import { G, worldToCell, isDrivableAt, isRoad, surfaceHeightAt } from './state.js';
 import { clamp, lerp, normAngle, angleDiff, makeRng, randRange, randInt, pick, Input, TAU, damp } from './core.js';
 import { isStoryBridgeSurface } from './world/terrain.js';
 import { spawnPed, spawnPedCar } from './npc.js';
@@ -432,11 +432,11 @@ function groundRestY(v) {
   const c = Math.cos(v.angle), s = Math.sin(v.angle);
   const halfL = spec.len * 0.42, halfW = spec.wid * 0.42;
   const rx = -s, rz = c;
-  const a = surfaceHeightAt(v.x + c * halfL - rx * halfW, v.z + s * halfL - rz * halfW);
-  const b = surfaceHeightAt(v.x + c * halfL + rx * halfW, v.z + s * halfL + rz * halfW);
-  const d = surfaceHeightAt(v.x - c * halfL - rx * halfW, v.z - s * halfL - rz * halfW);
-  const e = surfaceHeightAt(v.x - c * halfL + rx * halfW, v.z - s * halfL + rz * halfW);
-  return Math.max(surfaceHeightAt(v.x, v.z), (a + b + d + e) * 0.25);
+  const a = surfaceHeightAt(v.x + c * halfL - rx * halfW, v.z + s * halfL - rz * halfW, v.y);
+  const b = surfaceHeightAt(v.x + c * halfL + rx * halfW, v.z + s * halfL + rz * halfW, v.y);
+  const d = surfaceHeightAt(v.x - c * halfL - rx * halfW, v.z - s * halfL - rz * halfW, v.y);
+  const e = surfaceHeightAt(v.x - c * halfL + rx * halfW, v.z - s * halfL + rz * halfW, v.y);
+  return Math.max(surfaceHeightAt(v.x, v.z, v.y), (a + b + d + e) * 0.25);
 }
 
 /** 载具每帧更新 */
@@ -610,10 +610,11 @@ export function updateVehicle(v, dt, ctx) {
   const longitudinalAccel = (fwd - fwdBeforeLoad) / dt;
 
   /* 重力方向由坡面决定，与车当前前进或倒退无关。 */
+  const roadId = v.driver === 'ai' ? v.lane?.seg?.road?.id : undefined;
   if (G.map && fwd !== 0) {
     const halfLen = spec.len * 0.5;
-    const frontY = surfaceHeightAt(v.x + c2 * halfLen, v.z + s2 * halfLen);
-    const backY = surfaceHeightAt(v.x - c2 * halfLen, v.z - s2 * halfLen);
+    const frontY = surfaceHeightAt(v.x + c2 * halfLen, v.z + s2 * halfLen, v.y, roadId);
+    const backY = surfaceHeightAt(v.x - c2 * halfLen, v.z - s2 * halfLen, v.y, roadId);
     const gradeAhead = clamp((frontY - backY) / spec.len, -0.35, 0.35);
     const gravityStep = GRAVITY * gradeAhead * SLOPE_DRAG * dt;
     const graded = fwd - gravityStep;
@@ -640,13 +641,14 @@ export function updateVehicle(v, dt, ctx) {
   let surfaceY;
   if (G.map) {
     const noseX = c2 * spec.len * 0.42, noseZ = s2 * spec.len * 0.42;
-    offRoad = !isDrivableAt(nx, nz)
-      || !isDrivableAt(nx + noseX, nz + noseZ)
-      || !isDrivableAt(nx - noseX, nz - noseZ);
+    offRoad = !isDrivableAt(nx, nz, true)
+      || !isDrivableAt(nx + noseX, nz + noseZ, true)
+      || !isDrivableAt(nx - noseX, nz - noseZ, true);
     if (!offRoad && (nx !== v.x || nz !== v.z)) {
       // 坡度按「抬升 / 实际走的距离」算，而不是按格子高度差一刀切
       const run = Math.hypot(nx - v.x, nz - v.z);
-      const destY = surfaceHeightAt(nx, nz), startY = surfaceHeightAt(v.x, v.z);
+      const startY = surfaceHeightAt(v.x, v.z, v.y, roadId);
+      const destY = surfaceHeightAt(nx, nz, startY, roadId);
       const slope = (destY - startY) / Math.max(0.2, run);
       steepBlocked = slope > 0.8;
       surfaceY = steepBlocked ? startY : destY;
@@ -679,7 +681,7 @@ export function updateVehicle(v, dt, ctx) {
       for (let iter = 0; iter < 3; iter++) {
         let moved = false;
         for (const b of list) {
-          if (v.y > b.h - 0.25) continue;
+          if (v.y > b.h - 0.25 || (b.rail && v.y + 1.45 <= b.baseY)) continue;
           const h = obbVsAABB(v.x, v.z, hw, hd, v.angle, b);
           if (!h) continue;
           v.x += h.nx * h.depth;
@@ -731,10 +733,10 @@ export function updateVehicle(v, dt, ctx) {
   if (G.map) {
     const halfL = spec.len * 0.42, halfW = spec.wid * 0.42;
     const rx3 = -s3, rz3 = c3;
-    const hFL = surfaceHeightAt(v.x + c3 * halfL - rx3 * halfW, v.z + s3 * halfL - rz3 * halfW);
-    const hFR = surfaceHeightAt(v.x + c3 * halfL + rx3 * halfW, v.z + s3 * halfL + rz3 * halfW);
-    const hBL = surfaceHeightAt(v.x - c3 * halfL - rx3 * halfW, v.z - s3 * halfL - rz3 * halfW);
-    const hBR = surfaceHeightAt(v.x - c3 * halfL + rx3 * halfW, v.z - s3 * halfL + rz3 * halfW);
+    const hFL = surfaceHeightAt(v.x + c3 * halfL - rx3 * halfW, v.z + s3 * halfL - rz3 * halfW, v.y, roadId);
+    const hFR = surfaceHeightAt(v.x + c3 * halfL + rx3 * halfW, v.z + s3 * halfL + rz3 * halfW, v.y, roadId);
+    const hBL = surfaceHeightAt(v.x - c3 * halfL - rx3 * halfW, v.z - s3 * halfL - rz3 * halfW, v.y, roadId);
+    const hBR = surfaceHeightAt(v.x - c3 * halfL + rx3 * halfW, v.z - s3 * halfL + rz3 * halfW, v.y, roadId);
     /* 车轮必须落地：车身原点就是接地高度（轮轴在下文 wR，轮胎外径随车型），
        所以 v.y 直接缓到四轮平均路面高度 —— 不减 0.04，也不加余量。
        残差夹 3 cm：斜坡上四轮平均与中心点本来就有几厘米差。 */
@@ -744,7 +746,7 @@ export function updateVehicle(v, dt, ctx) {
        一侧轮压在 0.13 m 人行道上、另一侧在沥青上时，raw roll 只有约 4°，
        实测却会歪到 20–25°，说明某个角采到了比路缘高得多的东西。 */
     const mean = (hFL + hFR + hBL + hBR) * 0.25;
-    surfaceY ??= surfaceHeightAt(v.x, v.z);
+    surfaceY ??= surfaceHeightAt(v.x, v.z, v.y, roadId);
     const restY = Math.max(surfaceY, mean);
     v.y = clamp(damp(v.y, restY, 14, dt), restY - 0.03, restY + 0.03);
     /* 拟合平面 → 剔除偏离平面超过 MAX_CORNER_STEP 的角 → 重拟合。
@@ -835,7 +837,7 @@ function updateVehiclePose(v, dt, lat, longitudinalAccel, surfaceY) {
     v.bodyRoll *= 1 - k;
     v.loadPitch *= 1 - k;
     v.speed = 0; v.vx = 0; v.vz = 0;
-  } else if (!v.destroyed && G.map && v.y - (surfaceY ?? surfaceHeightAt(v.x, v.z)) > 1.2) {
+  } else if (!v.destroyed && G.map && v.y - (surfaceY ?? surfaceHeightAt(v.x, v.z, v.y)) > 1.2) {
     v.upsideTimer = (v.upsideTimer || 0) + dt;
     if (v.upsideTimer > 1.2) { v.upsideTimer = 0; v.rightTimer = 3; }
   } else {
@@ -1003,7 +1005,7 @@ function exitObstruction(v, net, lane) {
     const end = incident ? vehicleExtent(o, point.ux, point.uz) : 0;
     const width = incident ? v.wid * 0.5 + vehicleExtent(o, -point.uz, point.ux) + 0.2 : 3.4;
     if (along < -end || along > length + end || Math.abs(point.off) > width) continue;
-    if (Math.abs(o.y - surfaceHeightAt(point.x, point.z)) > 2.2) continue;
+    if (Math.abs(o.y - surfaceHeightAt(point.x, point.z, v.y, lane.seg?.road?.id)) > 2.2) continue;
     if (incident) return o;
     queue ??= o;
   }
@@ -1123,6 +1125,10 @@ function laneBlocked(lane) {
     }
     for (const b of G.colliders.query(x, z, 0.3)) {
       if (x > b.x - b.hw && x < b.x + b.hw && z > b.z - b.hd && z < b.z + b.hd) {
+        if (b.rail) {
+          const y = surfaceHeightAt(x, z, undefined, lane.seg?.road?.id);
+          if (y + 1.45 <= b.baseY || y > b.h - 0.25) continue;
+        }
         lane._blk = true;
         return lane._blk;
       }
@@ -1719,6 +1725,7 @@ export function maintainParkedCars(player = G.player, wantedCount = 12) {
   const nodes = net.nodes;
   for (let attempt = 0; attempt < 12; attempt++) {
     const seg = net.segments[randInt(rng, 0, net.segments.length - 1)];
+    if (seg.road?.bridge) continue;
     const a = nodes[seg.from], b = nodes[seg.to];
     if (!a || !b) continue;
     const dx = b.x - a.x, dz = b.z - a.z;
@@ -1735,7 +1742,7 @@ export function maintainParkedCars(player = G.player, wantedCount = 12) {
     const yaw = side > 0 ? ang - Math.PI : ang;        // 车头顺着这一侧的车流（靠右）
 
     const cell = worldToCell(x, z);
-    if (!isDrivable(cell.cx, cell.cy)) continue;
+    if (!isDrivableAt(x, z, true)) continue;
     // 只停直路的路缘：拐角/路口（roadAxis 为 null）不停，
     // 且所在格的道路朝向必须与这条边一致，免得斜停在弯道上
     const axis = roadAxis(cell.cx, cell.cy);
@@ -1801,15 +1808,17 @@ export function spawnTraffic(count = 10) {
       const d2 = (x - p.x) ** 2 + (z - p.z) ** 2;
       if (d2 < 12 ** 2 || d2 > TRAFFIC_SPAWN_RADIUS ** 2) continue;
     }
+    if (!isDrivableAt(x, z, true)) continue;
+    const y = surfaceHeightAt(x, z, undefined, lane.seg?.road?.id);
     // 别叠在别的车上
     let crowded = false;
     for (const o of G.vehicles) {
-      if (o.destroyed) continue;
+      if (o.destroyed || Math.abs(o.y - y) > 2.2) continue;
       if (Math.hypot(o.x - x, o.z - z) < 5.5) { crowded = true; break; }
     }
     if (crowded) continue;
 
-    const v = createVehicle(pick(rng, TRAFFIC_TYPES), x, z, angle, { driver: 'ai' });
+    const v = createVehicle(pick(rng, TRAFFIC_TYPES), x, z, angle, { driver: 'ai', y });
     G.vehicles.push(v);
     v.lane = lane;
     v.laneT = t;

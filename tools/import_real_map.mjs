@@ -11,6 +11,7 @@ const OUTPUT = join(ROOT, 'assets/maps/chongqing-central.js');
 const CELL = 30;
 const ZONE = 48;
 const MAX_CLIMB = 4.5;
+const MAX_RASTER_BRIDGE_STEP = 11.99;
 const HGT_SIDE = 3601;
 const HGT_COUNT = HGT_SIDE * HGT_SIDE;
 const HGT_VOID = -32768;
@@ -376,18 +377,23 @@ function featureLines(element) {
       return best ? best.nodeId : 0;
     });
     const simplified = simplifyLine(rawLine, tolerance, ids);
+    const viaduct = element.tags.bridge === 'viaduct';
+    const pier = element.tags.man_made === 'pier' ? (parseBoolean(element.tags.floating) ? 2 : 1) : 0;
     return {
       id: paths.length === 1 ? sourceId : `${sourceId}#${part}`,
       sourceId,
       highway: element.tags.highway,
       name: featureName(element.tags),
       widthMeters: Math.min(80, Math.max(1, parseMeters(element.tags.width)
+        || (viaduct && element.tags.oneway === 'yes' && Number(element.tags.lanes) > 0 ? Number(element.tags.lanes) * 3.5 + 1 : 0)
         || ROAD_DEFAULT_WIDTH[element.tags.highway] || 6)),
       lanes: Math.max(1, Math.min(12, Math.floor(Number(element.tags.lanes)
         || Number(element.tags['lanes:forward']) + Number(element.tags['lanes:backward'])
         || (element.tags.highway === 'motorway' || element.tags.highway === 'trunk' ? 4 : 2)))),
       oneway: element.tags.oneway == null ? null : parseBoolean(element.tags.oneway),
-      bridge: parseBoolean(element.tags.bridge),
+      bridge: parseBoolean(element.tags.bridge) || viaduct,
+      viaduct,
+      pier,
       tunnel: parseBoolean(element.tags.tunnel),
       layer: Number.isFinite(Number(element.tags.layer)) ? Number(element.tags.layer) : 0,
       centerline: simplified.line,
@@ -891,15 +897,22 @@ assertFiniteHeights('causeway');
 const bridgeCells = [];
 for (let i = 0; i < count; i++) if (cells[i] === 2) bridgeCells.push(i);
 const bridgeAbutment = new Uint8Array(count);
+const bridgeApproaches = new Map();
 for (const feature of roads) {
   if (!feature.bridge || feature.tunnel || !MOTOR_ROADS.has(feature.highway)) continue;
-  const pts = feature.centerline;
-  if (pts.length < 2) continue;
-  const deckCells = [];
-  rasterLine(pts, (i) => { if (cells[i] === 2) deckCells.push(i); });
-  if (!deckCells.length) continue;
-  bridgeAbutment[deckCells[0]] = 1;
-  bridgeAbutment[deckCells[deckCells.length - 1]] = 1;
+  let previous = -1;
+  rasterLine(feature.centerline, (i) => {
+    const adjacent = Math.abs(i - previous) === 1 || Math.abs(i - previous) === width;
+    if (previous >= 0 && adjacent && cells[i] !== cells[previous] && cells[i] && cells[previous]) {
+      const deck = cells[i] === 2 ? i : previous;
+      const approach = cells[i] === 1 ? i : previous;
+      bridgeAbutment[deck] = 1;
+      let approaches = bridgeApproaches.get(deck);
+      if (!approaches) bridgeApproaches.set(deck, approaches = new Map());
+      if (!approaches.has(approach)) approaches.set(approach, feature.id);
+    }
+    previous = i;
+  });
 }
 const bridgeKnown = new Uint8Array(count);
 for (const i of bridgeCells) {
@@ -1021,23 +1034,18 @@ for (let pass = 0; pass < 6000; pass++) {
   }
   if (!changed) break;
 }
-// B. 桥头落在道路格上：把桥面接到引道高度；两侧高岸由挡土墙处理，不强行压平。
-for (let pass = 0; pass < 800; pass++) {
-  let changed = 0;
-  for (const i of bridgeCells) {
-    const x = i % width, y = (i / width) | 0;
-    for (const j of [x ? i - 1 : -1, x + 1 < width ? i + 1 : -1,
-      y ? i - width : -1, y + 1 < height ? i + width : -1]) {
-      if (j < 0 || cells[j] !== 1 || !road[j]) continue;
-      if (!bridgeAbutment[i] && !bridgeAbutment[j]) continue;
-      const low = heights[j] + 1.5;
-      const high = heights[j] + 3.5;
-      if (heights[i] < low) { heights[i] = low; changed++; }
-      else if (heights[i] > high) { heights[i] = high; changed++; }
+// Only grade against land cells reached along the mapped bridge way.
+function fitBridgeApproaches() {
+  for (const [i, approaches] of bridgeApproaches) {
+    let low = -Infinity, high = Infinity;
+    for (const j of approaches.keys()) {
+      low = Math.max(low, heights[j] + 1.5);
+      high = Math.min(high, heights[j] + 3.5);
     }
+    heights[i] = low <= high ? Math.min(high, Math.max(low, heights[i])) : (low + high) * 0.5;
   }
-  if (!changed) break;
 }
+fitBridgeApproaches();
 // C. 桥头调整后再抹一次，保证桥面连续。
 for (let pass = 0; pass < 2000; pass++) {
   let changed = 0;
@@ -1058,24 +1066,8 @@ for (let pass = 0; pass < 2000; pass++) {
   }
   if (!changed) break;
 }
-// D. 桥头最终贴地：C 步可能把桥头抬走，这里把端点重新压回引道高度，
-//    端点固定后再抹一次桥面，避免桥头出现 18 m 台阶。
-for (let pass = 0; pass < 400; pass++) {
-  let changed = 0;
-  for (const i of bridgeCells) {
-    if (!bridgeAbutment[i]) continue;
-    const x = i % width, y = (i / width) | 0;
-    for (const j of [x ? i - 1 : -1, x + 1 < width ? i + 1 : -1,
-      y ? i - width : -1, y + 1 < height ? i + width : -1]) {
-      if (j < 0 || cells[j] !== 1 || !road[j]) continue;
-      const low = heights[j] + 1.5;
-      const high = heights[j] + 3.5;
-      if (heights[i] < low) { heights[i] = low; changed++; }
-      else if (heights[i] > high) { heights[i] = high; changed++; }
-    }
-  }
-  if (!changed) break;
-}
+// Pin the mapped joins again before the final deck smoothing pass.
+fitBridgeApproaches();
 for (let pass = 0; pass < 4000; pass++) {
   let changed = 0;
   for (const i of bridgeCells) {
@@ -1101,6 +1093,22 @@ for (let pass = 0; pass < 4000; pass++) {
   if (!changed) break;
 }
 for (const i of bridgeCells) heights[i] = Math.max(groundHeights[i] + 3.4, heights[i]);
+// Two separate decks can occupy one coarse cell. After pinning mapped joins,
+// raise low neighbours just enough to preserve the raster's continuity limit.
+let raisedDeck;
+do {
+  raisedDeck = false;
+  for (const i of bridgeCells) {
+    const x = i % width, y = (i / width) | 0;
+    const minimum = heights[i] - MAX_RASTER_BRIDGE_STEP;
+    for (const j of [x ? i - 1 : -1, x + 1 < width ? i + 1 : -1,
+      y ? i - width : -1, y + 1 < height ? i + width : -1]) {
+      if (j < 0 || cells[j] !== 2 || heights[j] >= minimum - 0.001) continue;
+      heights[j] = minimum;
+      raisedDeck = true;
+    }
+  }
+} while (raisedDeck);
 assertFiniteHeights('bridge final');
 
 const bridgeGradeExceptions = [];
@@ -1118,13 +1126,16 @@ for (const i of bridgeCells) {
         cell: i, neighbour: j, deltaMeters: Math.round(delta * 100) / 100,
         featureId: roadOwnerIds[roadOwner[i]] || null, kind: 'bridge-deck',
       });
-    } else if (cells[j] === 1 && road[j] && bridgeAbutment[i]) {
-      if (delta > abutmentGradeMax) abutmentGradeMax = delta;
-      if (delta > MAX_CLIMB) bridgeGradeExceptions.push({
-        cell: i, neighbour: j, deltaMeters: Math.round(delta * 100) / 100,
-        featureId: roadOwnerIds[roadOwner[i]] || null, kind: 'abutment',
-      });
     }
+  }
+}
+for (const [i, approaches] of bridgeApproaches) {
+  for (const [j, featureId] of approaches) {
+    const delta = Math.abs(heights[i] - heights[j]);
+    abutmentGradeMax = Math.max(abutmentGradeMax, delta);
+    if (delta > MAX_CLIMB) bridgeGradeExceptions.push({
+      cell: i, neighbour: j, deltaMeters: Math.round(delta * 100) / 100, featureId, kind: 'abutment',
+    });
   }
 }
 
@@ -1324,7 +1335,7 @@ const roadTuples = roads.map((road) => {
   for (const id of road.nodeIds || []) nodeBuffer.push(id || 0);
   return [road.id, road.highway, road.name || '', Math.round(road.widthMeters * 10) / 10,
     road.lanes, road.oneway == null ? -1 : (road.oneway ? 1 : 0),
-    road.bridge ? 1 : 0, road.tunnel ? 1 : 0, road.layer, o, n, no, n];
+    road.bridge ? 1 : 0, road.tunnel ? 1 : 0, road.layer, o, n, no, n, road.viaduct ? 1 : 0, road.pier];
 });
 const buildingTuples = buildings.map((building) => {
   const [o, n] = packPoints(building.outline);
@@ -1372,7 +1383,7 @@ const moduleText = [
   `const RAW_LANDCOVER = ${JSON.stringify(landcoverTuples)};`,
   `const RAW_DISTRICTS = ${JSON.stringify(districtTuples)};`,
   `const RAW_POIS = ${JSON.stringify(poiTuples)};`,
-  'const roads = RAW_ROADS.map((r) => ({ id: r[0], highway: r[1], name: r[2], widthMeters: r[3], lanes: r[4], oneway: r[5] < 0 ? null : r[5] === 1, bridge: r[6] === 1, tunnel: r[7] === 1, layer: r[8], centerline: readPts(r[9], r[10]), nodeIds: Array.from(NI.subarray(r[11], r[11] + r[12])) }));',
+  'const roads = RAW_ROADS.map((r) => ({ id: r[0], highway: r[1], name: r[2], widthMeters: r[3], lanes: r[4], oneway: r[5] < 0 ? null : r[5] === 1, bridge: r[6] === 1, tunnel: r[7] === 1, layer: r[8], centerline: readPts(r[9], r[10]), nodeIds: Array.from(NI.subarray(r[11], r[11] + r[12])), viaduct: r[13] === 1, pier: r[14] }));',
   'const buildings = RAW_BUILDINGS.map((b) => ({ id: b[0], kind: b[1], name: b[2], levels: b[3], heightMeters: b[4], roofShape: b[5] || null, outline: readPts(b[6], b[7]), holes: b[8].map((h) => readPts(h[0], h[1])) }));',
   'const railways = RAW_RAILWAYS.map((r) => ({ id: r[0], kind: r[1], name: r[2], layer: r[3], bridge: r[4] === 1, tunnel: r[5] === 1, operator: r[6], centerline: readPts(r[7], r[8]) }));',
   'const water = RAW_WATER.map(([id, kind, name, widthMeters, rings, levels, o, n]) => {',
@@ -1384,7 +1395,7 @@ const moduleText = [
   'const districts = RAW_DISTRICTS.map((d) => ({ id: d[0], name: d[1], en: d[2], level: d[3], sourceId: d[4], polygons: d[5].map(readPoly) }));',
   'const pois = RAW_POIS.map((p) => ({ id: p[0], kind: p[1], name: p[2], x: p[3], z: p[4] }));',
   'export const MAP_DATA = {',
-  '  schemaVersion: 2,',
+  '  schemaVersion: 3,',
   `  source: ${JSON.stringify(source)},`,
   `  crs: ${JSON.stringify(anchorsInput.crs)},`,
   `  origin: ${JSON.stringify({ lat: origin.lat, lon: origin.lon, eastingMeters: origin.easting, northingMeters: origin.northing })},`,

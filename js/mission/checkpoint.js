@@ -64,6 +64,7 @@ export function createCheckpoints(game, {
       veh: typeof vehicle?.type === 'string' ? vehicle.type : null,
       chapter: num(mission.chapter?.index, game.chapterIndex),
     };
+    if ((spot === player || spot === vehicle) && Number.isFinite(spot.y)) checkpoint.y = spot.y;
     if (mission.chapter.checkpointLayout) {
       checkpoint.layout = mission.chapter.checkpointLayout;
       checkpoint.approach = mission.approach ?? null;
@@ -100,7 +101,7 @@ export function createCheckpoints(game, {
     player.armor = clampNum(cp.armor, 0, 100, 0);
     if (cp.ammo) game.ammo = { ...game.ammo, ...sanitizeAmmo(cp.ammo, ammoLimits) };
     player.angle = angle;
-    placePlayer(player, x, z);
+    placePlayer(player, x, z, oldArrival ? undefined : cp.y);
     player.health = clampNum(cp.hp, 1, 100, 100);
     player.alive = true;
     player.roll = null;
@@ -114,7 +115,8 @@ export function createCheckpoints(game, {
     if (cp.veh) {
       // Reloading a scene can seed the original parked vehicle again.
       let vehicle = game.vehicles.find((candidate) => !candidate.destroyed && !candidate.driver
-        && candidate.type === cp.veh && (candidate.x - x) ** 2 + (candidate.z - z) ** 2 < 0.5 ** 2);
+        && candidate.type === cp.veh && Math.abs(candidate.y - player.y) < 1.3
+        && (candidate.x - x) ** 2 + (candidate.z - z) ** 2 < 0.5 ** 2);
       if (!vehicle) {
         try {
           vehicle = createVehicle(cp.veh, x, z, angle, { y: player.y, driver: null, speed: 0, occupants: 0 });

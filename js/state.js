@@ -70,10 +70,19 @@ export function isDrivable(cx, cy) {
   return v === CELL_LAND || v === CELL_BRIDGE;
 }
 
-/** 世界坐标处可踩踏的陆地或桥面，包括跨过水格的矢量桥面。 */
-export function isDrivableAt(x, z) {
+/** 世界坐标处的通行面，包括矢量桥面。车辆不能借窄浮桥进入水域。 */
+export function isDrivableAt(x, z, vehicle = false) {
   const { cx, cy } = worldToCell(x, z);
-  return isDrivable(cx, cy) || terrain.isStoryBridgeSurface(G.map, x, z);
+  const map = G.map;
+  if (!map || cx < 0 || cy < 0 || cx >= MAP_W || cy >= MAP_H) return false;
+  const i = cy * MAP_W + cx;
+  const bank = terrain.riverEmbankmentsFor(map);
+  const hasDeck = bank?.hasVehicleDeck(cx, cy);
+  if (map.cells[i] === CELL_BRIDGE && !hasDeck) return true;
+  const water = terrain.riverShoreFor(map)?.waterAt(x, z, cx, cy);
+  if (water === false || (water === undefined && map.cells[i] === CELL_LAND)) return true;
+  if (bank?.heightAt(x, z, cx, cy, undefined, undefined, vehicle) !== undefined) return true;
+  return terrain.isStoryBridgeSurface(map, x, z);
 }
 
 /** 该格是否为道路 */
@@ -99,8 +108,8 @@ export function terrainHeightAt(x, z) {
 }
 
 /** 取角色和载具踩踏的地表高度（含道路抬升）。 */
-export function surfaceHeightAt(x, z) {
-  return terrain.surfaceHeightAt(G.map, x, z);
+export function surfaceHeightAt(x, z, nearY, roadId) {
+  return terrain.surfaceHeightAt(G.map, x, z, nearY, roadId);
 }
 
 /** 当前格与其四邻的最大高度差（米）。 */
@@ -206,6 +215,7 @@ export function resolveCollisions(pos, radius) {
   for (let iter = 0; iter < 2; iter++) {
     let moved = false;
     for (const b of list) {
+      if (b.rail && (pos.y >= b.h || pos.y + 1.65 <= b.baseY)) continue;
       const h = circleVsBox(pos.x, pos.z, radius, b);
       if (!h) continue;
       pos.x += h.nx * h.depth;

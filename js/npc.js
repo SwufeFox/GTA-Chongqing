@@ -1604,7 +1604,8 @@ export function updatePeds(dt, ctx) {
         ped.deathFall = Math.min(1, ped.deathFall + dt / 0.35);
         const ease = 1 - (1 - ped.deathFall) * (1 - ped.deathFall);
         if (ped.mesh) {
-          ped.y = damp(ped.y ?? surfaceHeightAt(ped.x, ped.z), surfaceHeightAt(ped.x, ped.z), 12, dt);
+          const floor = surfaceHeightAt(ped.x, ped.z, ped.y);
+          ped.y = damp(ped.y ?? floor, floor, 12, dt);
           ped.mesh.rotation.x = -Math.PI * 0.5 * ease;
           ped.mesh.position.set(ped.x, ped.y + 0.4 * ease, ped.z);
         }
@@ -1922,7 +1923,7 @@ function applyAnimation(ped, dt) {
 
 function syncMesh(ped, dt = 0.016) {
   // 贴地：跟随地形高度
-  ped.y = damp(ped.y, surfaceHeightAt(ped.x, ped.z), 10, dt);
+  ped.y = damp(ped.y, surfaceHeightAt(ped.x, ped.z, ped.y), 10, dt);
   ped.mesh.position.set(ped.x, ped.y, ped.z);
   ped.mesh.rotation.y = ped.angle;
 }
@@ -2053,7 +2054,7 @@ function spawnDensityPed(p, preferNear) {
   if (exact && ped && ped.pathCross.length && ped.pathCross[0]) {
     ped.x = ped.node.x;
     ped.z = ped.node.z;
-    ped.y = surfaceHeightAt(ped.x, ped.z);
+    ped.y = surfaceHeightAt(ped.x, ped.z, ped.y);
     if (ped.mesh) ped.mesh.position.set(ped.x, ped.y, ped.z);
   }
   return true;

@@ -1345,7 +1345,7 @@ function startGame(fresh) {
   } else {
     const sp = G.savedPlayer;
     if (sp) {
-      if (isDrivableAt(sp.x, sp.z)) placePlayer(player, sp.x, sp.z);
+      if (isDrivableAt(sp.x, sp.z)) placePlayer(player, sp.x, sp.z, sp.y);
       else if (spawnPoint) placePlayer(player, spawnPoint.x, spawnPoint.z);
       player.health = clamp(sp.health ?? 100, 1, 100);
       player.armor = clamp(sp.armor ?? 0, 0, 100);

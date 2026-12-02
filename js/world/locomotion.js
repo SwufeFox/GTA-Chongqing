@@ -53,10 +53,10 @@ function poseLeg(hip, foot, rootY) {
   ankle.quaternion.multiplyQuaternions(hip.quaternion, knee.quaternion).invert().multiply(footTilt);
 }
 
-function sampleSole(foot, sampleSurface) {
+function sampleSole(foot, sampleSurface, level) {
   const sin = Math.sin(foot.angle), cos = Math.cos(foot.angle);
-  const toe = sampleSurface(foot.x + sin * 0.18, foot.z + cos * 0.18);
-  const heel = sampleSurface(foot.x - sin * 0.10, foot.z - cos * 0.10);
+  const toe = sampleSurface(foot.x + sin * 0.18, foot.z + cos * 0.18, level);
+  const heel = sampleSurface(foot.x - sin * 0.10, foot.z - cos * 0.10, level);
   foot.tilt = -clamp(Math.atan2(toe - heel, 0.28), -0.48, 0.48);
   foot.groundY = lerp(heel, toe, 0.10 / 0.28) + SOLE_DEPTH / Math.cos(foot.tilt);
 }
@@ -114,7 +114,7 @@ export function poseGroundedFeet(player, dx, dz, dt, sprint, crouch, sampleSurfa
       foot.planted = true;
       foot.lastSupport = support;
       foot.ready = true;
-      sampleSole(foot, sampleSurface);
+      sampleSole(foot, sampleSurface, player.y);
     }
     if (!travelling) {
       if (foot.recovering === 0 && (!foot.planted || reach2 > 0.30 ** 2 || Math.abs(angleDiff(foot.angle, player.angle)) > 0.85)) {
@@ -128,7 +128,7 @@ export function poseGroundedFeet(player, dx, dz, dt, sprint, crouch, sampleSurfa
         foot.z = lerp(foot.startZ, neutralZ, k);
         foot.angle = player.angle;
         lift = Math.sin(k * Math.PI) * 0.055;
-        sampleSole(foot, sampleSurface);
+        sampleSole(foot, sampleSurface, player.y);
         foot.recovering = k < 1 ? foot.recovering + dt : 0;
         foot.planted = k >= 1;
       }
@@ -141,7 +141,7 @@ export function poseGroundedFeet(player, dx, dz, dt, sprint, crouch, sampleSurfa
           foot.z = neutralZ + gait.dirZ * travel;
           foot.angle = player.angle;
           foot.planted = true;
-          sampleSole(foot, sampleSurface);
+          sampleSole(foot, sampleSurface, player.y);
           footfall ||= !foot.lastSupport && speed > 0.8;
         }
       } else {
@@ -155,7 +155,7 @@ export function poseGroundedFeet(player, dx, dz, dt, sprint, crouch, sampleSurfa
         foot.z = lerp(foot.startZ, neutralZ + gait.dirZ * travel, k);
         foot.angle = player.angle;
         lift = Math.sin(Math.PI * swing) * (0.13 + gait.run * 0.12) * gait.blend;
-        sampleSole(foot, sampleSurface);
+        sampleSole(foot, sampleSurface, player.y);
       }
       foot.lastSupport = support;
     }

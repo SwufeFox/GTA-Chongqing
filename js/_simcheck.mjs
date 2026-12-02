@@ -168,6 +168,8 @@ check('randomLane 可用', !!net.randomLane(rng));
 /* ---------- 1800 步综合循环 ---------- */
 console.log('\n== 1800 步模拟 ==');
 let stepFails = 0;
+const bank = terrain.riverEmbankmentsFor(map);
+const stairs = terrain.hillsideStairsFor(map);
 for (let s = 0; s < 1800; s++) {
   const t = s * (1 / 60);
   // 沿线随机游走一个查询点，覆盖地形/道路/桥梁
@@ -176,8 +178,15 @@ for (let s = 0; s < 1800; s++) {
   const th = terrainHeightAt(x, z);
   const sh = surfaceHeightAt(x, z);
   if (!Number.isFinite(th) || !Number.isFinite(sh)) stepFails++;
-  const bridge = storyBridgeHeightAt(map, x, z, terrain.terrainHeightAt) ?? terrain.bridgeDeckHeightAt(map, x, z);
-  if (bridge === undefined ? sh < th || sh - th > 0.1001 : Math.abs(sh - bridge - ASPHALT_LIFT) > 1e-6) stepFails++;
+  const { cx, cy } = state.worldToCell(x, z);
+  const deck = storyBridgeHeightAt(map, x, z, terrain.terrainHeightAt) ?? bank.heightAt(x, z, cx, cy)
+    ?? (bank.hasVehicleDeck(cx, cy) ? undefined : terrain.bridgeDeckHeightAt(map, x, z));
+  const tread = stairs.heightAt(x, z, cx, cy);
+  if (deck !== undefined) {
+    if (Math.abs(sh - deck - ASPHALT_LIFT) > 1e-6) stepFails++;
+  } else if (tread !== undefined && tread >= th) {
+    if (Math.abs(sh - tread) > 1e-6) stepFails++;
+  } else if (sh < th || sh - th > 0.1001) stepFails++;
   if (s % 300 === 0) {
     // 定期校验 query 仍复用同一缓冲
     const r = G.colliders.query(x, z, 10);
@@ -274,6 +283,20 @@ const secondRestore = checkpoints.restore();
 check('重复恢复驾驶检查点时玩家只有一个驾驶席', secondRestore && checkpointPlayer.inVehicle?.type === 'sports'
   && G.vehicles.length === 1 && G.vehicles.filter((vehicle) => vehicle.driver === 'player').length === 1);
 
+const shore = terrain.riverShoreFor(map);
+const lowerRoad = bank.byRoad.get('way/177942749').find(({ a, b }) => {
+  const x = (a.p[0] + b.p[0]) / 2, z = (a.p[1] + b.p[1]) / 2;
+  return !shore.containsWater(x, z) && (a.y + b.y) / 2 - terrainHeightAt(x, z) > 4;
+});
+const lowerX = (lowerRoad.a.p[0] + lowerRoad.b.p[0]) / 2, lowerZ = (lowerRoad.a.p[1] + lowerRoad.b.p[1]) / 2;
+const lowerY = terrainHeightAt(lowerX, lowerZ);
+const underpassCar = createVehicle('sports', lowerX, lowerZ, 0, { occupants: 0, y: surfaceHeightAt(lowerX, lowerZ, lowerY) });
+G.vehicles.push(underpassCar);
+boardVehicle(checkpointPlayer, underpassCar, { silent: true });
+const lowerCheckpoint = checkpoints.capture(1);
+check('驾驶检查点回到高架下同一层', checkpoints.restore() && checkpointPlayer.inVehicle === underpassCar
+  && Math.abs(checkpointPlayer.y - lowerY) <= ASPHALT_LIFT + 1e-6);
+
 /* ---------- (vi) 追捕残骸回收 ---------- */
 console.log('\n== (vi) 追捕残骸回收 ==');
 const wreck = (x, extra = {}) => ({
@@ -341,12 +364,14 @@ const oldSave = createSaveStore(oldGame, getStorage, catalog);
 check('v2 损坏时从 v1 恢复旧进度并迁移', oldSave.hasSave() && oldSave.loadGame()
   && oldGame.money === 350 && oldGame.savedPlayer.x === 12 && oldGame.ammo.pistol === 7
   && JSON.parse(storageData.get('wuchen.save.v2')).v === 2);
-oldGame.mission = { checkpoint: { ...cp, chapter: 0, veh: 'sports' } };
+oldGame.player = { x: lowerX, z: lowerZ, y: lowerY };
+oldGame.mission = { checkpoint: { ...lowerCheckpoint, chapter: 0 } };
 const newGame = {};
 const newSave = createSaveStore(newGame, getStorage, catalog);
-check('新会话从 v2 读回目标步、载具和位置', oldSave.saveGame() && newSave.loadGame()
+check('存读位置保留高架下的高度', oldSave.saveGame() && newSave.loadGame()
   && newGame.savedCheckpoint?.step === 1 && newGame.savedCheckpoint.veh === 'sports'
-  && newGame.savedCheckpoint.x === cp.x && newGame.savedCheckpoint.z === cp.z);
+  && newGame.savedCheckpoint.x === lowerX && newGame.savedCheckpoint.z === lowerZ
+  && newGame.savedCheckpoint.y === lowerCheckpoint.y && newGame.savedPlayer.y === lowerY);
 
 const yard = CHAPTERS[1];
 const home = { x: -406, z: 711 };

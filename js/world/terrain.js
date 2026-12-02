@@ -4,6 +4,9 @@ import {
 import { ASPHALT_LIFT } from './streets.js';
 import { storyBridgeHeightAt } from './storybridge.js';
 import { storyStairs, storyTreadHeight } from './storysites.js';
+import { BANK_SUBDIV, createRiverShore } from './shoreline.js';
+import { createEmbankments } from './embankments.js';
+import { createHillsideStairs } from './hillside-stairs.js';
 
 /** 每格细分为 2×2 子格，渲染与高度查询共用。 */
 export const TERRAIN_SUBDIV = 2;
@@ -130,12 +133,64 @@ function measuredGroundAt(map, fx, fz) {
   return meshHeight(h[i], h[i + 1], h[i + MAP_W], h[i + MAP_W + 1], x - cx, z - cz);
 }
 
+const riverShores = new WeakMap();
+const riverEmbankments = new WeakMap();
+
+export function riverShoreFor(map) {
+  if (!map?.realMap) return null;
+  let shore = riverShores.get(map);
+  if (shore === undefined) {
+    shore = createRiverShore(map, (x, z) => measuredGroundAt(map, (x - WORLD_MIN_X) / CELL, (z - WORLD_MIN_Z) / CELL), TERRAIN_SUBDIV);
+    if (shore) {
+      const groundAt = (x, z) => realGroundAt(map, (x - WORLD_MIN_X) / CELL, (z - WORLD_MIN_Z) / CELL, shore);
+      riverEmbankments.set(map, createEmbankments(map, shore, groundAt));
+    }
+    else riverEmbankments.set(map, null);
+    riverShores.set(map, shore);
+  }
+  return shore;
+}
+
+export function riverEmbankmentsFor(map) {
+  if (!map?.realMap) return null;
+  if (!riverEmbankments.has(map)) riverShoreFor(map);
+  return riverEmbankments.get(map) ?? null;
+}
+
+const stairways = new WeakMap();
+
+export function hillsideStairsFor(map) {
+  if (!map?.realMap) return null;
+  let stairs = stairways.get(map);
+  if (!stairs) {
+    stairs = createHillsideStairs(map, (x, z) => terrainHeightAt(map, x, z));
+    stairways.set(map, stairs);
+  }
+  return stairs;
+}
+
+function realGroundAt(map, fx, fz, shore = riverShoreFor(map)) {
+  if (fx >= 0 && fx <= MAP_W && fz >= 0 && fz <= MAP_H) {
+    const cx = Math.min(MAP_W - 1, Math.floor(fx)), cz = Math.min(MAP_H - 1, Math.floor(fz));
+    const tile = shore?.heightTiles.get(cz * MAP_W + cx);
+    if (tile) {
+      const n = tile.length === (BANK_SUBDIV + 1) ** 2 ? BANK_SUBDIV : TERRAIN_SUBDIV;
+      const u = (fx - cx) * n, v = (fz - cz) * n;
+      const i = Math.min(n - 1, Math.floor(u)), j = Math.min(n - 1, Math.floor(v));
+      const s = u - i, t = v - j, width = n + 1, k = j * width + i;
+      return s + t <= 1 ? tile[k] * (1 - s - t) + tile[k + 1] * s + tile[k + width] * t
+        : tile[k + 1] * (1 - t) + tile[k + width] * (1 - s) + tile[k + width + 1] * (s + t - 1);
+    }
+  }
+  return measuredGroundAt(map, fx, fz);
+}
+
 /** 世界坐标处的地形海拔，按渲染网格的 b–c 对角线插值。 */
 export function terrainHeightAt(map, x, z) {
   if (!map) return 0;
   const fx = (x - WORLD_MIN_X) / CELL;
   const fz = (z - WORLD_MIN_Z) / CELL;
-  if (map.realMap) return measuredGroundAt(map, fx, fz);
+  if (map.realMap) return realGroundAt(map, fx, fz);
   return rasterSurfaceHeightInCell(map, fx, fz, Math.floor(fx), Math.floor(fz));
 }
 
@@ -147,13 +202,13 @@ export function bridgeDeckHeightAt(map, x, z) {
   return undefined;
 }
 
-/** True where a vector bridge supplies a driving surface over the land/water raster. */
+/** True where the story crossing supplies a driving surface over the land/water raster. */
 export function isStoryBridgeSurface(map, x, z) {
   return !!map && storyBridgeHeightAt(map, x, z, terrainHeightAt) !== undefined;
 }
 
-/** 供角色和载具使用的地表高度，计入道路抬升。 */
-export function surfaceHeightAt(map, x, z) {
+/** 供角色和载具使用的地表高度。nearY 保持当前路层，roadId 用于车道生成。 */
+export function surfaceHeightAt(map, x, z, nearY, roadId) {
   if (!map) return 0;
   if (map.realMap) {
     for (const stair of storyStairs) {
@@ -167,9 +222,22 @@ export function surfaceHeightAt(map, x, z) {
   const fx = (x - WORLD_MIN_X) / CELL;
   const fz = (z - WORLD_MIN_Z) / CELL;
   const cx = Math.floor(fx), cz = Math.floor(fz);
-  if (cellKind(map, cx, cz) === CELL_BRIDGE) return rasterSurfaceHeightInCell(map, fx, fz, cx, cz) + ASPHALT_LIFT;
-  const base = map.realMap ? measuredGroundAt(map, fx, fz) : rasterSurfaceHeightInCell(map, fx, fz, cx, cz);
-  if (cx < 0 || cz < 0 || cx >= MAP_W || cz >= MAP_H) return base;
+  if (cx < 0 || cz < 0 || cx >= MAP_W || cz >= MAP_H) return terrainHeightAt(map, x, z);
+  const bank = riverEmbankmentsFor(map);
+  const specificDeck = roadId === undefined ? undefined : bank?.heightAt(x, z, cx, cz, roadId);
+  if (specificDeck !== undefined) return specificDeck + ASPHALT_LIFT;
+  const deck = bank?.heightAt(x, z, cx, cz, undefined, nearY);
+  if (deck !== undefined && nearY === undefined && roadId === undefined) return deck + ASPHALT_LIFT;
+  const kind = cellKind(map, cx, cz);
+  if (kind === CELL_BRIDGE && !bank?.hasVehicleDeck(cx, cz)) return rasterSurfaceHeightInCell(map, fx, fz, cx, cz) + ASPHALT_LIFT;
+  const base = map.realMap ? realGroundAt(map, fx, fz) : rasterSurfaceHeightInCell(map, fx, fz, cx, cz);
+  if (deck !== undefined) {
+    const water = riverShoreFor(map)?.waterAt(x, z, cx, cz);
+    if (water === true || (water === undefined && kind !== CELL_LAND)
+      || (nearY !== undefined && Math.abs(deck + ASPHALT_LIFT - nearY) <= Math.abs(base + ASPHALT_LIFT - nearY))) return deck + ASPHALT_LIFT;
+  }
+  const tread = hillsideStairsFor(map)?.heightAt(x, z, cx, cz);
+  if (tread !== undefined && tread >= base) return tread;
   // 30 m 栅格边缘：任一 3×3 邻格是道路就按沥青抬升，避免车轮四角跨在
   // 沥青/人行道两侧时被 8 cm 高差掀起。
   for (let dy = -1; dy <= 1; dy++) {

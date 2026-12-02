@@ -203,61 +203,59 @@ export function createLightPools(scene, lamps) {
     }
 
     const w = Number.isFinite(wet) ? Math.max(0, Math.min(1, wet)) : 0;
-    const bright = 0.52 * k * (1 + 0.35 * w);
+    const bright = 0.52 * k * (1 + 0.38 * w);
     query?.(px, pz, POOL_RANGE, nearby);
     const count = fixed.length + nearby.length;
+    const range2 = POOL_RANGE * POOL_RANGE;
 
-    // ① 光池
+    // ① 光池（单遍筛选并缓存静态灯位地表高 L.y，避免每帧重复 surfaceHeightAt）
+    const activeLamps = [];
+    const activeFade = [];
     let n = 0;
     for (let i = 0; i < count && n < POOL_CAP; i++) {
       const L = i < fixed.length ? fixed[i] : nearby[i - fixed.length];
       const dx = L.x - px, dz = L.z - pz;
       const d2 = dx * dx + dz * dz;
-      if (!(d2 < POOL_RANGE * POOL_RANGE)) continue;
+      if (!(d2 < range2)) continue;
       const f = fade(Math.sqrt(d2));
       if (f <= 0.002) continue;
-      const gy = Number.isFinite(L.y) ? L.y : surfaceHeightAt(L.x, L.z);
+      let gy = L.y;
+      if (!Number.isFinite(gy)) {
+        gy = surfaceHeightAt(L.x, L.z);
+        if (Number.isFinite(gy)) L.y = gy;
+      }
       if (!Number.isFinite(gy)) continue;
-      // 默认沿路方向拉长 1.3×；夜市灯泡指定 size 时按圆斑铺（直径 = size）。
       const size = Number.isFinite(L.size) ? Math.max(2, Math.min(30, L.size)) : 0;
       const sx = size || (L.alongX ? 15 : 11);
       const sz = size || (L.alongX ? 11 : 15);
       pos.set(L.x, gy + 0.1, L.z);
-      euler.set(0, 0, 0);
-      quat.setFromEuler(euler);
+      quat.set(0, 0, 0, 1);
       scl.set(sx, 1, sz);
       mtx.compose(pos, quat, scl);
       mesh.setMatrixAt(n, mtx);
       alpha[n] = bright * f;
-      // 有 color 用灯位指定的颜色，否则用钠灯 / LED 混合色。
-      // 每帧重写：同一个实例槽可能在不同更新里换给不同灯。
       if (L.color != null) _spot.setHex(L.color); else _spot.copy(_mix);
       mesh.setColorAt(n, _spot);
+      if (w > 0.05 && activeLamps.length < STREAK_CAP) {
+        activeLamps.push(L);
+        activeFade.push(f);
+      }
       n++;
     }
 
-    // ② 湿路反光条：紧跟在光池后面连续打包（第 n..n+s-1 个实例就是反光条）。
-    //    旧版把反光条固定写在 POOL_CAP 槽，而 mesh.count 只取到 n+s ——
-    //    全城 90 m 内路灯中位数只有 1 盏（最多 7 盏），n 远小于 64，
-    //    于是反光条永远不会落进绘制范围，湿路反光条实际上从来没出现过。
-    //    旧槽位仍写一份 alpha 镜像（不占绘制实例），供按旧索引读取的调用方。
+    // ② GTA IV 雨夜湿路长反光条：直接复用已筛出的近距灯位，零二次地形采样
     let s = 0;
-    if (w > 0.05) {
-      const base = 0.16 * w * k;
-      for (let i = 0; i < count && s < STREAK_CAP; i++) {
-        const L = i < fixed.length ? fixed[i] : nearby[i - fixed.length];
-        const dx = L.x - px, dz = L.z - pz;
-        const d2 = dx * dx + dz * dz;
-        if (!(d2 < POOL_RANGE * POOL_RANGE)) continue;
-        const f = fade(Math.sqrt(d2));
-        if (f <= 0.002) continue;
-        const gy = Number.isFinite(L.y) ? L.y : surfaceHeightAt(L.x, L.z);
-        if (!Number.isFinite(gy)) continue;
+    if (w > 0.05 && activeLamps.length > 0) {
+      const base = 0.21 * w * k;
+      const streakLen = 13.5 + 4.0 * w;
+      for (let i = 0; i < activeLamps.length; i++) {
+        const L = activeLamps[i];
+        const f = activeFade[i];
         const yaw = Math.atan2(px - L.x, pz - L.z);
-        pos.set(L.x, gy + 0.105, L.z);
+        pos.set(L.x, L.y + 0.105, L.z);
         euler.set(0, yaw, 0);
         quat.setFromEuler(euler);
-        scl.set(2.4, 1, 13);
+        scl.set(2.3, 1, streakLen);
         mtx.compose(pos, quat, scl);
         mesh.setMatrixAt(n + s, mtx);
         alpha[n + s] = base * f;

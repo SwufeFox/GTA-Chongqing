@@ -231,10 +231,13 @@ export function posePlayerOnFoot(p, dx, dz, dt, sprint, rolling, aimTarget, time
   const elbowL = p.arms[0].userData.elbow;
   const elbowR = p.arms[1].userData.elbow;
   const lean = !aiming && p.grounded && !rolling;
-  const forwardLean = aiming ? 0.11 : p.grounded ? gait * (0.07 + feet.run * 0.17) - brake * 0.18 - impact * 0.27 : 0.10;
-  p.upper.rotation.x = damp(p.upper.rotation.x, rolling ? tuck * 0.98 : forwardLean, 22, dt);
-  p.upper.rotation.y = damp(p.upper.rotation.y, lean ? sw * gait * 0.17 - clamp(turn / dt, -10, 10) * 0.026 : 0, 16, dt);
-  p.upper.rotation.z = damp(p.upper.rotation.z, lean ? sw * gait * 0.035 + impact * impactSide * 0.16 : 0, 16, dt);
+  const turnRate = clamp(turn / Math.max(dt, 0.008), -10, 10);
+  const idleBreathe = (!aiming && p.grounded && gait < 0.05) ? Math.sin(time * 1.65) * 0.018 : 0;
+  const recoilLean = aiming ? -(p.recoil || 0) * 0.085 : 0;
+  const forwardLean = aiming ? (0.11 + recoilLean) : p.grounded ? (gait * (0.08 + feet.run * 0.19) - brake * 0.22 - impact * 0.30 + idleBreathe) : 0.10;
+  p.upper.rotation.x = damp(p.upper.rotation.x, rolling ? tuck * 0.98 : forwardLean, 20, dt);
+  p.upper.rotation.y = damp(p.upper.rotation.y, lean ? sw * gait * 0.17 - turnRate * 0.028 : 0, 15, dt);
+  p.upper.rotation.z = damp(p.upper.rotation.z, lean ? sw * gait * 0.038 - turnRate * feet.run * 0.014 + impact * impactSide * 0.18 : 0, 15, dt);
 
   let armLX = 0, armRX = 0, armLZ = 0.08, armRZ = -0.08, elbowLX = 0.22, elbowRX = 0.22;
   if (rolling) {

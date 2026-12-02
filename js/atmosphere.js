@@ -32,16 +32,23 @@ function makeFogTexture() {
     });
   }
 
+  for (const b of blobs) { b.r2 = b.r * b.r; b.invR = 1 / b.r; }
   for (let y = 0; y < S; y++) {
     for (let x = 0; x < S; x++) {
       let a = 0;
-      for (const b of blobs) {
-        // 平铺距离
-        let dx = Math.abs(x - b.x), dy = Math.abs(y - b.y);
-        dx = Math.min(dx, S - dx);
-        dy = Math.min(dy, S - dy);
-        const d = Math.hypot(dx, dy);
-        if (d < b.r) a += (1 - d / b.r) ** 2;
+      for (let bi = 0; bi < blobs.length; bi++) {
+        const b = blobs[bi];
+        let dx = Math.abs(x - b.x);
+        if (dx > S * 0.5) dx = S - dx;
+        if (dx >= b.r) continue;
+        let dy = Math.abs(y - b.y);
+        if (dy > S * 0.5) dy = S - dy;
+        if (dy >= b.r) continue;
+        const d2 = dx * dx + dy * dy;
+        if (d2 < b.r2) {
+          const t = 1 - Math.sqrt(d2) * b.invR;
+          a += t * t;
+        }
       }
       a = Math.min(1, a * 0.75);
       const i = (y * S + x) * 4;
@@ -106,7 +113,8 @@ const RAIN_FRAG = /* glsl */`
   uniform float uAmount;
   varying float vFade;
   void main() {
-    gl_FragColor = vec4(uColor, 0.05 + 0.16 * uAmount * vFade);
+    vec3 tint = mix(uColor, vec3(0.92, 0.84, 0.72), 0.16);
+    gl_FragColor = vec4(tint, 0.06 + 0.18 * uAmount * vFade);
   }
 `;
 

@@ -268,11 +268,12 @@
      * ========================================================== */
 
     var SFX = {
-        /* 手枪：干脆的爆响 + 低频枪口冲击 */
+        /* 手枪：干脆的爆响 + 低频枪口冲击 + 街道楼宇峡谷短回声（GTA IV 街战厚重感） */
         shot: function (t, v) {
-            noise(t, { type: 'bandpass', freq: 2400, freqEnd: 700, q: 0.8, dur: 0.16, gain: 0.55 * v });
+            noise(t, { type: 'bandpass', freq: 2400, freqEnd: 680, q: 0.8, dur: 0.16, gain: 0.56 * v });
             noise(t, { type: 'highpass', freq: 4200, dur: 0.05, gain: 0.30 * v });
-            tone(t, { type: 'square', freq: 190, freqEnd: 55, dur: 0.10, gain: 0.35 * v });
+            tone(t, { type: 'square', freq: 190, freqEnd: 52, dur: 0.11, gain: 0.38 * v });
+            noise(t + 0.095, { type: 'lowpass', freq: 1150, freqEnd: 360, dur: 0.24, gain: 0.16 * v, rate: 0.78 });
         },
 
         /* 冲锋枪：更快、更亮、更噪 */
@@ -384,10 +385,15 @@
             tone(t, { type: 'square', freq: 1200, freqEnd: 780, dur: 0.09, gain: 0.14 * v });
         },
 
-        /* 脚步 */
+        /* 脚步（雨天湿滑路面叠加轻微水花飞溅高频） */
         footstep: function (t, v) {
-            noise(t, { type: 'lowpass', freq: 900, dur: 0.07, gain: 0.17 * v, rate: 0.9 });
-            tone(t, { type: 'sine', freq: 95, freqEnd: 60, dur: 0.05, gain: 0.10 * v });
+            var st = gameState();
+            var wet = st && typeof st.roadWetness === 'number' ? clamp01(st.roadWetness) : 0;
+            noise(t, { type: 'lowpass', freq: 920, dur: 0.07, gain: 0.17 * v, rate: 0.9 });
+            tone(t, { type: 'sine', freq: 92, freqEnd: 56, dur: 0.055, gain: 0.11 * v });
+            if (wet > 0.22) {
+                noise(t + 0.008, { type: 'bandpass', freq: 2900, freqEnd: 1200, q: 1.1, dur: 0.065, gain: 0.14 * wet * v, rate: 1.25 });
+            }
         },
 
         doorOpen: function (t, v) {
@@ -1961,6 +1967,17 @@
         if (bed.rainGain) {
             bed.rainBp.frequency.setTargetAtTime(inCar ? 780 : 2350, t, 0.45);
             bed.rainGain.gain.setTargetAtTime(0.0001 + rainMix * (inCar ? 0.032 : 0.055), t, 0.9);
+        }
+
+        /* GTA IV 通缉追逐压迫低音脉冲（2★+ 且未开电台时触发） */
+        if (stars >= 2 && !radio && G && G.mode === 'play') {
+            amb._pulseT = (amb._pulseT || 0) - dt;
+            if (amb._pulseT <= 0) {
+                amb._pulseT = Math.max(0.42, 0.88 - stars * 0.085);
+                var pGain = Math.min(0.11, 0.045 + (stars - 1) * 0.014);
+                tone(t + 0.01, { type: 'sine', freq: 64, freqEnd: 41, dur: 0.22, gain: pGain, dest: amb.gain });
+                tone(t + 0.14, { type: 'triangle', freq: 52, freqEnd: 38, dur: 0.18, gain: pGain * 0.65, dest: amb.gain });
+            }
         }
 
         /* 偶发街声：8~20 秒一次，夜里/雾天加入两江渡轮汽笛 */

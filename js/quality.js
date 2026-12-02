@@ -56,7 +56,8 @@ export function fxPreset(level) {
   return p.fx || QUALITY_PRESETS.low.fx;
 }
 
-const KEY = 'gta-cq.quality';
+export const QUALITY_KEY = 'gta-cq.quality';
+export const AUTO_QUALITY_KEY = 'gta-cq.auto-quality';
 const ORDER = ['low', 'medium', 'high'];
 
 /**
@@ -87,7 +88,7 @@ export function detectDefaultTier() {
 /** 读上次存下的档位；没有就按硬件猜 */
 export function loadTier() {
   try {
-    const v = localStorage.getItem(KEY);
+    const v = localStorage.getItem(QUALITY_KEY);
     if (v === 'low' || v === 'medium' || v === 'high') return v;
   } catch { /* 无存储权限 */ }
   return detectDefaultTier();
@@ -95,8 +96,8 @@ export function loadTier() {
 
 /** 存档位（存档失败不影响本局） */
 export function saveTier(tier) {
-  if (!QUALITY_PRESETS[tier]) return false;
-  try { localStorage.setItem(KEY, tier); return true; } catch { return false; }
+  if (!Object.hasOwn(QUALITY_PRESETS, tier)) return false;
+  try { localStorage.setItem(QUALITY_KEY, tier); return true; } catch { return false; }
 }
 
 /** 档位上下调节：clamp 在低/高之间 */

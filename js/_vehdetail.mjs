@@ -217,20 +217,33 @@ for (const kind of KINDS) {
   });
 }
 
-const repainted = veh.createVehicle('sedan', 0, 0);
-repainted.parked = true;
+const { SPRAY_SHOPS, updatePaint } = await import('./paint.js');
+const shop = SPRAY_SHOPS[0];
+const repainted = veh.createVehicle('sedan', shop.x, shop.z, 0, { driver: 'player', hp: 40, headlights: true });
 repainted.doorSide = -1;
 repainted.doorOpen = 0.75;
-veh.updateVehicle(repainted, 1 / 60);
-const old = repainted.mesh;
-if (old.userData.vparts.doors[1].rotation.y <= 0) fail('停放车辆应动画打开车门');
-old.removeFromParent();
-repainted.mesh = null;
-repainted.color = 0xb4212c;
-const fresh = veh.vehicleMesh(repainted);
+repainted.headlightFault = true;
+repainted._dmgTilt = 0.024;
+G.player = { x: shop.x, z: shop.z, inVehicle: repainted };
+G.vehicles = [repainted];
+G.money = 200;
+G.time = 0.06;
+const idleControls = { controls: {} };
+veh.updateVehicle(repainted, 1 / 60, idleControls);
+const old = repainted.mesh, oldColor = repainted.color;
+if (old.userData.vparts.lampState !== 0 || Math.abs(old.rotation.x) < 0.02) fail('碰撞后应能重现闪灯和车身倾斜');
+updatePaint(2.1);
+const fresh = repainted.mesh;
+if (fresh === old || G.money !== 100 || repainted.hp !== repainted.maxHp || repainted.color === oldColor) {
+  fail('车辆停进喷漆店后应收费、换色并修满耐久');
+}
 if (fresh.userData.vparts.doors[1].rotation.y !== old.userData.vparts.doors[1].rotation.y ||
     !fresh.userData.vparts.doors[1].visible) fail('换漆重建网格后应保留门的位置和可见度');
-disposeVehicleModel(old);
+veh.updateVehicle(repainted, 1 / 60, idleControls);
+if (fresh.userData.vparts.lampState !== 1 || Math.abs(fresh.rotation.x) > 0.001) {
+  fail('喷漆修理后车灯应稳定点亮，车身应恢复正常姿态');
+}
+veh.removeVehicle(repainted);
 
 const ms = Date.now() - t0;
 console.log('kind        body  lights  wheel  wheel#  track  bodyHalf  decals   wR   ratio');

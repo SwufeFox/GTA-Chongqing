@@ -10,11 +10,12 @@
    ============================================================ */
 
 import * as THREE from '../vendor/three.module.js';
-import { G, terrainHeightAt } from './state.js';
+import { G, terrainHeightAt, worldToCell } from './state.js';
 import { cellToWorld, LANDMARKS } from './mapdata.js';
 import { clearWanted } from './wanted.js';
 import { clearPursuit } from './police.js';
 import { vehicleMesh } from './vehicles.js';
+import { disposeVehicleModel } from './render/vehicle-model.js';
 import { showHint } from './street.js';
 
 /* ---------------- 参数 ---------------- */
@@ -37,20 +38,15 @@ const HALF_W = WIDTH / 2;
 
 /* ---------------- 门店位置（确定性） ---------------- */
 
-/**
- * 三家店都挑在「地标保留区 / 绿地」的临路格上：
- *   · 洪崖洞（58,63）朝南面路  —— 离出生点 150 米，开局就能摸到
- *   · 磁器口（47,50）朝东面路  —— 老城西侧
- *   · 江北（84,37）朝东面路    —— 索道站旁边
- * 这些格 city.js 不建楼、props.js 也不放杂物，车位是干净的平地。
- */
+// Each bay is placed beside a mapped road. Hongyadong's entrance faces west,
+// keeping its footprint and approach clear of the building beside the safehouse.
 const anchorCell = (id) => {
   const landmark = LANDMARKS.find((l) => l.id === id);
   if (!landmark) throw new Error(`Unknown landmark ${id}`);
   return { cx: landmark.cx, cy: landmark.cy };
 };
 const SITES = [
-  { id: 'hongyadong', name: '洪崖洞喷漆', ...anchorCell('safehouse'), dx: 0, dz: 1 },
+  { id: 'hongyadong', name: '洪崖洞喷漆', ...anchorCell('safehouse'), dx: -1, dz: 0, offsetX: 27, offsetZ: 15.5 },
   { id: 'ciqikou',    name: '沙坪坝喷漆', ...anchorCell('radio'),     dx: 1, dz: 0 },
   { id: 'jiangbei',   name: '江北喷漆',   ...anchorCell('depot'),     dx: 1, dz: 0 },
 ];
@@ -61,10 +57,11 @@ const SITES = [
  */
 export const SPRAY_SHOPS = SITES.map((s) => {
   const w = cellToWorld(s.cx, s.cy);
-  const x = w.x + s.dx * (HALF_D + 4.0);
-  const z = w.z + s.dz * (HALF_D + 4.0);
+  const x = w.x + (s.offsetX ?? s.dx * (HALF_D + 4));
+  const z = w.z + (s.offsetZ ?? s.dz * (HALF_D + 4));
+  const { cx, cy } = worldToCell(x, z);
   return {
-    id: s.id, name: s.name, cx: s.cx, cy: s.cy,
+    id: s.id, name: s.name, cx, cy,
     x, z,
     dx: s.dx, dz: s.dz,
     angle: Math.atan2(-s.dz, s.dx),
@@ -313,45 +310,15 @@ export function initPaint(scene) {
 
 /* ---------------- 喷漆 ---------------- */
 
-/**
- * 重建车辆网格（换色）。
- * 车漆是烘进顶点色的，改 v.color 只能重新放样。
- *
- * 释放策略：先建新网格，再按「新网格用到的材质 / 贴图」求差集。
- * 这样不必知道 vehicles.js 里哪些是模块级共享材质（车漆 vcMat、轮毂
- * wheelMat、头灯光斑 poolTex），只释放这辆车独有、且新网格不再用的
- * 那一批（玻璃、车灯、车牌贴图、警灯贴纸）—— 场上只剩一辆车时也安全。
- */
+/** 车漆烘在顶点里，换色时复用车辆的模型创建和资源释放流程。 */
 function rebuildVehicleMesh(v) {
   const old = v.mesh;
-  if (old && old.parent) old.parent.remove(old);
   v.mesh = null;
-  const fresh = vehicleMesh(v);      // 用新的 v.color 重新放样，并摆回位姿
-
-  if (!old) return;
-
-  const keepMats = new Set();
-  const keepMaps = new Set();
-  fresh.traverse((n) => {
-    if (!n.isMesh) return;
-    const ms = Array.isArray(n.material) ? n.material : [n.material];
-    for (const m of ms) {
-      if (!m) continue;
-      keepMats.add(m);
-      if (m.map) keepMaps.add(m.map);
-    }
-  });
-
-  old.traverse((n) => {
-    if (!n.isMesh) return;
-    if (n.geometry) n.geometry.dispose();
-    const ms = Array.isArray(n.material) ? n.material : [n.material];
-    for (const m of ms) {
-      if (!m || keepMats.has(m)) continue;
-      if (m.map && !keepMaps.has(m.map)) m.map.dispose();
-      m.dispose();
-    }
-  });
+  vehicleMesh(v);
+  if (old) {
+    old.removeFromParent();
+    disposeVehicleModel(old);
+  }
 }
 
 /** 换一个和现在不同的车漆，然后重建网格 */
@@ -402,11 +369,15 @@ function respray(shop, v) {
     v.sirenOn = false;
   }
 
-  repaint(v);
   v.hp = v.maxHp;
   v.onFire = false;
   v.fireFuse = undefined;
   v.fireWarned = false;
+  v.headlightFault = false;
+  v._dmgTilt = 0;
+  v.modelMotion.impactTime = 0;
+  v.modelMotion.impactShake = 0;
+  repaint(v);
   clearWanted();
   clearPursuit();          // 追捕车当场撤掉，否则一出门又被咬住
 

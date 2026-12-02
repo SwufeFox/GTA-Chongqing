@@ -41,11 +41,14 @@ const ROAD_LIFT = ASPHALT_LIFT;
 const WALK_LIFT_LOCAL = WALK_LIFT;
 const SIDEWALK_WIDTH = 3.2;
 const STREAM_BUDGET_MS = 3;
-const CAMERA_TERRAIN_MARGIN = 24;
+const TERRAIN_LOOKAHEAD = 90;
 const ATTRIBUTE_BATCH = 12_288;
 const TERRAIN_STEP = CELL / TERRAIN_SUBDIV;
 const DISTANT_TERRAIN_STEP = CELL * 5;
-const DISTANT_CHUNK_RADIUS = 8; // Beyond the play camera's 6 km far plane plus a chunk margin.
+const DISTANT_CHUNK_RADIUS = 8; // Beyond the 6 km camera far plane plus a chunk margin.
+const DETAIL_SECTOR_SIZE = CHUNK_SIZE / 6;
+const DETAIL_SECTOR_COLS = Math.ceil(WORLD_W / DETAIL_SECTOR_SIZE);
+const DETAIL_VIEW_DISTANCE = 330;
 
 /** 会铺人行道的车行道等级 */
 const MOTOR_WITH_WALK = new Set([
@@ -123,12 +126,12 @@ class GeoBuilder {
   constructor(textured = true, surface = null, precisePositions = false) {
     // Roof winding and distant terrain seams read source positions before upload.
     this.pos = precisePositions ? new Float64Array(0) : new Float32Array(0);
-    this.nor = new Float32Array(0);
+    this.nor = new Int16Array(0);
     this.uv = textured ? new Float32Array(0) : null;
     this.surface = surface === 'ground' ? new Uint8Array(0) : null;
     this.paint = surface === 'road' ? new Uint16Array(0) : null;
     this.facade = surface === 'building' ? new Uint8Array(0) : null;
-    this.col = new Float32Array(0);
+    this.col = new Uint16Array(0);
     this.idx = new Uint16Array(0);
     this.indexCount = 0;
     this.count = 0;
@@ -156,12 +159,13 @@ class GeoBuilder {
     this.pos[i] = x;
     this.pos[i + 1] = y;
     this.pos[i + 2] = z;
-    this.nor[i] = nx;
-    this.nor[i + 1] = ny;
-    this.nor[i + 2] = nz;
-    this.col[i] = color[0];
-    this.col[i + 1] = color[1];
-    this.col[i + 2] = color[2];
+    // Unit normals and linear palette colors fit in normalized 16-bit attributes.
+    this.nor[i] = nx * 32767;
+    this.nor[i + 1] = ny * 32767;
+    this.nor[i + 2] = nz * 32767;
+    this.col[i] = color[0] * 65535;
+    this.col[i + 1] = color[1] * 65535;
+    this.col[i + 2] = color[2] * 65535;
     if (this.uv) {
       const j = this.count * 2;
       this.uv[j] = u;
@@ -222,9 +226,9 @@ class GeoBuilder {
       if (last < positions.length) yield;
     }
     geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    geo.setAttribute('normal', new THREE.BufferAttribute(this.nor.subarray(0, this.count * 3), 3));
+    geo.setAttribute('normal', new THREE.BufferAttribute(this.nor.subarray(0, this.count * 3), 3, true));
     if (this.uv) geo.setAttribute('uv', new THREE.BufferAttribute(this.uv.subarray(0, this.count * 2), 2));
-    geo.setAttribute('color', new THREE.BufferAttribute(this.col.subarray(0, this.count * 3), 3));
+    geo.setAttribute('color', new THREE.BufferAttribute(this.col.subarray(0, this.count * 3), 3, true));
     if (this.surface) {
       geo.setAttribute('terrainSurface', new THREE.BufferAttribute(this.surface.subarray(0, this.count * 4), 4, true));
     }
@@ -654,6 +658,7 @@ export function buildRealCity(scene, map, opts = {}) {
       }
     }
   }
+  for (const buildings of buildingsByChunk.values()) buildings.sort((a, b) => a.sector - b.sector);
 
   const roadsByChunk = new Map();
   function indexRoad(road, a, b, along, embankment, stair) {
@@ -1386,47 +1391,84 @@ export function buildRealCity(scene, map, opts = {}) {
 
   function buildDistantTerrain() {
     const builder = new GeoBuilder(true, 'ground', true);
-    const offsets = new Uint32Array(CHUNK_COLS * CHUNK_ROWS + 1);
+    const tiles = new Array(CHUNK_COLS * CHUNK_ROWS);
     for (let cy = 0; cy < CHUNK_ROWS; cy++) {
       for (let cx = 0; cx < CHUNK_COLS; cx++) {
         const cx0 = cx * CHUNK_CELLS, cy0 = cy * CHUNK_CELLS;
         const cx1 = Math.min(MAP_W, cx0 + CHUNK_CELLS) - 1;
         const cy1 = Math.min(MAP_H, cy0 + CHUNK_CELLS) - 1;
-        const key = chunkIndex(cx, cy);
+        const key = chunkIndex(cx, cy), start = builder.indexCount;
+        const firstVertex = builder.count;
         const step = shoreCellsByChunk.has(key) ? DISTANT_TERRAIN_STEP / 2 : DISTANT_TERRAIN_STEP;
-        const terrain = addTerrainChunk(builder, cx0, cy0, cx1, cy1, step);
-        while (!terrain.next().done) { /* The coarse terrain is ready at the first frame. */ }
-        offsets[key + 1] = builder.indexCount;
+        const samples = addTerrainChunk(builder, cx0, cy0, cx1, cy1, step);
+        while (!samples.next().done) { /* The coarse terrain is ready at the first frame. */ }
+        let minY = Infinity, maxY = -Infinity;
+        for (let i = firstVertex * 3 + 1; i < builder.count * 3; i += 3) {
+          minY = Math.min(minY, builder.pos[i]);
+          maxY = Math.max(maxY, builder.pos[i]);
+        }
+        const box = new THREE.Box3(
+          new THREE.Vector3(WORLD_MIN_X + cx0 * CELL, minY, WORLD_MIN_Z + cy0 * CELL),
+          new THREE.Vector3(WORLD_MIN_X + (cx1 + 1) * CELL, maxY, WORLD_MIN_Z + (cy1 + 1) * CELL),
+        ).expandByScalar(0.02);
+        tiles[key] = { start, end: builder.indexCount, box, covered: false };
       }
     }
-    const mesh = new THREE.Mesh(builder.build(), matGround);
+    const geometry = builder.build();
+    const mesh = new THREE.Mesh(geometry, [matGround]);
     mesh.name = 'DistantTerrain';
     mesh.matrixAutoUpdate = false;
-    const index = mesh.geometry.index;
-    index.setUsage(THREE.DynamicDrawUsage);
     group.add(mesh);
-    const allIndices = index.array.slice();
-    const tiles = Array.from({ length: offsets.length - 1 }, (_, i) => allIndices.subarray(offsets[i], offsets[i + 1]));
-    return { mesh, index, tiles, key: -1, dirty: true };
+
+    const frustum = new THREE.Frustum();
+    const projection = new THREE.Matrix4(), view = new THREE.Matrix4(), clip = new THREE.Matrix4();
+    let hasView = false;
+    mesh.onBeforeRender = (_renderer, _scene, camera, _geometry, _material, span) => {
+      if (!hasView || !projection.equals(camera.projectionMatrix) || !view.equals(camera.matrixWorldInverse)) {
+        projection.copy(camera.projectionMatrix);
+        view.copy(camera.matrixWorldInverse);
+        frustum.setFromProjectionMatrix(clip.multiplyMatrices(projection, view));
+        hasView = true;
+      }
+      let first = span.first, last = span.last;
+      while (first <= last && !frustum.intersectsBox(tiles[first].box)) first++;
+      while (last > first && !frustum.intersectsBox(tiles[last].box)) last--;
+      if (first > last) geometry.setDrawRange(span.start, 0);
+      else geometry.setDrawRange(tiles[first].start, tiles[last].end - tiles[first].start);
+    };
+    mesh.onAfterRender = () => geometry.setDrawRange(0, Infinity);
+    return { geometry, tiles, key: -1, dirty: true };
+  }
+
+  function setTerrainCovered(key, covered) {
+    const tile = distantTerrain.tiles[key];
+    if (tile.covered === covered) return;
+    tile.covered = covered;
+    distantTerrain.dirty = true;
   }
 
   function refreshDistantTerrain() {
-    const { mesh, index, tiles, key, dirty } = distantTerrain;
+    const { geometry, tiles, key, dirty } = distantTerrain;
     if (!dirty && key === lastChunk) return;
     const cx = lastChunk % CHUNK_COLS, cy = Math.floor(lastChunk / CHUNK_COLS);
-    let count = 0;
+    const x0 = Math.max(0, cx - DISTANT_CHUNK_RADIUS), x1 = Math.min(CHUNK_COLS - 1, cx + DISTANT_CHUNK_RADIUS);
+    let spans = 0;
+    // The index buffer stays immutable. Each row draws only uncovered spans in view.
     for (let z = Math.max(0, cy - DISTANT_CHUNK_RADIUS); z <= Math.min(CHUNK_ROWS - 1, cy + DISTANT_CHUNK_RADIUS); z++) {
-      for (let x = Math.max(0, cx - DISTANT_CHUNK_RADIUS); x <= Math.min(CHUNK_COLS - 1, cx + DISTANT_CHUNK_RADIUS); x++) {
-        const tile = z * CHUNK_COLS + x;
-        if (chunkGroups.get(tile)?.meshes.ground) continue;
-        index.array.set(tiles[tile], count);
-        count += tiles[tile].length;
+      const end = z * CHUNK_COLS + x1;
+      for (let tile = z * CHUNK_COLS + x0; tile <= end;) {
+        if (tiles[tile].covered) { tile++; continue; }
+        const first = tile++;
+        while (tile <= end && !tiles[tile].covered) tile++;
+        const span = geometry.groups[spans] ??= { materialIndex: 0 };
+        span.first = first;
+        span.last = tile - 1;
+        span.start = tiles[first].start;
+        span.count = tiles[span.last].end - span.start;
+        spans++;
       }
     }
-    mesh.geometry.setDrawRange(0, count);
-    index.clearUpdateRanges();
-    index.addUpdateRange(0, count);
-    index.needsUpdate = true;
+    geometry.groups.length = spans;
     distantTerrain.key = lastChunk;
     distantTerrain.dirty = false;
   }
@@ -2052,8 +2094,10 @@ export function buildRealCity(scene, map, opts = {}) {
     for (const ch of String(building.id)) hash = Math.imul(hash ^ ch.charCodeAt(0), 16777619) >>> 0;
     const style = buildingStyle(building, height, hash);
     buildRejects.ok++;
+    const sector = Math.floor((z - WORLD_MIN_Z) / DETAIL_SECTOR_SIZE) * DETAIL_SECTOR_COLS
+      + Math.floor((x - WORLD_MIN_X) / DETAIL_SECTOR_SIZE);
     return { building, ring, holes, rings, bounds, x, z, base, height, roofY, eaveY, roof, wallBottom,
-      levels, floorHeight, hash, style, concave, landmark, passage, overhead: wallBottom > high + 5 };
+      levels, floorHeight, hash, style, concave, landmark, passage, sector, overhead: wallBottom > high + 5 };
   }
 
   function addBuildingCollider(x0, z0, x1, z1, baseY, h) {
@@ -2597,16 +2641,15 @@ export function buildRealCity(scene, map, opts = {}) {
     delete chunk.meshes[name];
   }
 
-  function installChunkMesh(chunk, name, geo, indexBounds) {
-    if (!geo) return;
-    if (name === 'ground' && !chunk.meshes.ground) distantTerrain.dirty = true;
+  function installChunkMesh(chunk, name, geo, indexBounds, viewDistance) {
+    if (name === 'ground') setTerrainCovered(chunkIndex(chunk.cx, chunk.cy), true);
     removeChunkMesh(chunk, name);
     const mesh = new THREE.Mesh(geo, chunkMaterials[name]);
     mesh.name = `${name === 'building' ? 'Buildings' : name}#${chunk.cx},${chunk.cy}`;
     mesh.matrixAutoUpdate = false;
     mesh.castShadow = quality !== 'low' && castsChunkShadow(name);
     mesh.receiveShadow = true;
-    if (indexBounds) cullChunkMesh(mesh, indexBounds);
+    if (indexBounds) cullChunkMesh(mesh, indexBounds, viewDistance);
     chunk.meshes[name] = mesh;
     chunk.group.add(mesh);
     const site = sitesByChunk.get(chunkIndex(chunk.cx, chunk.cy));
@@ -2616,7 +2659,11 @@ export function buildRealCity(scene, map, opts = {}) {
 
   function* buildChunkMesh(chunk, name, builder) {
     const geometry = yield* builder.buildSteps();
-    if (geometry) installChunkMesh(chunk, name, geometry, yield* buildIndexBounds(geometry));
+    if (!geometry) return false;
+    const viewDistance = name === 'details' ? DETAIL_VIEW_DISTANCE : 0;
+    const bounds = yield* buildIndexBounds(geometry, viewDistance > 0);
+    installChunkMesh(chunk, name, geometry, bounds, viewDistance);
+    return true;
   }
 
   function castsChunkShadow(name) {
@@ -2629,25 +2676,32 @@ export function buildRealCity(scene, map, opts = {}) {
       && shadowFocus.z > z - 100 && shadowFocus.z < z + CHUNK_SIZE + 100;
   }
 
-  function ensureTerrain(key) {
+  function* prepareGround(chunk) {
+    if (!chunk.groundBuilder) {
+      chunk.groundBuilder = new GeoBuilder(true, 'ground');
+      chunk.groundSteps = addTerrainChunk(chunk.groundBuilder, chunk.cx0, chunk.cy0, chunk.cx1, chunk.cy1);
+    }
+    while (chunk.groundSteps) {
+      if (chunk.groundSteps.next().done) chunk.groundSteps = null;
+      else yield;
+    }
+    return chunk.groundBuilder;
+  }
+
+  function* showTerrain(key) {
     const chunk = getOrCreateChunk(key);
-    if (chunk.meshes.ground) return;
-    const builder = new GeoBuilder(true, 'ground');
-    const terrain = addTerrainChunk(builder, chunk.cx0, chunk.cy0, chunk.cx1, chunk.cy1);
-    while (!terrain.next().done) { /* 地形必须在镜头到达前可用。 */ }
-    chunk.groundBuilder = builder;
-    installChunkMesh(chunk, 'ground', builder.build());
+    const builder = yield* prepareGround(chunk);
+    yield* buildChunkMesh(chunk, 'ground', builder);
+    chunk.terrainReady = true;
   }
 
   function* buildChunk(key) {
     const chunk = getOrCreateChunk(key);
     const { cx0, cy0, cx1, cy1 } = chunk;
     const builders = {
-      ground: chunk.groundBuilder || new GeoBuilder(true, 'ground'),
+      ground: yield* prepareGround(chunk),
       road: new GeoBuilder(true, 'road'), building: new GeoBuilder(true, 'building', true), prop: new GeoBuilder(false),
     };
-    chunk.groundBuilder = null;
-    if (builders.ground.empty) yield* addTerrainChunk(builders.ground, cx0, cy0, cx1, cy1);
     const site = sitesByChunk.get(key);
     if (site) buildSite(site, builders);
     yield;
@@ -2766,10 +2820,14 @@ export function buildRealCity(scene, map, opts = {}) {
       }
     }
     for (const name of Object.keys(builders)) {
-      yield* buildChunkMesh(chunk, name, builders[name]);
+      const installed = yield* buildChunkMesh(chunk, name, builders[name]);
       builders[name] = null;
+      if (name === 'ground') {
+        chunk.groundBuilder = null;
+        chunk.terrainReady = true;
+      }
       if (name === 'prop') chunk.lamps = lamps;
-      yield;
+      yield installed;
     }
     vegetation.setChunk(key, trees);
     chunk.ready = true;
@@ -2815,7 +2873,7 @@ export function buildRealCity(scene, map, opts = {}) {
   function disposeChunk(key) {
     const chunk = chunkGroups.get(key);
     vegetation.removeChunk(key);
-    if (chunk.meshes.ground && !disposed) distantTerrain.dirty = true;
+    if (chunk.meshes.ground && !disposed) setTerrainCovered(key, false);
     for (const name of Object.keys(chunk.meshes)) removeChunkMesh(chunk, name);
     group.remove(chunk.group);
     chunkGroups.delete(key);
@@ -2826,19 +2884,30 @@ export function buildRealCity(scene, map, opts = {}) {
   const trackedPlayer = opts.playerPos || opts.player;
   const playerPos = { ...START_WORLD };
   let lastChunk = -1;
+  let lastNearStart = -1, lastNearEnd = -1;
   let disposed = false;
   let queue = [];
+  const evictions = new Set();
 
   function readPlayerPosition() {
     if (!Number.isFinite(trackedPlayer?.x) || !Number.isFinite(trackedPlayer?.z)) return;
     playerPos.x = trackedPlayer.x;
     playerPos.z = trackedPlayer.z;
   }
+  function evictChunk(key) {
+    evictions.delete(key);
+    disposeChunk(key);
+  }
 
   function refreshChunks(force = false, bootstrap = false) {
     const { cx, cy } = chunkOfWorld(playerPos.x, playerPos.z);
     const key = chunkIndex(cx, cy);
-    if (!force && key === lastChunk) return;
+    const first = chunkOfWorld(playerPos.x - TERRAIN_LOOKAHEAD, playerPos.z - TERRAIN_LOOKAHEAD);
+    const last = chunkOfWorld(playerPos.x + TERRAIN_LOOKAHEAD, playerPos.z + TERRAIN_LOOKAHEAD);
+    const nearStart = chunkIndex(first.cx, first.cy), nearEnd = chunkIndex(last.cx, last.cy);
+    if (!force && key === lastChunk && nearStart === lastNearStart && nearEnd === lastNearEnd) return;
+    lastNearStart = nearStart;
+    lastNearEnd = nearEnd;
     lastChunk = key;
     const radius = quality === 'low' ? 2 : quality === 'medium' ? 3 : 4;
     const wanted = new Map();
@@ -2856,8 +2925,12 @@ export function buildRealCity(scene, map, opts = {}) {
     }
     for (const [k, chunk] of chunkGroups) {
       const target = wanted.get(k);
-      if (!target) disposeChunk(k);
-      else if (!target.detailed && chunk.detailed) {
+      if (!target) {
+        evictions.add(k);
+        continue;
+      }
+      evictions.delete(k);
+      if (!target.detailed && chunk.detailed) {
         if (chunk.meshes.details && nearShadow(chunk)) sun.shadow.needsUpdate = true;
         removeChunkMesh(chunk, 'details');
         chunk.detailed = false;
@@ -2865,57 +2938,71 @@ export function buildRealCity(scene, map, opts = {}) {
     }
     const pending = new Map(queue.map((job) => [job.id, job]));
     queue = [];
+    function enqueue(k, type, offset) {
+      const id = k * 3 + offset;
+      queue.push(pending.get(id) || { id, key: k, type });
+    }
+    if (deferChunks) {
+      // Prepare upcoming ground ahead of shell/detail work while the coarse mesh covers the gap.
+      for (let y = first.cy; y <= last.cy; y++) {
+        for (let x = first.cx; x <= last.cx; x++) {
+          const k = chunkIndex(x, y);
+          if (!(bootstrap && k === key) && !chunkGroups.get(k)?.terrainReady) enqueue(k, 'terrain', 0);
+        }
+      }
+    }
     const ordered = [...wanted.values()].sort((a, b) => a.distance - b.distance);
     for (const target of ordered) {
       const k = target.key, chunk = chunkGroups.get(k);
-      const shellId = k * 2;
-      if (!chunk?.ready) queue.push(pending.get(shellId) || { id: shellId, key: k, detail: false });
-      if (target.detailed && !chunk?.detailed) {
-        const detailId = shellId + 1;
-        queue.push(pending.get(detailId) || { id: detailId, key: k, detail: true });
-      }
+      if (!chunk?.ready) enqueue(k, 'shell', 1);
+      if (target.detailed && !chunk?.detailed) enqueue(k, 'detail', 2);
     }
-    if (deferChunks) {
-      // 首帧先建完整的出生街区，其余街区进入逐帧构建队列。
-      if (bootstrap) {
-        while (queue[0]?.key === key && !queue[0].detail) advanceChunkJob();
-      }
-      const first = chunkOfWorld(playerPos.x - CAMERA_TERRAIN_MARGIN, playerPos.z - CAMERA_TERRAIN_MARGIN);
-      const last = chunkOfWorld(playerPos.x + CAMERA_TERRAIN_MARGIN, playerPos.z + CAMERA_TERRAIN_MARGIN);
-      for (let y = first.cy; y <= last.cy; y++) {
-        for (let x = first.cx; x <= last.cx; x++) ensureTerrain(chunkIndex(x, y));
-      }
-    } else {
+    if (!deferChunks) {
+      for (const k of evictions) evictChunk(k);
       while (queue.length) advanceChunkJob();
+    } else if (bootstrap) {
+      while (queue[0]?.type === 'terrain') advanceChunkJob();
+      while (queue[0]?.key === key && queue[0].type === 'shell') advanceChunkJob();
     }
-    if (bootstrap || !deferChunks) syncVegetation();
-    refreshDistantTerrain();
+    if (bootstrap || !deferChunks) {
+      syncVegetation();
+      refreshDistantTerrain();
+    }
   }
 
   function advanceChunkJob() {
     const job = queue[0];
-    job.iterator ||= job.detail ? buildDetailChunk(job.key) : buildChunk(job.key);
-    if (!job.iterator.next().done) return false;
-    queue.shift();
-    return true;
+    if (!job.iterator) {
+      switch (job.type) {
+        case 'terrain': job.iterator = showTerrain(job.key); break;
+        case 'shell': job.iterator = buildChunk(job.key); break;
+        case 'detail': job.iterator = buildDetailChunk(job.key); break;
+      }
+    }
+    const { done, value } = job.iterator.next();
+    if (done) queue.shift();
+    return done || value === true;
   }
 
-  function syncVegetation(camera) {
-    if (vegetation.sync(playerPos.x, playerPos.z, quality, camera) && quality !== 'low') sun.shadow.needsUpdate = true;
+  function syncVegetation(camera, deadline) {
+    if (vegetation.sync(playerPos.x, playerPos.z, quality, camera, deadline) && quality !== 'low') sun.shadow.needsUpdate = true;
   }
 
   function streamFrame(camera) {
     if (!deferChunks || disposed) return;
+    const deadline = performance.now() + STREAM_BUDGET_MS;
     readPlayerPosition();
     refreshChunks();
-    if (queue.length) {
-      const deadline = performance.now() + STREAM_BUDGET_MS;
-      // Stop after one finished job, or as soon as the time slice ends between batches.
-      for (let step = 0; step < 24; step++) {
-        if (advanceChunkJob() || performance.now() >= deadline) break;
-      }
+    const terrainFirst = queue[0]?.type === 'terrain';
+    if (!terrainFirst) {
+      syncVegetation(camera, deadline);
+      if (evictions.size && performance.now() < deadline) evictChunk(evictions.values().next().value);
     }
-    syncVegetation(camera);
+    // Yield after revealing a mesh so the next render can upload it on its own.
+    for (let step = 0; queue.length && step < 24 && performance.now() < deadline; step++) {
+      if (advanceChunkJob()) break;
+    }
+    if (terrainFirst) syncVegetation(camera, deadline);
     refreshDistantTerrain();
   }
 
@@ -3052,6 +3139,11 @@ export function buildRealCity(scene, map, opts = {}) {
     readPlayerPosition();
     updateShadows(playerPos.x, playerPos.z);
     if (!deferChunks || dt === 0) refreshChunks();
+    if (deferChunks && dt === 0) {
+      for (const key of evictions) evictChunk(key);
+      while (queue[0]?.type === 'terrain') advanceChunkJob();
+      refreshDistantTerrain();
+    }
     sky.position.set(playerPos.x, 0, playerPos.z);
     if (Math.abs(timeOfDay - curTime) > 0.01 || blackout > 0.001) applyDaylight(timeOfDay);
   }
@@ -3059,7 +3151,7 @@ export function buildRealCity(scene, map, opts = {}) {
   function setQuality(q) {
     if (disposed || quality === q) return;
     if ((quality === 'low') !== (q === 'low')) {
-      queue = queue.filter((job) => !job.detail);
+      queue = queue.filter((job) => job.type !== 'detail');
       for (const chunk of chunkGroups.values()) {
         removeChunkMesh(chunk, 'details');
         chunk.detailed = false;

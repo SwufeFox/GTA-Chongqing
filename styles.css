@@ -388,6 +388,8 @@ kbd{
   font-family:var(--display);font-size:13px;color:var(--cyan);
   font-variant-numeric:tabular-nums;
 }
+#set-scale{flex:1;white-space:nowrap}
+#set-auto-quality:focus-visible + i{outline:2px solid var(--cyan);outline-offset:3px}
 .switch{position:relative;display:inline-block;pointer-events:auto;cursor:pointer}
 .switch input{position:absolute;opacity:0;width:0;height:0}
 .switch i{

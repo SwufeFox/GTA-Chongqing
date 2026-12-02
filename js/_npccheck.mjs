@@ -144,17 +144,12 @@ if (spawned < 40 || guardSpawned < 4) {
 /* ---------- 模型自检：包围盒 / NaN / 三角形预算 ----------
    行人是「每人一份」的合并几何：body + 2 arm + 2 leg（+ 守卫的枪）。
    这里在进入模拟之前量一遍，保证外观迭代没有偷偷长胖、没有错位的顶点。 */
-const meshTris = (mesh) => {
-  const g = mesh.geometry;
-  const posCount = g.attributes.position.count;
-  const byIndex = g.index ? g.index.count / 3 : posCount / 3;
-  /* 合并后的几何必须是非索引的：两种算法结果一致，也说明顶点数对得上 */
-  return { tris: byIndex, vtxMatch: Math.abs(byIndex - posCount / 3) < 1e-6 };
-};
-const hasNaN = (geo) => {
-  const a = geo.attributes.position.array;
-  for (let i = 0; i < a.length; i++) if (!Number.isFinite(a[i])) return true;
-  return false;
+const meshTris = (mesh) => (mesh.geometry.index?.count ?? mesh.geometry.attributes.position.count) / 3;
+const invalidGeometry = (geo) => {
+  const position = geo.attributes.position;
+  if (position.array.some((coordinate) => !Number.isFinite(coordinate))) return true;
+  const index = geo.index?.array;
+  return index ? index.length % 3 !== 0 || index.some((i) => i >= position.count) : position.count % 3 !== 0;
 };
 
 let maxPedTris = 0, minPedH = 9, maxPedH = 0, badPed = 0;
@@ -168,9 +163,8 @@ for (const n of G.npcs) {
   n.mesh.traverse((o) => {
     if (!o.isMesh) return;
     meshes++;
-    const m = meshTris(o);
-    tris += m.tris;
-    if (!m.vtxMatch || hasNaN(o.geometry)) pedNaN++;
+    tris += meshTris(o);
+    if (invalidGeometry(o.geometry)) pedNaN++;
   });
   maxPedMeshes = Math.max(maxPedMeshes, meshes);
   pedBox.setFromObject(n.mesh);
@@ -205,15 +199,15 @@ if (!shortRun) {
   const pl = createPlayer();
   pl.obj.updateMatrixWorld(true);
   let plMeshes = 0, plTris = 0;
-  pl.obj.traverse((o) => { if (o.isMesh) { plMeshes++; plTris += meshTris(o).tris; } });
+  pl.obj.traverse((o) => { if (o.isMesh) { plMeshes++; plTris += meshTris(o); } });
   const gunRoot = pl.arms[1].userData.elbow.children.find((o) => o.type === 'Group');
   let gunTris = 0;
-  if (gunRoot) gunRoot.traverse((o) => { if (o.isMesh) gunTris += meshTris(o).tris; });
+  if (gunRoot) gunRoot.traverse((o) => { if (o.isMesh) gunTris += meshTris(o); });
   const plBodyTris = plTris - gunTris;
   const plBox3 = new THREE.Box3().setFromObject(pl.obj);
   const plH = plBox3.max.y - plBox3.min.y;
   let plNaN = false;
-  pl.obj.traverse((o) => { if (o.isMesh && hasNaN(o.geometry)) plNaN = true; });
+  pl.obj.traverse((o) => { if (o.isMesh && invalidGeometry(o.geometry)) plNaN = true; });
   const playerMeshOk = plMeshes === 89 && !plNaN && plH >= 1.7 && plH <= 1.9 &&
     plBodyTris <= Math.round(PLAYER_BODY_TRIS_BEFORE * 1.35);
   console.log(`  info playerMesh: ${plMeshes} 网格 / 躯体 ${plBodyTris} 三角形（旧 ${PLAYER_BODY_TRIS_BEFORE}）/ h=${plH.toFixed(3)}`);

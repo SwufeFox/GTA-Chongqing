@@ -397,55 +397,57 @@ function panicFromExplosions() {
 
 /* ---------------- 模型 ---------------- */
 
+const unitBox = new THREE.BoxGeometry();
+const partTransform = new THREE.Matrix4(), partNormal = new THREE.Matrix3();
+const partOffset = new THREE.Vector3(), partScale = new THREE.Vector3();
+const partRotation = new THREE.Quaternion(), partEuler = new THREE.Euler();
+const partVertex = new THREE.Vector3(), partColor = new THREE.Color();
+
 /**
  * 把任意几何体 / 长方体列表合并成单份带顶点色的 BufferGeometry。
  * 支持 { geo, x, y, z, rx, ry, rz, sx, sy, sz, color } 与 { w, h, d, ... }。
  */
 function mergeColoredGeos(parts) {
-  const geos = [];
-  for (const p of parts) {
-    const raw = p.geo || new THREE.BoxGeometry(p.w, p.h, p.d);
-    if (p.x || p.y || p.z || p.rx || p.ry || p.rz || p.sx || p.sy || p.sz) {
-      raw.applyMatrix4(new THREE.Matrix4().compose(
-        new THREE.Vector3(p.x || 0, p.y || 0, p.z || 0),
-        new THREE.Quaternion().setFromEuler(new THREE.Euler(p.rx || 0, p.ry || 0, p.rz || 0)),
-        new THREE.Vector3(p.sx ?? 1, p.sy ?? 1, p.sz ?? 1)
-      ));
-    }
-    const flat = raw.index ? raw.toNonIndexed() : raw;
-    if (flat !== raw) raw.dispose();
-    const col = new THREE.Color(p.color ?? 0xffffff);
-    const n = flat.attributes.position.count;
-    const arr = new Float32Array(n * 3);
-    for (let i = 0; i < n; i++) {
-      arr[i * 3] = col.r; arr[i * 3 + 1] = col.g; arr[i * 3 + 2] = col.b;
-    }
-    flat.setAttribute('color', new THREE.BufferAttribute(arr, 3));
-    if (!flat.attributes.uv) {
-      flat.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(n * 2), 2));
-    }
-    geos.push(flat);
+  let vertexCount = 0, indexCount = 0;
+  for (const { geo = unitBox } of parts) {
+    const count = geo.attributes.position.count;
+    vertexCount += count;
+    indexCount += geo.index?.count ?? count;
   }
-  let total = 0;
-  for (const g of geos) total += g.attributes.position.count;
-  const pos = new Float32Array(total * 3);
-  const nor = new Float32Array(total * 3);
-  const col = new Float32Array(total * 3);
-  const uv = new Float32Array(total * 2);
-  let o = 0;
-  for (const g of geos) {
-    pos.set(g.attributes.position.array, o * 3);
-    if (g.attributes.normal) nor.set(g.attributes.normal.array, o * 3);
-    col.set(g.attributes.color.array, o * 3);
-    uv.set(g.attributes.uv.array, o * 2);
-    o += g.attributes.position.count;
-    g.dispose();
+  const pos = new Float32Array(vertexCount * 3);
+  const nor = new Float32Array(vertexCount * 3);
+  const col = new Float32Array(vertexCount * 3);
+  const uv = new Float32Array(vertexCount * 2);
+  const index = vertexCount > 65535 ? new Uint32Array(indexCount) : new Uint16Array(indexCount);
+  let offset = 0, atIndex = 0;
+  for (const part of parts) {
+    const source = part.geo ?? unitBox;
+    const { position, normal, uv: sourceUV } = source.attributes;
+    partOffset.set(part.x ?? 0, part.y ?? 0, part.z ?? 0);
+    partRotation.setFromEuler(partEuler.set(part.rx ?? 0, part.ry ?? 0, part.rz ?? 0));
+    partScale.set(part.sx ?? 1, part.sy ?? 1, part.sz ?? 1);
+    if (!part.geo) partScale.set(partScale.x * part.w, partScale.y * part.h, partScale.z * part.d);
+    partTransform.compose(partOffset, partRotation, partScale);
+    if (normal) partNormal.getNormalMatrix(partTransform);
+    partColor.set(part.color ?? 0xffffff);
+    if (sourceUV) uv.set(sourceUV.array, offset * 2);
+    for (let i = 0, at = offset * 3; i < position.count; i++, at += 3) {
+      partVertex.fromBufferAttribute(position, i).applyMatrix4(partTransform).toArray(pos, at);
+      if (normal) partVertex.fromBufferAttribute(normal, i).applyNormalMatrix(partNormal).toArray(nor, at);
+      partColor.toArray(col, at);
+    }
+    const sourceIndex = source.index?.array;
+    const count = sourceIndex?.length ?? position.count;
+    for (let i = 0; i < count; i++) index[atIndex++] = offset + (sourceIndex ? sourceIndex[i] : i);
+    offset += position.count;
+    part.geo?.dispose();
   }
   const out = new THREE.BufferGeometry();
   out.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   out.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
   out.setAttribute('color', new THREE.BufferAttribute(col, 3));
   out.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  out.setIndex(new THREE.BufferAttribute(index, 1));
   out.computeBoundingSphere();
   return out;
 }

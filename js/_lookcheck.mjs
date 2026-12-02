@@ -466,6 +466,21 @@ const cs = createContactShadows(scene, { tier: 'high' });
   ok(mid?.count === 2, '未传相机时保留全部中景树冠');
   trees.sync(0, 0, 'high', eye);
   ok(mid?.count === 1 && plantedZ(mid) === 260, '恢复相机后重新剔除镜头外树冠');
+
+  // Let each frame advance only one slice, then turn before that refresh completes.
+  const clock = globalThis.performance;
+  let tick = 0;
+  try {
+    globalThis.performance = { now: () => tick++ };
+    trees.setChunk(1, [{ x: 3, y: 0, z: -270, hash: 4, kind: 0 }]);
+    trees.sync(0, 0, 'high', eye, tick + 2);
+    eye.rotateY(Math.PI);
+    for (let i = 0; i < 24; i++) trees.sync(0, 0, 'high', eye, tick + 2);
+  } finally {
+    globalThis.performance = clock;
+  }
+  ok(mid?.count === 2 && plantedZ(mid) === -260 && mid.instanceMatrix.array[30] === -270,
+    '跨帧更新期间转身后仍显示最新视角和新加载的树冠');
   trees.dispose();
 }
 
@@ -502,6 +517,19 @@ const cs = createContactShadows(scene, { tier: 'high' });
   mesh.onBeforeRender(null, null, view);
   ok(geometry.drawRange.start === 768 && geometry.drawRange.count === 384, '街区移动后按实际世界位置剔除');
   mesh.onAfterRender();
+
+  mesh.position.x = 0;
+  mesh.updateMatrixWorld();
+  view.left = -50;
+  view.right = 50;
+  view.updateProjectionMatrix();
+  createChunkCuller()(mesh, bounds.value, 20);
+  mesh.onBeforeRender(null, null, view);
+  ok(geometry.drawRange.start === 384 && geometry.drawRange.count === 384, '近景装饰只在镜头附近绘制');
+  mesh.onAfterRender();
+  mesh.onBeforeShadow(null, mesh, view, view);
+  ok(geometry.drawRange.start === 0 && geometry.drawRange.count === geometry.index.count, '装饰的距离限制不截断阴影');
+  mesh.onAfterShadow();
   mesh.material.dispose();
   geometry.dispose();
 }

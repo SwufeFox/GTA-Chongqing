@@ -350,6 +350,7 @@ check('长卡顿最多补五步，下一帧可正常推进', frame.advance(1) ==
 
 console.log('\n== (viii) 旧存档迁移与检查点存取 ==');
 const { createSaveStore } = await import('./save.js');
+const { QUALITY_KEY, AUTO_QUALITY_KEY } = await import('./quality.js');
 const { CHAPTERS } = await import('./missions.js');
 const { RADIO_STATIONS } = await import('./mapdata.js');
 const storageData = new Map([
@@ -372,6 +373,18 @@ check('存读位置保留高架下的高度', oldSave.saveGame() && newSave.load
   && newGame.savedCheckpoint?.step === 1 && newGame.savedCheckpoint.veh === 'sports'
   && newGame.savedCheckpoint.x === lowerX && newGame.savedCheckpoint.z === lowerZ
   && newGame.savedCheckpoint.y === lowerCheckpoint.y && newGame.savedPlayer.y === lowerY);
+
+storage.setItem(QUALITY_KEY, 'medium');
+storage.setItem(AUTO_QUALITY_KEY, '0');
+const savedGraphics = oldSave.saveGame();
+storage.setItem(QUALITY_KEY, 'high');
+storage.setItem(AUTO_QUALITY_KEY, '1');
+check('读档保留本机在保存后选定的画质和自动调整开关', savedGraphics && newSave.loadGame()
+  && newGame.savedSettings.quality === 'high' && newGame.savedSettings.autoQuality === true);
+storageData.delete(QUALITY_KEY);
+storageData.delete(AUTO_QUALITY_KEY);
+check('新设备读档时恢复存档里的画质偏好和手动锁定', newSave.loadGame()
+  && newGame.savedSettings.quality === 'medium' && newGame.savedSettings.autoQuality === false);
 
 const yard = CHAPTERS[1];
 const home = { x: -406, z: 711 };

@@ -74,6 +74,7 @@ const { canStepOnSurface } = await import('./world/vehicle-transfer.js');
 const { createRoadGuide, updateRoadGuide } = await import('./mission/road-guide.js');
 const { createTransit } = await import('./world/transit.js');
 const { sampleTrack } = await import('./world/rail-network.js');
+const { SPRAY_SHOPS } = await import('./paint.js');
 
 let fail = 0;
 const ok = (n, c, e = '') => { if (c) console.log(`  ok   ${n}${e ? '  ' + e : ''}`); else { console.log(`  FAIL ${n} ${e}`); fail++; } };
@@ -158,6 +159,13 @@ const yardLane = nearbyLane(arrival), marketLane = nearbyLane(dropRoad);
 const northRamp = nearbyLane(bridge.approachA), southRamp = nearbyLane(bridge.approachB);
 ok('货场和十八梯停车点接到真实车道', yardLane.dist < 2 && yardLane.lane.seg.road.id === 'way/810332196'
   && marketLane.dist < 3.2 && marketLane.lane.seg.road.id === 'way/1017606351');
+const [hongyadong] = SPRAY_SHOPS;
+const garageApproach = {
+  x: hongyadong.x + hongyadong.dx * 7,
+  z: hongyadong.z + hongyadong.dz * 7,
+};
+ok('洪崖洞喷漆店车位与进门路线避开建筑并接到车道', nearbyLane(garageApproach)?.dist < 2
+  && clearPath([garageApproach, hongyadong], 1.15));
 ok('重庆长江大桥连通两岸引道', northRamp.dist < 2 && southRamp.dist < 2
   && net.route(northRamp.lane.to, southRamp.lane.from)?.some(({ seg }) => bridge.osmWayIds.includes(seg.road.id)));
 const bridgeMiddle = [{ x: -1345, z: 1324 }, { x: -1325, z: 1324 }];
@@ -368,6 +376,19 @@ other.update(0, 12);
 ok('近处地形就绪后移除重叠的远景地面', farRay.intersectObject(distant).length === 0);
 ok('指定跟踪对象触发附近地形加载', groundMesh(other, tracked) && !groundMesh(other, START_WORLD));
 ok('独立城市持续留在出生点', groundMesh(city, START_WORLD) === spawnGround && !groundMesh(city, tracked));
+
+Object.assign(tracked, START_WORLD);
+const startRay = new THREE.Raycaster(new THREE.Vector3(tracked.x, 8000, tracked.z), new THREE.Vector3(0, -1, 0));
+let uninterrupted = true, streamedGround, restoredDistant = false;
+for (let frame = 0; frame < 40; frame++) {
+  other.streamFrame();
+  streamedGround = groundMesh(other, tracked);
+  uninterrupted &&= !!streamedGround !== (startRay.intersectObject(distant).length > 0);
+  restoredDistant = farRay.intersectObject(distant).length > 0;
+  if (streamedGround && restoredDistant) break;
+}
+ok('跨区分帧加载时近景和远景地面无空洞或重叠', uninterrupted && !!streamedGround);
+ok('分帧回收离开的街区后恢复远景地面', restoredDistant && !groundMesh(other, { x: farRay.ray.origin.x, z: farRay.ray.origin.z }));
 other.dispose();
 
 console.log('\n== dispose ==');

@@ -199,11 +199,13 @@ export function createCityVegetation(atlas) {
   const batches = [];
   for (let lod = 0; lod < TREE_LODS.length; lod++) {
     for (let kind = 0; kind < TREE_FORMS.length; kind++) {
-      batches.push({ lod, kind, geo: treeGeometry(TREE_FORMS[kind], kind, lod), trees: [], visibleTrees: [], mesh: null });
+      batches.push({ lod, kind, geo: treeGeometry(TREE_FORMS[kind], kind, lod), trees: [], visibleTrees: [], uploaded: [], mesh: null });
     }
   }
   const chunks = new Map(), matrix = new THREE.Matrix4(), tint = new THREE.Color();
   let dirty = true, lastX = Infinity, lastZ = Infinity, lastQuality;
+  const activeChunks = [];
+  let pending = null;
 
   const frustum = new THREE.Frustum();
   const viewPosition = new THREE.Vector3(), viewRotation = new THREE.Quaternion();
@@ -240,100 +242,150 @@ export function createCityVegetation(atlas) {
     return true;
   }
 
-  function sync(x, z, quality, camera) {
-    const lodChanged = dirty || quality !== lastQuality || (x - lastX) ** 2 + (z - lastZ) ** 2 >= 64;
-    const hadView = hasView;
-    const viewChanged = updateView(camera);
-    if (!lodChanged && !viewChanged) return false;
+  function updateRange(attribute, first, end) {
+    const start = first * attribute.itemSize;
+    const stop = end * attribute.itemSize;
+    const pendingRange = attribute.updateRanges[0];
+    if (pendingRange) {
+      const low = Math.min(pendingRange.start, start);
+      pendingRange.count = Math.max(pendingRange.start + pendingRange.count, stop) - low;
+      pendingRange.start = low;
+    } else {
+      attribute.addUpdateRange(start, stop - start);
+    }
+    attribute.needsUpdate = true;
+  }
 
+  function publish(batch, trees, quality) {
+    const { lod, kind, geo, uploaded } = batch;
+    let mesh = batch.mesh;
+    if (!trees.length) {
+      if (!mesh?.visible) return false;
+      mesh.count = 0;
+      mesh.visible = false;
+      uploaded.length = 0;
+      return mesh.castShadow;
+    }
+    if (!mesh || mesh.instanceMatrix.count < trees.length) {
+      if (mesh) {
+        group.remove(mesh);
+        mesh.dispose();
+      }
+      mesh = new THREE.InstancedMesh(geo, lod === 0 ? material : distantMaterial, Math.max(32, Math.ceil(trees.length * 1.35)));
+      mesh.name = `Canopy#${kind}-${TREE_LODS[lod]}`;
+      mesh.matrixAutoUpdate = false;
+      mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      mesh.customDepthMaterial = depth;
+      mesh.receiveShadow = lod === 0;
+      mesh.boundingSphere = new THREE.Sphere();
+      group.add(mesh);
+      batch.mesh = mesh;
+      uploaded.length = 0;
+    }
+    const castShadow = lod === 0 && quality !== 'low';
+    const shadowChanged = mesh.castShadow !== castShadow;
+    mesh.castShadow = castShadow;
+    let first = 0;
+    while (first < trees.length && uploaded[first] === trees[first]) first++;
+    if (first === trees.length && first === uploaded.length) return shadowChanged;
+
+    mesh.visible = true;
+    mesh.count = trees.length;
+    let end = first;
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    for (let i = 0; i < trees.length; i++) {
+      const tree = trees[i], { x, y, z, hash } = tree;
+      minX = Math.min(minX, x); minY = Math.min(minY, y); minZ = Math.min(minZ, z);
+      maxX = Math.max(maxX, x); maxY = Math.max(maxY, y); maxZ = Math.max(maxZ, z);
+      if (uploaded[i] === tree) continue;
+      const width = 0.72 + ((hash >>> 5) & 31) * 0.021;
+      const height = 0.72 + ((hash >>> 15) & 31) * 0.022;
+      const [cos, sin] = ROTATION[hash & 255];
+      const c = cos * width, s = sin * width;
+      matrix.set(c, 0, s, x, 0, height, 0, y, -s, 0, c, z, 0, 0, 0, 1);
+      mesh.setMatrixAt(i, matrix);
+      const light = 0.77 + ((hash >>> 20) & 15) * 0.017;
+      tint.setRGB(light * (0.94 + ((hash >>> 24) & 7) * 0.021), light, light * 0.94);
+      mesh.setColorAt(i, tint);
+      uploaded[i] = tree;
+      end = i + 1;
+    }
+    uploaded.length = trees.length;
+    mesh.boundingSphere.center.set((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5);
+    mesh.boundingSphere.radius = Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) * 0.5 + TREE_EXTENT;
+    if (end > first) {
+      updateRange(mesh.instanceMatrix, first, end);
+      updateRange(mesh.instanceColor, first, end);
+    }
+    return castShadow || shadowChanged;
+  }
+
+  function* refresh(x, z, quality, lodChanged) {
+    let work = 0;
     if (lodChanged) {
       const [near, mid, far] = TREE_RANGE[quality] ?? TREE_RANGE.high;
-      const farSq = far * far;
+      const nearSq = near ** 2, keptNearSq = (near + 11) ** 2;
+      const midSq = mid ** 2, keptMidSq = (mid + 26) ** 2;
+      const farSq = far ** 2;
       for (const batch of batches) batch.trees.length = 0;
-      for (const trees of chunks.values()) {
+      for (const chunk of chunks.values()) activeChunks.push(chunk);
+      for (const { trees, minX, minZ, maxX, maxZ } of activeChunks) {
+        const dx = Math.max(minX - x, x - maxX, 0), dz = Math.max(minZ - z, z - maxZ, 0);
+        if (dx * dx + dz * dz > farSq) continue;
         for (const tree of trees) {
+          if (++work % 192 === 0) yield;
           const d2 = (tree.x - x) ** 2 + (tree.z - z) ** 2;
           if (d2 > farSq) continue;
-          const nearEdge = near + (tree.lod === 0 ? 11 : 0);
-          const midEdge = mid + (tree.lod === 1 ? 26 : 0);
-          tree.lod = d2 < nearEdge * nearEdge ? 0 : d2 < midEdge * midEdge ? 1 : 2;
+          tree.lod = d2 < (tree.lod === 0 ? keptNearSq : nearSq) ? 0
+            : d2 < (tree.lod === 1 ? keptMidSq : midSq) ? 1 : 2;
           batches[tree.lod * TREE_FORMS.length + tree.kind].trees.push(tree);
         }
       }
+      activeChunks.length = 0;
     }
 
     for (const batch of batches) {
-      const { lod, kind, geo, visibleTrees } = batch;
-      if (lod === 0 && !lodChanged) continue; // keep every nearby shadow caster
+      const { lod, visibleTrees } = batch;
+      if (lod === 0 && !lodChanged) continue; // keep nearby shadow casters outside the view
       let trees = batch.trees;
       if (lod > 0 && hasView) {
-        let count = 0, changed = lodChanged || !hadView;
+        let count = 0;
         for (const tree of trees) {
-          if (!inView(tree)) continue;
-          if (visibleTrees[count] !== tree) changed = true;
-          visibleTrees[count++] = tree;
+          if (++work % 192 === 0) yield;
+          if (inView(tree)) visibleTrees[count++] = tree;
         }
-        if (!changed && count === visibleTrees.length) continue;
         visibleTrees.length = count;
         trees = visibleTrees;
       }
-      let mesh = batch.mesh;
-      if (!trees.length) {
-        if (mesh) {
-          mesh.count = 0;
-          mesh.visible = false;
-        }
-        continue;
-      }
-      if (!mesh || mesh.instanceMatrix.count < trees.length) {
-        if (mesh) {
-          group.remove(mesh);
-          mesh.dispose();
-        }
-        mesh = new THREE.InstancedMesh(geo, lod === 0 ? material : distantMaterial, Math.max(32, Math.ceil(trees.length * 1.35)));
-        mesh.name = `Canopy#${kind}-${TREE_LODS[lod]}`;
-        mesh.matrixAutoUpdate = false;
-        mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-        mesh.customDepthMaterial = depth;
-        mesh.receiveShadow = lod === 0;
-        mesh.boundingSphere = new THREE.Sphere();
-        group.add(mesh);
-        batch.mesh = mesh;
-      }
-      mesh.visible = true;
-      mesh.castShadow = lod === 0 && quality !== 'low';
-      mesh.count = trees.length;
-      let minX = Infinity, minY = Infinity, minZ = Infinity;
-      let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-      for (let i = 0; i < trees.length; i++) {
-        const { x, y, z, hash } = trees[i];
-        const width = 0.72 + ((hash >>> 5) & 31) * 0.021;
-        const height = 0.72 + ((hash >>> 15) & 31) * 0.022;
-        const [cos, sin] = ROTATION[hash & 255];
-        const c = cos * width, s = sin * width;
-        minX = Math.min(minX, x); minY = Math.min(minY, y); minZ = Math.min(minZ, z);
-        maxX = Math.max(maxX, x); maxY = Math.max(maxY, y); maxZ = Math.max(maxZ, z);
-        matrix.set(c, 0, s, x, 0, height, 0, y, -s, 0, c, z, 0, 0, 0, 1);
-        mesh.setMatrixAt(i, matrix);
-        const light = 0.77 + ((hash >>> 20) & 15) * 0.017;
-        tint.setRGB(light * (0.94 + ((hash >>> 24) & 7) * 0.021), light, light * 0.94);
-        mesh.setColorAt(i, tint);
-      }
-      mesh.boundingSphere.center.set((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5);
-      // Include the tallest scaled crown and the maximum shader displacement.
-      mesh.boundingSphere.radius = Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) * 0.5 + TREE_EXTENT;
-      mesh.instanceMatrix.clearUpdateRanges();
-      mesh.instanceMatrix.addUpdateRange(0, trees.length * 16);
-      mesh.instanceMatrix.needsUpdate = true;
-      mesh.instanceColor.clearUpdateRanges();
-      mesh.instanceColor.addUpdateRange(0, trees.length * 3);
-      mesh.instanceColor.needsUpdate = true;
+      // Publish each complete batch so the renderer never sees half-written instances.
+      yield publish(batch, trees, quality);
     }
-    if (lodChanged) {
-      dirty = false;
-      lastX = x; lastZ = z; lastQuality = quality;
+  }
+
+  function sync(x, z, quality, camera, deadline = Infinity) {
+    if (deadline !== Infinity && performance.now() >= deadline) return false;
+    if (pending && quality !== lastQuality) {
+      pending = null;
+      activeChunks.length = 0;
     }
-    return lodChanged;
+    if (!pending) {
+      const lodChanged = dirty || quality !== lastQuality || (x - lastX) ** 2 + (z - lastZ) ** 2 >= 64;
+      const viewChanged = updateView(camera);
+      if (!lodChanged && !viewChanged) return false;
+      if (lodChanged) {
+        dirty = false;
+        lastX = x; lastZ = z; lastQuality = quality;
+      }
+      pending = refresh(x, z, quality, lodChanged);
+    }
+    let shadowChanged = false;
+    do {
+      const { done, value } = pending.next();
+      if (done) { pending = null; break; }
+      if (value) shadowChanged = true;
+    } while (deadline === Infinity || performance.now() < deadline);
+    return shadowChanged;
   }
 
   return {
@@ -342,13 +394,20 @@ export function createCityVegetation(atlas) {
     advance(dt) { phase.value = (phase.value + dt) % (20 * Math.PI); },
     setChunk(key, trees) {
       if (!trees.length) return;
-      chunks.set(key, trees);
+      let minX = Infinity, minZ = Infinity, maxX = -Infinity, maxZ = -Infinity;
+      for (const { x, z } of trees) {
+        minX = Math.min(minX, x); minZ = Math.min(minZ, z);
+        maxX = Math.max(maxX, x); maxZ = Math.max(maxZ, z);
+      }
+      chunks.set(key, { trees, minX, minZ, maxX, maxZ });
       dirty = true;
     },
     removeChunk(key) { if (chunks.delete(key)) dirty = true; },
     dispose() {
       group.removeFromParent();
       chunks.clear();
+      pending = null;
+      activeChunks.length = 0;
       for (const batch of batches) {
         batch.mesh?.dispose();
         batch.geo.dispose();

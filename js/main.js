@@ -43,7 +43,7 @@ import { releaseDriver, resetDriver } from './world/driver.js';
 import { setWeather, rainAmount } from './world/weather.js';
 import { storySites } from './world/storysites.js';
 import { createTransit } from './world/transit.js';
-import { QUALITY_PRESETS, loadTier, saveTier, stepTier, fxPreset } from './quality.js';
+import { AUTO_QUALITY_KEY, QUALITY_PRESETS, loadTier, saveTier, stepTier, fxPreset } from './quality.js';
 import { createGradePass, applyGradePreset } from './render/grade-pass.js';
 import { createContactShadows } from './render/contact.js';
 import { cameraClearFraction } from './render/camera-obstruction.js';
@@ -108,6 +108,8 @@ composer.addPass(bloomPass);
 composer.addPass(outputPass);
 composer.addPass(gradePass);
 
+let sceneDirty = true;
+
 function resize() {
   const w = Math.max(320, window.innerWidth || 1280);
   const h = Math.max(240, window.innerHeight || 720);
@@ -116,6 +118,7 @@ function resize() {
   renderer.setSize(w, h, false);
   composer.setSize(w, h);
   bloomPass.resolution.set(w, h);
+  sceneDirty = true;
 }
 resize();
 addEventListener('resize', resize);
@@ -392,16 +395,18 @@ const CAM_PRESETS = [
 const settings = {
   camPreset: 1,
   quality: 'high',
+  autoQuality: true,
   sens: 1.0,
   invertY: false,
 };
+let activeQuality = settings.quality;
+const QUALITY_LABELS = { low: '低', medium: '中', high: '高' };
 
 function loadSettings() {
   try {
     const p = Number(localStorage.getItem('gta-cq.campreset'));
     if (Number.isFinite(p) && p >= 0 && p < CAM_PRESETS.length) settings.camPreset = p | 0;
-    const q = localStorage.getItem('gta-cq.quality');
-    if (q === 'low' || q === 'medium' || q === 'high') settings.quality = q;
+    settings.autoQuality = localStorage.getItem(AUTO_QUALITY_KEY) !== '0';
     const s = Number(localStorage.getItem('gta-cq.sens'));
     if (Number.isFinite(s) && s > 0) settings.sens = clamp(s, 0.5, 2.0);
     settings.invertY = localStorage.getItem('gta-cq.invertY') === '1';
@@ -428,12 +433,16 @@ let basePixelRatio = 1;       // 档位允许的像素比上限
 let adaptEnabled = true;      // false = 冻结自适应分辨率/自动降档（截图 / 基准测试用）
 let scaleCheckedAt = 0;
 let stableScaleSince = 0;
+let fpsLowRun = 0;
+let fpsHighRun = 0;
 
 function resetFrameSamples() {
   frameSampleCount = 0;
   frameSampleAt = 0;
   frameSampleTime = 0;
   stableScaleSince = 0;
+  fpsLowRun = 0;
+  fpsHighRun = 0;
 }
 
 function pushFrameTime(ms) {
@@ -463,44 +472,30 @@ function frameMedian() {
 function updateScaleLabel() {
   const el = document.getElementById('set-scale');
   if (!el) return;
-  const pct = Math.round(renderScale * 100);
-  const dpr = Math.round(basePixelRatio * renderScale * 100) / 100;
-  el.textContent = `${pct}% · DPR ${dpr}`;
+  el.textContent = `当前 ${QUALITY_LABELS[activeQuality]} · ${Math.round(renderScale * 100)}%`;
 }
 
 /** 把当前缩放应用到渲染器与后处理链（画布 CSS 尺寸保持不变） */
 function applyRenderScale() {
-  const preset = QUALITY_PRESETS[settings.quality] || QUALITY_PRESETS.low;
+  const preset = QUALITY_PRESETS[activeQuality];
   basePixelRatio = Math.min(window.devicePixelRatio || 1, preset.pixelRatio);
   const dpr = basePixelRatio * renderScale;
   if (renderer.getPixelRatio() !== dpr) {
     renderer.setPixelRatio(dpr);
     // The composer also resizes its targets when the pixel ratio changes.
     composer.setPixelRatio(dpr);
+    sceneDirty = true;
   }
-  updateScaleLabel();
-}
-
-/** 暂停面板的画质行里显示当前渲染缩放（DOM 由这里注入，不改 index.html） */
-function ensureScaleLabel() {
-  if (document.getElementById('set-scale')) { updateScaleLabel(); return; }
-  const group = document.getElementById('set-quality');
-  if (!group || !group.parentElement) return;
-  const el = document.createElement('span');
-  el.className = 'set-val';
-  el.id = 'set-scale';
-  group.parentElement.appendChild(el);
   updateScaleLabel();
 }
 
 /** 拿满一窗新的帧耗时后，最多每半秒重新判断一次。 */
 function adaptResolution(frameDtMs) {
-  if (!adaptEnabled) return;
-  if (G.mode !== 'play' || document.hidden) {
+  if (!adaptEnabled || !settings.autoQuality || G.mode !== 'play' || document.hidden) {
     if (frameSampleCount) resetFrameSamples();
     return;
   }
-  if (!(frameDtMs > 0) || frameDtMs > 200) return;
+  if (!(frameDtMs > 0)) return;
   pushFrameTime(frameDtMs);
   if (frameSampleCount < SCALE_SAMPLES) return;
 
@@ -508,7 +503,7 @@ function adaptResolution(frameDtMs) {
   if (now - scaleCheckedAt < 500) return;
   scaleCheckedAt = now;
   const average = frameSampleTime / SCALE_SAMPLES;
-  const minimum = QUALITY_PRESETS[settings.quality].scale.min;
+  const minimum = QUALITY_PRESETS[activeQuality].scale.min;
 
   let next = renderScale;
   if (average > FRAME_BUDGET_MS * 1.11) {
@@ -535,17 +530,21 @@ function cycleCamPreset() {
   showToast(`镜头：${names[settings.camPreset]}`, `${CAM_PRESETS[settings.camPreset].dist.toFixed(1)}m`);
 }
 
-/** 暂停面板里的画质切换：有全局钩子就交给它，否则只存偏好 */
-function applyQuality(level) {
-  if (!QUALITY_PRESETS[level]) return;
+function setPreferredQuality(level) {
+  if (typeof level !== 'string' || !Object.hasOwn(QUALITY_PRESETS, level)) return false;
+  settings.quality = level;
+  saveTier(level);
   applyQualityTier(level);
-  showToast('画质已设置', level === 'low' ? '低' : level === 'medium' ? '中' : '高');
+  syncSettingsUI();
+  return true;
 }
 
 /** 暂停面板控件回读当前设置（打开面板时调用，避免显示过期值） */
 function syncSettingsUI() {
   for (const b of UI.pause?.querySelectorAll('#set-quality .chip') || []) {
-    b.classList.toggle('on', b.dataset.level === settings.quality);
+    const selected = b.dataset.level === settings.quality;
+    b.classList.toggle('on', selected);
+    b.setAttribute('aria-pressed', String(selected));
   }
   const sens = document.getElementById('set-sens');
   const sensVal = document.getElementById('set-sens-val');
@@ -553,18 +552,23 @@ function syncSettingsUI() {
   if (sensVal) sensVal.textContent = settings.sens.toFixed(2);
   const inv = document.getElementById('set-invert');
   if (inv) inv.checked = settings.invertY;
-  ensureScaleLabel();
+  document.getElementById('set-auto-quality').checked = settings.autoQuality;
+  updateScaleLabel();
 }
 
 /** 存档里的设置（画质 / 灵敏度 / Y 轴反转）灌回内存与面板 */
 function restoreSavedSettings() {
   const s = G.savedSettings;
   if (!s) return;
-  if (s.quality && QUALITY_PRESETS[s.quality] && s.quality !== settings.quality) {
-    applyQualityTier(s.quality);
+  const quality = s.quality || settings.quality;
+  const autoQuality = s.autoQuality ?? settings.autoQuality;
+  if (quality !== settings.quality || autoQuality !== settings.autoQuality) {
+    settings.quality = quality;
+    settings.autoQuality = autoQuality;
+    applyQualityTier(quality);
   }
-  if (Number.isFinite(Number(s.sens))) settings.sens = clamp(Number(s.sens), 0.5, 2.0);
-  settings.invertY = !!s.invertY;
+  if (Number.isFinite(s.sens)) settings.sens = clamp(s.sens, 0.5, 2.0);
+  if (s.invertY != null) settings.invertY = s.invertY;
   syncSettingsUI();
 }
 
@@ -624,7 +628,7 @@ function buildWorld() {
   player.aimAngle = Math.PI;
   placePlayer(player, START_WORLD.x, START_WORLD.z);
 
-  city = buildCity(scene, map, { quality: settings.quality, playerPos: player, deferChunks: true });
+  city = buildCity(scene, map, { quality: activeQuality, playerPos: player, deferChunks: true });
   G.city = city;
 
   // 建城后报一次资产状态（清单为空时 loaded=0，不影响任何构建步骤）
@@ -649,7 +653,7 @@ function buildWorld() {
   initOccupants(scene);
   initAtmosphere(scene);
   // 接地阴影：车 + 行人各一层 InstancedMesh（最多 2 次 draw call）
-  contactShadows = createContactShadows(scene, { tier: settings.quality });
+  contactShadows = createContactShadows(scene, { tier: activeQuality });
   // 路灯地面光池：夜间 1 次 draw call（贴片假光，不新增真实光源）
   lightPools = createLightPools(scene, city.queryLampSpots || city.lampSpots);
   initStreet(scene);
@@ -1435,8 +1439,9 @@ function refreshPauseWallet() {
 let lastHudMoney = null;
 let lastHudDaily = -1;
 let moneyPopTimer = 0;
+let lastRadarWaypoint = null;
 
-function updateHUD(dt) {
+function updateHUD(dt, drawRadar) {
   if (lastHudMoney === null) lastHudMoney = G.money;
   if (G.money !== lastHudMoney) {
     const delta = G.money - lastHudMoney;
@@ -1598,7 +1603,10 @@ function updateHUD(dt) {
   else if (UI.flash) UI.flash.style.opacity = '0';
   UI.radarWrap?.classList.toggle('searched', G.wanted > 0 && !seen);
 
-  drawMinimap(UI.radarCtx, UI.radar.width);
+  if (drawRadar || lastRadarWaypoint !== G.waypoint) {
+    drawMinimap(UI.radarCtx, UI.radar.width);
+    lastRadarWaypoint = G.waypoint;
+  }
 }
 
 /* ============================================================
@@ -1683,10 +1691,11 @@ function bindUI() {
         UI.title.classList.remove('hidden');
         break;
       case 'accept': campaign.accept(); break;
-      case 'quality':
-        applyQuality(e.target.closest('[data-level]')?.dataset.level);
-        syncSettingsUI();
+      case 'quality': {
+        const level = e.target.closest('[data-level]')?.dataset.level;
+        if (setPreferredQuality(level)) showToast('画质已设置', QUALITY_LABELS[level]);
         break;
+      }
       case 'campreset':
         cycleCamPreset();
         break;
@@ -1722,6 +1731,11 @@ function bindUI() {
 
   /* 暂停面板：画质 / 灵敏度 / Y 轴反转 / 镜头预设 */
   syncSettingsUI();
+  document.getElementById('set-auto-quality')?.addEventListener('change', (e) => {
+    settings.autoQuality = e.target.checked;
+    try { localStorage.setItem(AUTO_QUALITY_KEY, settings.autoQuality ? '1' : '0'); } catch { /* 忽略 */ }
+    applyQualityTier(settings.quality);
+  });
 
   document.getElementById('set-sens')?.addEventListener('input', (e) => {
     settings.sens = clamp(Number(e.target.value) || 1, 0.5, 2.0);
@@ -2024,6 +2038,51 @@ function blendMotion(alpha) {
   for (const ped of G.npcs) renderMotion.blend(ped.mesh, alpha);
 }
 
+let lastPlayerVisible = true;
+let sceneFrames = 0;
+let streamedMs = 0;
+let frameStatsSample = null;
+
+function drawScene(dtReal, alpha, frozen) {
+  if (G.mode === 'play' || G.mode === 'cutscene' || G.mode === 'brief' || G.mode === 'wasted') {
+    updateAtmosphereRain();
+  }
+  if (!frozen) {
+    const time = gradePass.uniforms.uTime;
+    time.value = (time.value + dtReal) % 1000;
+  }
+  if (lightPools) {
+    lightPools.update(player ? player.x : 0, player ? player.z : 0, city ? city.lampLevel() : 0, G.roadWetness);
+  }
+  bloomToneAcc += dtReal;
+  if (bloomToneAcc > 0.3) { bloomToneAcc = 0; syncBloomTone(); }
+
+  blendMotion(alpha);
+  const wasVisible = player.obj.visible;
+  try {
+    updateDynamicLights(dtReal);
+    updateOccupants();
+    contactShadows?.update(dtReal, G);
+    if (frozen) {
+      player.obj.visible &&= lastPlayerVisible;
+    } else {
+      if (G.transit?.cameraPose(camera) || ((G.mode === 'play' || G.mode === 'wasted' || G.mode === 'title') && updateCamera(dtReal))) {
+        player.obj.visible = false;
+      }
+      lastPlayerVisible = player.obj.visible;
+      const streamStart = frameStatsSample ? performance.now() : null;
+      city?.streamFrame?.(camera);
+      if (streamStart !== null) streamedMs = performance.now() - streamStart;
+    }
+    composer.render();
+    sceneFrames++;
+    sceneDirty = false;
+  } finally {
+    player.obj.visible = wasVisible;
+    renderMotion.restore();
+  }
+}
+
 /** 渲染与每帧一次的呈现：只读世界状态，dtReal 只用于平滑/补偿。 */
 function render(dtReal, simSteps, alpha) {
   syncRadioSignal();
@@ -2061,38 +2120,10 @@ function render(dtReal, simSteps, alpha) {
   updateJobToasts(dtReal);
   updateStreetHints(dtReal);
 
-  // 雨丝位置由 uTime 推进，必须逐渲染帧更新（雾层本体仍是 10 Hz）
-  if (G.mode === 'play' || G.mode === 'cutscene' || G.mode === 'brief' || G.mode === 'wasted') {
-    updateAtmosphereRain();
-  }
-  // 调色颗粒需要时间；接地阴影跟着车/人走（每帧写实例缓冲，无分配）
-  const gu = gradePass.uniforms.uTime;
-  gu.value = (gu.value + dtReal) % 1000;
-  // 路灯光池：亮度跟 city 的 lampK（白天为 0 时整组隐藏），湿路时加反光条
-  if (lightPools) {
-    lightPools.update(player ? player.x : 0, player ? player.z : 0, city ? city.lampLevel() : 0, G.roadWetness);
-  }
-  // 夜间泛光阈值只需低频同步（0.3 s 一次）
-  bloomToneAcc += dtReal;
-  if (bloomToneAcc > 0.3) { bloomToneAcc = 0; syncBloomTone(); }
-
-  if (G.mode !== 'title' && G.mode !== 'ending') updateHUD(dtReal);
-  blendMotion(alpha);
-  const wasVisible = player.obj.visible;
-
-  try {
-    updateDynamicLights(dtReal);
-    updateOccupants();
-    contactShadows?.update(dtReal, G);
-    if (G.transit?.cameraPose(camera) || ((G.mode === 'play' || G.mode === 'wasted' || G.mode === 'title') && updateCamera(dtReal))) {
-      player.obj.visible = false;
-    }
-    city?.streamFrame?.(camera);
-    composer.render();
-  } finally {
-    player.obj.visible = wasVisible;
-    renderMotion.restore();
-  }
+  const frozen = G.mode === 'paused';
+  const redraw = !frozen || sceneDirty;
+  if (G.mode !== 'title' && G.mode !== 'ending') updateHUD(dtReal, redraw);
+  if (redraw) drawScene(dtReal, alpha, frozen);
 
   // 边沿输入已在第一步之后清掉；endFrame 顺手清视角增量。
   // 本帧一步都没跑（>60 fps 的屏幕）时不能清 pressed/clicked/wheel，
@@ -2107,16 +2138,75 @@ function render(dtReal, simSteps, alpha) {
 
 function loop() {
   requestAnimationFrame(loop);
-  const frameDt = Math.min(clock.getDelta(), MAX_FRAME_DELTA);
+  const rawDt = clock.getDelta();
+  const frameDt = Math.min(rawDt, MAX_FRAME_DELTA);
+  streamedMs = 0;
   /* 上下文丢失：世界冻结（不 step、不渲染），但继续排帧，好让 restored 事件能接上 */
   if (contextLost) return;
   // 真实帧时长 → 自适应渲染分辨率（后台节流帧在函数内部过滤）
-  adaptResolution(frameDt * 1000);
+  adaptResolution(rawDt * 1000);
 
   const steps = frame.advance(frameDt);
 
   autoDegrade();
   render(frameDt, steps, frame.alpha);
+}
+
+function sampleFrames(frames) {
+  if (frameStatsSample) return frameStatsSample;
+  frames = Number.isFinite(frames) ? Math.max(1, Math.floor(frames)) : 60;
+  const info = renderer.info;
+  const autoReset = info.autoReset;
+  const intervals = new Float64Array(frames), streaming = new Float64Array(frames);
+  let last, first, startSceneFrames;
+  let n = 0, calls = 0, triangles = 0, longFrames = 0;
+  const round = (value) => Math.round(value * 100) / 100;
+  const percentile = (values, p) => round(values[Math.ceil(frames * p) - 1]);
+
+  info.autoReset = false;
+  frameStatsSample = new Promise((resolve) => {
+    function tick(now) {
+      if (last === undefined) {
+        first = now;
+        startSceneFrames = sceneFrames;
+      } else {
+        const elapsed = now - last;
+        intervals[n] = elapsed;
+        streaming[n++] = streamedMs;
+        calls += info.render.calls;
+        triangles += info.render.triangles;
+        if (elapsed > 2 * FRAME_BUDGET_MS) longFrames++;
+      }
+      last = now;
+      info.reset();
+      if (n < frames) { requestAnimationFrame(tick); return; }
+
+      info.autoReset = autoReset;
+      frameStatsSample = null;
+      const gl = renderer.getContext();
+      intervals.sort();
+      streaming.sort();
+      resolve({
+        fps: now > first ? Math.round((frames * 1000) / (now - first)) : 0,
+        calls: Math.round(calls / frames),
+        triangles: Math.round(triangles / frames),
+        pixelRatio: round(renderer.getPixelRatio()),
+        canvas: `${gl.drawingBufferWidth}x${gl.drawingBufferHeight}`,
+        css: `${window.innerWidth}x${window.innerHeight}`,
+        quality: activeQuality,
+        renderedFrames: sceneFrames - startSceneFrames,
+        p50Ms: percentile(intervals, 0.50),
+        p95Ms: percentile(intervals, 0.95),
+        p99Ms: percentile(intervals, 0.99),
+        maxMs: percentile(intervals, 1),
+        longFrames,
+        streamP95Ms: percentile(streaming, 0.95),
+        streamMaxMs: percentile(streaming, 1),
+      });
+    }
+    requestAnimationFrame(tick);
+  });
+  return frameStatsSample;
 }
 
 /* ============================================================
@@ -2144,6 +2234,7 @@ async function boot() {
 
   // 在构建城市前选档，避免先生成高档城区再丢弃外圈街区。
   settings.quality = loadTier();
+  activeQuality = settings.quality;
   buildWorld();
   Input.attach(canvas);
   bindUI();
@@ -2171,15 +2262,11 @@ addEventListener('keydown', () => Audio?.init(), { once: true });
 
 boot();
 
-/**
- * 应用一档画质：城市（阴影 / 细节层）+ 后处理泛光 + 渲染分辨率。
- * 所有入口（暂停面板、boot、自动降档）都走这里，避免三处各写一份。
- */
+/** 应用实际渲染档位。玩家的画质偏好由设置面板单独保存。 */
 function applyQualityTier(level) {
   const preset = QUALITY_PRESETS[level];
-  if (!preset) return;
-  settings.quality = level;
-  saveTier(level);
+  activeQuality = level;
+  sceneDirty = true;
 
   city?.setQuality?.(level);
   setAtmosphereQuality(level);
@@ -2201,7 +2288,6 @@ function applyQualityTier(level) {
   renderScale = 1;
   resetFrameSamples();
   applyRenderScale();
-  ensureScaleLabel();
 
   /* 阴影贴图边长：city.js 已按档位调太阳阴影，这里兜住渲染器的全局开关 */
   renderer.shadowMap.enabled = preset.shadow > 0;
@@ -2227,7 +2313,7 @@ function nightBlend() {
  * 泛光：夜里车灯 / 霓虹 / 湿路高光更容易过阈值 → 阈值平滑压低 0.22、强度 +0.05。
  */
 function syncBloomTone() {
-  const preset = QUALITY_PRESETS[settings.quality] || QUALITY_PRESETS.high;
+  const preset = QUALITY_PRESETS[activeQuality];
   const n = nightBlend();
   renderer.toneMappingExposure = preset.exposure * (0.95 + 0.13 * (1 - n));
   if (!bloomPass.enabled) return;
@@ -2236,34 +2322,18 @@ function syncBloomTone() {
 }
 
 /** 到达档位分辨率下限后仍持续掉帧，再降低特效档位。 */
-let fpsLowRun = 0;
-let fpsHighRun = 0;
-let upgradedThisSession = false;
 function autoDegrade() {
-  if (!adaptEnabled || frameSampleCount < SCALE_SAMPLES) {
-    fpsLowRun = 0;
-    fpsHighRun = 0;
-    return;
-  }
+  if (!adaptEnabled || !settings.autoQuality || frameSampleCount < SCALE_SAMPLES) return;
   const fps = 1000 * SCALE_SAMPLES / frameSampleTime;
-  const minimum = QUALITY_PRESETS[settings.quality].scale.min;
+  const minimum = QUALITY_PRESETS[activeQuality].scale.min;
   fpsLowRun = fps < 45 && renderScale <= minimum ? fpsLowRun + 1 : 0;
   fpsHighRun = fps > 55 && renderScale === 1 ? fpsHighRun + 1 : 0;
 
-  if (fpsLowRun >= 90 && settings.quality !== 'low') {
-    fpsLowRun = 0;
-    const next = stepTier(settings.quality, -1);
-    if (next) {
-      applyQualityTier(next);
-      showToast('画质已降低', '为保持流畅');
-    }
-  } else if (fpsHighRun >= 600 && settings.quality !== 'high' && !upgradedThisSession) {
-    fpsHighRun = 0;
-    const next = stepTier(settings.quality, 1);
-    if (next) {
-      upgradedThisSession = true;
-      applyQualityTier(next);
-    }
+  if (fpsLowRun >= 90 && activeQuality !== 'low') {
+    applyQualityTier(stepTier(activeQuality, -1));
+    showToast('自动降低画质', `当前 ${QUALITY_LABELS[activeQuality]}`);
+  } else if (fpsHighRun >= 600 && activeQuality !== settings.quality) {
+    applyQualityTier(stepTier(activeQuality, 1));
   }
 }
 
@@ -2313,17 +2383,19 @@ window.NBGame = {
       v.mesh?.position.set(x, v.y, z);
     }
     renderMotion.clear();
+    sceneDirty = true;
   },
   cellToWorld,
   setTime: (h) => {
     G.timeOfDay = ((h % 24) + 24) % 24;
     city?.update(0, G.timeOfDay);
+    syncBloomTone();
+    sceneDirty = true;
     return G.timeOfDay;
   },
   startActivity,
   stopActivity,
-  /** 画质档位（暂停面板 / boot / 自动降档共用这一条路径） */
-  setQuality: (level) => applyQualityTier(level),
+  setQuality: setPreferredQuality,
 
   /* ============================================================
      调试入口（控制台）：都返回可直接打印的字面量，不抛异常
@@ -2449,63 +2521,13 @@ window.NBGame = {
     },
 
     /** 120 帧的帧率与渲染开销采样 */
-    perf() {
-      return new Promise((resolve) => {
-        const info = renderer.info;
-        info.autoReset = false;
-        info.reset();
-        let frames = 0, calls = 0, tris = 0;
-        const t0 = performance.now();
-        const tick = () => {
-          calls += info.render.calls;
-          tris += info.render.triangles;
-          info.reset();
-          if (++frames < 120) { requestAnimationFrame(tick); return; }
-          const ms = performance.now() - t0;
-          info.autoReset = true;
-          resolve({
-            fps: ms > 0 ? Math.round((frames * 1000) / ms) : 0,
-            calls: Math.round(calls / frames),
-            triangles: Math.round(tris / frames),
-            pixelRatio: Math.round(renderer.getPixelRatio() * 100) / 100,
-          });
-        };
-        requestAnimationFrame(tick);
-      });
+    async perf() {
+      const { fps, calls, triangles, pixelRatio } = await sampleFrames(120);
+      return { fps, calls, triangles, pixelRatio };
     },
 
-    /**
-     * 60 帧 rAF 采样（比 perf() 的 120 帧快一半，避免低帧率机器上超时）。
-     * 返回 fps / draw call / 三角形 / pixelRatio / 画布尺寸。
-     */
-    frameStats(frames = 60) {
-      return new Promise((resolve) => {
-        const info = renderer.info;
-        info.autoReset = false;
-        info.reset();
-        let n = 0, calls = 0, tris = 0;
-        const t0 = performance.now();
-        const tick = () => {
-          calls += info.render.calls;
-          tris += info.render.triangles;
-          info.reset();
-          if (++n < frames) { requestAnimationFrame(tick); return; }
-          const ms = performance.now() - t0;
-          info.autoReset = true;
-          const gl = renderer.getContext();
-          resolve({
-            fps: ms > 0 ? Math.round((n * 1000) / ms) : 0,
-            calls: Math.round(calls / n),
-            triangles: Math.round(tris / n),
-            pixelRatio: Math.round(renderer.getPixelRatio() * 100) / 100,
-            canvas: `${gl.drawingBufferWidth}x${gl.drawingBufferHeight}`,
-            css: `${window.innerWidth}x${window.innerHeight}`,
-            quality: settings.quality,
-          });
-        };
-        requestAnimationFrame(tick);
-      });
-    },
+    /** rAF 帧时分布、流式加载开销与实际绘制的帧数。 */
+    frameStats: (frames = 60) => sampleFrames(frames),
 
     /**
      * 同步帧成本探测：直接连续渲染 N 帧并用 readPixels 强制 GPU 同步。
@@ -2541,7 +2563,7 @@ window.NBGame = {
         triangles: Math.round(tris / frames),
         pixelRatio: Math.round(renderer.getPixelRatio() * 100) / 100,
         canvas: `${gl.drawingBufferWidth}x${gl.drawingBufferHeight}`,
-        quality: settings.quality,
+        quality: activeQuality,
       };
     },
 
@@ -2551,8 +2573,7 @@ window.NBGame = {
      */
     renderScale(scale) {
       if (typeof scale === 'number' && Number.isFinite(scale)) {
-        const preset = QUALITY_PRESETS[settings.quality] || QUALITY_PRESETS.low;
-        const minScale = preset.scale ? preset.scale.min : 0.6;
+        const minScale = QUALITY_PRESETS[activeQuality].scale.min;
         renderScale = clamp(Math.round(scale * 100) / 100, minScale, 1);
         resetFrameSamples();
         applyRenderScale();
@@ -2565,7 +2586,9 @@ window.NBGame = {
         medianMs: frameSampleCount ? Math.round(frameMedian() * 10) / 10 : null,
         samples: frameSampleCount,
         bloom: bloomPass.enabled,
-        quality: settings.quality,
+        quality: activeQuality,
+        preferredQuality: settings.quality,
+        autoQuality: settings.autoQuality,
       };
     },
 
@@ -2593,9 +2616,10 @@ window.NBGame = {
         if (fx.contacts !== undefined) contactShadows?.setEnabled(!!fx.contacts);
         if (fx.bloom !== undefined) bloomPass.enabled = !!fx.bloom;
         if (fx.pools !== undefined) lightPools?.setEnabled(!!fx.pools);
+        sceneDirty = true;
       }
       return {
-        quality: settings.quality,
+        quality: activeQuality,
         grade: gradePass.enabled,
         gradeAberration: !!(gradePass.material.defines && gradePass.material.defines.GRADE_ABERR !== undefined),
         bloom: { enabled: bloomPass.enabled, strength: Math.round(bloomPass.strength * 100) / 100, threshold: Math.round(bloomPass.threshold * 100) / 100 },

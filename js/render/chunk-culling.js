@@ -6,9 +6,9 @@ const EDGE_MARGIN = 0.02;
 
 // Keep the original index order. Bounding contiguous ranges lets a draw skip
 // its offscreen prefix and suffix without uploading indices or adding draws.
-export function* buildIndexBounds(geometry) {
+export function* buildIndexBounds(geometry, includeSmall = false) {
   const { array: indices, count } = geometry.index;
-  if (count <= INDICES_PER_RANGE) return null;
+  if (!count || (count <= INDICES_PER_RANGE && !includeSmall)) return null;
 
   const positions = geometry.attributes.position.array;
   const rangeCount = Math.ceil(count / INDICES_PER_RANGE);
@@ -45,20 +45,26 @@ export function createChunkCuller() {
   const box = new Box3();
   let viewVersion = 0;
 
-  function intersects(bounds, range, clip) {
+  function intersects(bounds, range, clip, transform, distanceSquared, x, z) {
     const i = range * BOUNDS_PER_RANGE;
     box.min.fromArray(bounds, i);
     box.max.fromArray(bounds, i + 3);
-    return clip.intersectsBox(box);
+    if (!clip.intersectsBox(box)) return false;
+    if (!distanceSquared) return true;
+    if (transform) box.applyMatrix4(transform);
+    const dx = Math.max(box.min.x - x, x - box.max.x, 0);
+    const dz = Math.max(box.min.z - z, z - box.max.z, 0);
+    return dx * dx + dz * dz <= distanceSquared;
   }
 
-  return function cullChunkMesh(mesh, bounds) {
+  return function cullChunkMesh(mesh, bounds, viewDistance = 0) {
     const { geometry } = mesh;
     const rangeCount = bounds.length / BOUNDS_PER_RANGE;
-    let lastView = -1, firstIndex = 0, endIndex = geometry.index.count;
+    const viewDistanceSquared = viewDistance * viewDistance;
+    let lastView = -1, lastDistance = 0, firstIndex = 0, endIndex = geometry.index.count;
     let savedStart = 0, savedCount = Infinity;
 
-    function trim(camera) {
+    function trim(camera, distanceSquared) {
       if (!viewVersion || !projection.equals(camera.projectionMatrix) || !view.equals(camera.matrixWorldInverse)) {
         projection.copy(camera.projectionMatrix);
         view.copy(camera.matrixWorldInverse);
@@ -66,15 +72,18 @@ export function createChunkCuller() {
         viewVersion++;
       }
       const worldSpace = mesh.matrixWorld.equals(identity);
-      if (!worldSpace || lastView !== viewVersion) {
+      if (!worldSpace || lastView !== viewVersion || lastDistance !== distanceSquared) {
+        const transform = worldSpace ? null : mesh.matrixWorld;
         const clip = worldSpace ? frustum
-          : localFrustum.setFromProjectionMatrix(localProjection.multiplyMatrices(projectionView, mesh.matrixWorld));
+          : localFrustum.setFromProjectionMatrix(localProjection.multiplyMatrices(projectionView, transform));
+        const x = camera.matrixWorld.elements[12], z = camera.matrixWorld.elements[14];
         let first = 0, last = rangeCount;
-        while (first < last && !intersects(bounds, first, clip)) first++;
-        while (last > first && !intersects(bounds, last - 1, clip)) last--;
+        while (first < last && !intersects(bounds, first, clip, transform, distanceSquared, x, z)) first++;
+        while (last > first && !intersects(bounds, last - 1, clip, transform, distanceSquared, x, z)) last--;
         firstIndex = first * INDICES_PER_RANGE;
         endIndex = Math.min(geometry.index.count, last * INDICES_PER_RANGE);
         lastView = worldSpace ? viewVersion : -1;
+        lastDistance = distanceSquared;
       }
       savedStart = geometry.drawRange.start;
       savedCount = geometry.drawRange.count;
@@ -82,8 +91,8 @@ export function createChunkCuller() {
       geometry.setDrawRange(start, Math.max(0, Math.min(endIndex, savedStart + savedCount) - start));
     }
 
-    mesh.onBeforeRender = (_renderer, _scene, camera) => trim(camera);
-    mesh.onBeforeShadow = (_renderer, _object, _camera, shadowCamera) => trim(shadowCamera);
+    mesh.onBeforeRender = (_renderer, _scene, camera) => trim(camera, viewDistanceSquared);
+    mesh.onBeforeShadow = (_renderer, _object, _camera, shadowCamera) => trim(shadowCamera, 0);
     mesh.onAfterRender = mesh.onAfterShadow = () => geometry.setDrawRange(savedStart, savedCount);
   };
 }

@@ -6,12 +6,13 @@
    v1 存档不删：读的时候按已知字段映射成 v2，再写回 v2 槽位。
    ============================================================ */
 
+import { AUTO_QUALITY_KEY, QUALITY_KEY, QUALITY_PRESETS } from './quality.js';
+
 const KEY = 'wuchen.save.v2';
 const LEGACY_KEY = 'wuchen.save.' + 'v' + 1;  // 旧档位名（迁移源）
 const VERSION = 2;
 
-/** 设置项的独立存储键（与 main.js / quality.js 共用同一份习惯） */
-const SETTING_KEYS = { quality: 'gta-cq.quality', sens: 'gta-cq.sens', invertY: 'gta-cq.invertY' };
+const SETTING_KEYS = { sens: 'gta-cq.sens', invertY: 'gta-cq.invertY' };
 
 /* ---------- 数值清洗：损坏的 localStorage 不应把 NaN / 字符串灌进游戏 ---------- */
 
@@ -95,11 +96,13 @@ const LEGACY_FIELDS = [
 
 /* ---------- 读设置（存档里存一份，跨设备/清缓存后还在） ---------- */
 function readSettings(getStorage) {
-  const out = { quality: 'high', sens: 1.0, invertY: false };
+  const out = { quality: null, autoQuality: null, sens: 1, invertY: false };
   try {
     const storage = getStorage();
-    const q = storage.getItem(SETTING_KEYS.quality);
-    if (q === 'low' || q === 'medium' || q === 'high') out.quality = q;
+    const q = storage.getItem(QUALITY_KEY);
+    if (Object.hasOwn(QUALITY_PRESETS, q)) out.quality = q;
+    const auto = storage.getItem(AUTO_QUALITY_KEY);
+    if (auto === '0' || auto === '1') out.autoQuality = auto === '1';
     const s = Number(storage.getItem(SETTING_KEYS.sens));
     if (Number.isFinite(s) && s > 0) out.sens = Math.min(2, Math.max(0.5, s));
     out.invertY = storage.getItem(SETTING_KEYS.invertY) === '1';
@@ -111,9 +114,8 @@ function writeSettings(getStorage, s) {
   if (!s) return;
   try {
     const storage = getStorage();
-    if (s.quality === 'low' || s.quality === 'medium' || s.quality === 'high') {
-      storage.setItem(SETTING_KEYS.quality, s.quality);
-    }
+    if (s.quality) storage.setItem(QUALITY_KEY, s.quality);
+    if (s.autoQuality != null) storage.setItem(AUTO_QUALITY_KEY, s.autoQuality ? '1' : '0');
     if (Number.isFinite(Number(s.sens))) {
       storage.setItem(SETTING_KEYS.sens, String(Math.min(2, Math.max(0.5, Number(s.sens)))));
     }
@@ -170,6 +172,7 @@ function saveGame(game, getStorage, catalog) {
     tutorialDone: !!game.tutorialDone,
     checkpoint: sanitizeCheckpoint(game.mission?.checkpoint, catalog),
     quality: st.quality,
+    autoQuality: st.autoQuality,
     sens: st.sens,
     invertY: st.invertY,
     waypoint: game.waypoint ? { x: Number(game.waypoint.x) || 0, z: Number(game.waypoint.z) || 0 } : null,
@@ -236,20 +239,23 @@ function applySave(game, d, getStorage, catalog) {
   game.waypoint = Number.isFinite(num(wp.x, NaN)) && Number.isFinite(num(wp.z, NaN))
     ? { x: num(wp.x, 0), z: num(wp.z, 0) } : null;
 
-  const quality = data.quality === 'low' || data.quality === 'medium' || data.quality === 'high'
-    ? data.quality : null;
+  const cur = readSettings(getStorage);
+  const savedQuality = typeof data.quality === 'string' && Object.hasOwn(QUALITY_PRESETS, data.quality) ? data.quality : null;
+  const quality = cur.quality ?? savedQuality;
+  const autoQuality = cur.autoQuality ?? (typeof data.autoQuality === 'boolean' ? data.autoQuality : null);
   const savedSens = data.sens == null ? null : numIn(data.sens, 1, 0.5, 2);
   const savedInvert = data.invertY == null ? null : !!data.invertY;
-  if (quality || savedSens != null || savedInvert != null) {
-    const cur = readSettings(getStorage);
+  if (quality || autoQuality != null || savedSens != null || savedInvert != null) {
     writeSettings(getStorage, {
-      quality: quality || cur.quality,
+      quality,
+      autoQuality,
       sens: savedSens ?? cur.sens,
       invertY: savedInvert ?? cur.invertY,
     });
   }
   game.savedSettings = {
     quality,
+    autoQuality,
     sens: savedSens,
     invertY: savedInvert,
   };
@@ -277,6 +283,7 @@ function migrateV1(old, getStorage) {
   d.checkpoint = null;
   const st = readSettings(getStorage);
   d.quality = st.quality;
+  d.autoQuality = st.autoQuality;
   d.sens = st.sens;
   d.invertY = st.invertY;
   d.waypoint = null;

@@ -68,6 +68,7 @@ const { createLightPools, poolColor, POOL_RANGE, POOL_CAP, STREAK_CAP } = await 
 const { cameraClearFraction } = await import('./render/camera-obstruction.js');
 const { createRenderMotion } = await import('./render/motion.js');
 const { createCityVegetation } = await import('./world/city-vegetation.js');
+const { buildIndexBounds, createChunkCuller } = await import('./render/chunk-culling.js');
 const { LAMP, DAY } = await import('./art/palette.js');
 
 let failed = 0;
@@ -466,6 +467,43 @@ const cs = createContactShadows(scene, { tier: 'high' });
   trees.sync(0, 0, 'high', eye);
   ok(mid?.count === 1 && plantedZ(mid) === 260, '恢复相机后重新剔除镜头外树冠');
   trees.dispose();
+}
+
+/* ---------------- 9. 街区绘制范围与阴影镜头 ---------------- */
+{
+  const geometry = new THREE.BufferGeometry();
+  const positions = [-40, 0, 40].flatMap((x) => [x - 1, -1, 0, x + 1, -1, 0, x, 1, 0]);
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setIndex(Array.from({ length: 3 * 128 * 3 }, (_, i) => Math.floor(i / (128 * 3)) * 3 + i % 3));
+  const mesh = new THREE.Mesh(geometry);
+  const steps = buildIndexBounds(geometry);
+  let bounds = steps.next();
+  while (!bounds.done) bounds = steps.next();
+  createChunkCuller()(mesh, bounds.value);
+
+  const view = new THREE.OrthographicCamera(-5, 5, 5, -5, 0.1, 100);
+  view.position.z = 6;
+  view.updateMatrixWorld();
+  mesh.onBeforeRender(null, null, view);
+  ok(geometry.drawRange.start === 384 && geometry.drawRange.count === 384, '街区只绘制主镜头能看到的几何段');
+  mesh.onAfterRender();
+
+  const light = view.clone();
+  light.position.x = 40;
+  light.updateMatrixWorld();
+  mesh.onBeforeShadow(null, mesh, view, light);
+  ok(geometry.drawRange.start === 768 && geometry.drawRange.count === 384, '镜头外的街区仍可为阴影镜头投影');
+  mesh.onAfterShadow();
+
+  const ray = new THREE.Raycaster(new THREE.Vector3(-40, 0, 6), new THREE.Vector3(0, 0, -1));
+  ok(ray.intersectObject(mesh).length > 0, '绘制结束后街区仍可在主镜头外被射线命中');
+  mesh.position.x = -40;
+  mesh.updateMatrixWorld();
+  mesh.onBeforeRender(null, null, view);
+  ok(geometry.drawRange.start === 768 && geometry.drawRange.count === 384, '街区移动后按实际世界位置剔除');
+  mesh.onAfterRender();
+  mesh.material.dispose();
+  geometry.dispose();
 }
 
 /* ---------------- 结果 ---------------- */

@@ -6,8 +6,7 @@
 import * as THREE from '../vendor/three.module.js';
 import { EffectComposer } from '../vendor/postprocessing/EffectComposer.js';
 import { RenderPass } from '../vendor/postprocessing/RenderPass.js';
-import { UnrealBloomPass } from '../vendor/postprocessing/UnrealBloomPass.js';
-import { OutputPass } from '../vendor/postprocessing/OutputPass.js';
+import { BloomOutputPass, SceneBloomPass } from './render/bloom-output.js';
 import './render/local-lights.js';
 import {
   G, initMap, buildColliderIndex, worldToCell, cellToWorld,
@@ -95,18 +94,12 @@ let camDistCur;
 
 const composer = new EffectComposer(renderer);
 const renderPass = new RenderPass(scene, camera);
-const bloomPass = new UnrealBloomPass(
+const bloomPass = new SceneBloomPass(
   new THREE.Vector2(window.innerWidth || 1280, window.innerHeight || 720),
   0.30, 0.45, 0.90
 );
-// The bloom levels only draw full-screen triangles and never sample depth.
-for (const target of [bloomPass.renderTargetBright, ...bloomPass.renderTargetsHorizontal, ...bloomPass.renderTargetsVertical]) {
-  target.depthBuffer = false;
-}
-const outputPass = new OutputPass();
-/* 胶片调色放在 OutputPass 之后（显示域）：
-   泛光在线性 HDR 上算，ACES 由 OutputPass 做，最后的 lift/gain/暗角/颗粒
-   都按显示域数值调 —— 这里可读性最高，也不改渲染器状态。 */
+const outputPass = new BloomOutputPass(bloomPass);
+// Bloom is composited in linear HDR, then ACES and sRGB run before film grading.
 const gradePass = createGradePass();
 let bloomBaseStrength = 0.30;   // 档位给的泛光强度（夜间会临时 +0.05）
 let bloomToneAcc = 0;
@@ -122,8 +115,7 @@ function resize() {
   camera.updateProjectionMatrix();
   renderer.setSize(w, h, false);
   composer.setSize(w, h);
-  const dpr = renderer.getPixelRatio();
-  bloomPass.setSize(Math.max(160, Math.floor(w * dpr * 0.5)), Math.max(120, Math.floor(h * dpr * 0.5)));
+  bloomPass.resolution.set(w, h);
 }
 resize();
 addEventListener('resize', resize);
@@ -485,9 +477,6 @@ function applyRenderScale() {
     renderer.setPixelRatio(dpr);
     // The composer also resizes its targets when the pixel ratio changes.
     composer.setPixelRatio(dpr);
-    const w = Math.max(320, window.innerWidth || 1280);
-    const h = Math.max(240, window.innerHeight || 720);
-    bloomPass.setSize(Math.max(160, Math.floor(w * dpr * 0.5)), Math.max(120, Math.floor(h * dpr * 0.5)));
   }
   updateScaleLabel();
 }

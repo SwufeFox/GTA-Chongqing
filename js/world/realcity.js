@@ -24,6 +24,7 @@ import { createTerrainMaterial } from '../art/terrain-material.js';
 import { createBuildingMaterial, FACADE, facadeOpening } from '../art/building-material.js';
 import { addBuildingRoof, addRoofFascia, roofPitch } from './building-roof.js';
 import { createCityVegetation } from './city-vegetation.js';
+import { buildIndexBounds, createChunkCuller } from '../render/chunk-culling.js';
 import { createRailNetwork, sampleTrack } from './rail-network.js';
 import { CHONGQING_BUILDINGS, addChongqingLandmark } from './chongqing-landmarks.js';
 import { ASPHALT_LIFT, WALK_LIFT } from './streets.js';
@@ -476,6 +477,7 @@ export function buildRealCity(scene, map, opts = {}) {
   const ownedTextures = [];
   const ownedMaterials = [];
   const chunkGroups = new Map();
+  const cullChunkMesh = createChunkCuller();
   const colliders = [];
   const buildingHeights = [];
   const landmarks = {};
@@ -2595,7 +2597,7 @@ export function buildRealCity(scene, map, opts = {}) {
     delete chunk.meshes[name];
   }
 
-  function installChunkMesh(chunk, name, geo) {
+  function installChunkMesh(chunk, name, geo, indexBounds) {
     if (!geo) return;
     if (name === 'ground' && !chunk.meshes.ground) distantTerrain.dirty = true;
     removeChunkMesh(chunk, name);
@@ -2604,11 +2606,17 @@ export function buildRealCity(scene, map, opts = {}) {
     mesh.matrixAutoUpdate = false;
     mesh.castShadow = quality !== 'low' && castsChunkShadow(name);
     mesh.receiveShadow = true;
+    if (indexBounds) cullChunkMesh(mesh, indexBounds);
     chunk.meshes[name] = mesh;
     chunk.group.add(mesh);
     const site = sitesByChunk.get(chunkIndex(chunk.cx, chunk.cy));
     if (name === 'prop' && site) landmarks[site.id].mesh = mesh;
     if (mesh.castShadow && nearShadow(chunk)) sun.shadow.needsUpdate = true;
+  }
+
+  function* buildChunkMesh(chunk, name, builder) {
+    const geometry = yield* builder.buildSteps();
+    if (geometry) installChunkMesh(chunk, name, geometry, yield* buildIndexBounds(geometry));
   }
 
   function castsChunkShadow(name) {
@@ -2758,10 +2766,8 @@ export function buildRealCity(scene, map, opts = {}) {
       }
     }
     for (const name of Object.keys(builders)) {
-      const geo = yield* builders[name].buildSteps();
-      if (name === 'ground') chunk.groundBuilder = null;
+      yield* buildChunkMesh(chunk, name, builders[name]);
       builders[name] = null;
-      installChunkMesh(chunk, name, geo);
       if (name === 'prop') chunk.lamps = lamps;
       yield;
     }
@@ -2802,7 +2808,7 @@ export function buildRealCity(scene, map, opts = {}) {
       addBuildingDetails(builder, record, streetIndex);
       if (++work % 8 === 0) yield;
     }
-    installChunkMesh(chunk, 'details', yield* builder.buildSteps());
+    yield* buildChunkMesh(chunk, 'details', builder);
     chunk.detailed = true;
   }
 

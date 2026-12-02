@@ -11,7 +11,7 @@ export const hotMoney = {
   guards: [point(-600, 3432), point(-588, 3432)],
   drop: handoff,
   dropRoad: point(-485.38, 713.91),
-  dropWalk: [point(-484, 714), point(-468, 715), point(-438, 715), point(-428, 708), handoff],
+  dropWalk: [point(-484, 714), point(-468, 715), point(-438, 715), point(-436, 709.3), point(-428, 708), handoff],
 };
 
 export const storySites = { hotMoney, bridge };

@@ -79,8 +79,9 @@ export function createSimulation(game, systems) {
     if (game.mode !== 'play') return;
 
     const player = game.player;
+    const onStreet = !game.transit?.active;
     const wasDriving = !!player.inVehicle;
-    if (!wasDriving) systems.updatePlayer(player, dt);
+    if (!wasDriving && onStreet) systems.updatePlayer(player, dt);
     if (game.mode !== 'play') return;
 
     if (player.inVehicle) {
@@ -106,7 +107,7 @@ export function createSimulation(game, systems) {
       systems.maintainPedDensity(game.wanted >= 5 ? 10 : game.wanted >= 4 ? 14 : game.wanted >= 2 ? 24 : 42);
       pedElapsed = 0;
     }
-    systems.updatePickups(dt);
+    if (onStreet) systems.updatePickups(dt);
 
     trafficElapsed += dt;
     if (trafficElapsed >= TRAFFIC_PERIOD) {
@@ -124,8 +125,10 @@ export function createSimulation(game, systems) {
     systems.updatePolice(dt);
     if (game.mode !== 'play') return;
 
-    systems.updateStreetMarkers();
-    systems.updateStreetCash(dt);
+    if (onStreet) {
+      systems.updateStreetMarkers();
+      systems.updateStreetCash(dt);
+    }
     paintElapsed += dt;
     if (paintElapsed >= PAINT_PERIOD) {
       systems.updatePaint(paintElapsed);
@@ -135,9 +138,11 @@ export function createSimulation(game, systems) {
     systems.updateWanted(dt);
     if (game.wanted > lastDispatchWanted) systems.dispatchWanted(game.wanted);
     lastDispatchWanted = game.wanted;
-    systems.updateJobs(dt);
-    systems.updateMission(dt);
-    if (game.mode === 'play') updateArrest(player, dt);
+    if (onStreet) {
+      systems.updateJobs(dt);
+      systems.updateMission(dt);
+      if (game.mode === 'play') updateArrest(player, dt);
+    }
   }
 
   return {

@@ -414,7 +414,7 @@ function applyRainUniforms() {
   const p = G.player;
   if (cam) u.uCam.value.copy(cam);
   else if (p) u.uCam.value.set(p.x, p.y + 4, p.z);
-  const rain = rainAmount();
+  const rain = G.transit?.underground ? 0 : rainAmount();
   u.uAmount.value = rain;
   rainLines.visible = rain > 0.01;
 }

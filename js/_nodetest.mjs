@@ -72,6 +72,8 @@ const { G, buildColliderIndex, circleVsBox, isDrivableAt, lineOfSight } = await 
 const { hillsideStairsFor, riverEmbankmentsFor, terrainHeightAt, surfaceHeightAt } = await import('./world/terrain.js');
 const { canStepOnSurface } = await import('./world/vehicle-transfer.js');
 const { createRoadGuide, updateRoadGuide } = await import('./mission/road-guide.js');
+const { createTransit } = await import('./world/transit.js');
+const { sampleTrack } = await import('./world/rail-network.js');
 
 let fail = 0;
 const ok = (n, c, e = '') => { if (c) console.log(`  ok   ${n}${e ? '  ' + e : ''}`); else { console.log(`  FAIL ${n} ${e}`); fail++; } };
@@ -292,12 +294,50 @@ const spawnGround = groundMesh(city, START_WORLD);
 ok('独立城市从出生点加载', spawnGround && !groundMesh(city, G.player));
 
 G.map = map;
+console.log('\n== 重庆轨道交通 ==');
+{
+  const rail = createTransit(scene, city.railNetwork, {
+    roads: net, isLand: isDrivableAt, groundAt: (x, z) => surfaceHeightAt(map, x, z), colliders: index,
+  }, (actor, x, z, y) => { Object.assign(actor, { x, z, y }); });
+  ok('1、2 号线的 32 个车站有可用出入口', rail.stations.length === 32, String(rail.stations.length));
+  const liziba = rail.stations.find((stop) => stop.name === '李子坝');
+  ok('李子坝双线穿楼并有站台净空', liziba?.platforms.length === 2 && liziba.platforms.every(({ track, stop }) => {
+    const pose = sampleTrack(track, stop.s, {});
+    const ground = terrainHeightAt(map, pose.x, pose.z);
+    return pose.mode === 'passage' && pose.y > ground + 12;
+  }));
+  for (const line of rail.lines) {
+    const start = rail.stations.find((station) => station.line === line && station.name === (line.id === '1' ? '朝天门' : '李子坝'));
+    if (!start) continue;
+    const rider = { x: start.x, y: start.y, z: start.z, alive: true, grounded: true, obj: new THREE.Object3D() };
+    const camera = new THREE.PerspectiveCamera();
+    rail.update(rider, 0);
+    ok(`${line.name}入口进站并切到站台`, rail.interact(rider) === '已进站' && rail.cameraPose(camera));
+    if (line.id === '1') ok('朝天门地铁站台在地面下', camera.position.y < start.y - 4);
+    let time = 0;
+    while (!rail.hint(rider)?.includes('E 上车') && time < 90) rail.update(rider, ++time);
+    const boarding = rail.interact(rider), boardedX = rider.x, boardedZ = rider.z;
+    const safeSave = rail.savePosition();
+    ok(`${line.name}列车到站可以上车，存档在街面`, boarding === '已上车' && safeSave === start);
+    rail.interact(rider);
+    let moving = false;
+    for (let end = time + 165; time < end && rail.active;) {
+      rail.update(rider, time += 0.5);
+      if (rail.active && Math.hypot(rider.x - boardedX, rider.z - boardedZ) > 45) moving = true;
+    }
+    const exit = rail.stations.find((station) => station.x === rider.x && station.z === rider.z);
+    ok(`${line.name}按真实轨道行驶并在相邻一站下车`, moving && !rail.active && exit?.line === line && exit !== start &&
+      start.platforms.some(({ track, stop }) => track.stops[track.stops.indexOf(stop) + 1]?.name === exit.name));
+    rail.reset(rider);
+  }
+  rail.dispose();
+}
 const otherMap = {
   ...map,
   height: Float32Array.from(map.height, (_, i) => 30 + 8 * (i % MAP_W)),
   cells: new Uint8Array(map.cells.length).fill(CELL_LAND),
   dist: new Int16Array(map.dist.length).fill(-1),
-  roads: [], railways: [], buildings: [], water: [], landcover: [],
+  roads: [], railways: [], transit: [], buildings: [], water: [], landcover: [],
 };
 const tracked = { ...START_WORLD };
 const other = buildCity(new THREE.Scene(), otherMap, { quality: 'low', playerPos: tracked, deferChunks: true });

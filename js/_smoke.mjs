@@ -30,6 +30,20 @@ check('陆地占比合理', land > 500000 && land < 650000, `land=${land}`);
 check('有江有山', water > 30000 && water < 70000, `water=${water}`);
 check('道路覆盖足够', road > 150000 && road < 190000, `road=${road}`);
 
+const changbin = map.buildings.find(({ id }) => id === 'way/704006717');
+check('长滨大楼保留测绘转角', changbin?.outline.length >= 12, `${changbin?.outline.length ?? 0} 点`);
+check('测绘屋顶保留坡形和材料', map.buildings.some((b) => b.roofShape === 'hipped' && b.roofHeight > 0)
+  && map.buildings.some((b) => b.roofMaterial === 'roof_tiles'));
+const crystal = map.buildings.find(({ id }) => id === 'way/661717188');
+check('朝天门水晶连廊保留实测架空高度', crystal?.minHeightMeters === 250 && crystal.heightMeters === 276.5);
+for (const [number, count, first, last] of [['1', 17, '磁器口', '朝天门'], ['2', 15, '较场口', '马王场']]) {
+  const line = map.transit.find(({ id }) => id === number);
+  const track = line?.tracks[0], reverse = line?.tracks[1];
+  check(`${number} 号线保留双向测绘车站`, track?.stops.length === count && reverse?.stops.length === count &&
+    track.stops[0].name === first && track.stops.at(-1).name === last &&
+    track.stops.every((stop, i) => stop.name === reverse.stops[count - i - 1].name));
+}
+
 console.log('\n== 高度场 ==');
 let hmin = Infinity, hmax = -Infinity, hsum = 0, hn = 0;
 const at = (cx, cy) => map.height[cy * MAP_W + cx];

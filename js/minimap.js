@@ -252,8 +252,10 @@ export function buildMinimapBase(map, city = null) {
   for (const building of map.buildings) {
     const h = building.heightMeters || 6;
     const path = h > 80 ? high : h > 24 ? mid : low;
-    polygonPath(path, building.outline);
-    for (const hole of building.holes || []) polygonPath(path, hole);
+    for (const { outer, holes } of building.polygons || [{ outer: building.outline, holes: building.holes || [] }]) {
+      polygonPath(path, outer);
+      for (const hole of holes) polygonPath(path, hole);
+    }
   }
   baseCtx.save();
   baseCtx.fillStyle = 'rgba(20,24,31,0.78)';
@@ -267,6 +269,34 @@ export function buildMinimapBase(map, city = null) {
   baseCtx.stroke(low);
   baseCtx.stroke(mid);
   baseCtx.stroke(high);
+  baseCtx.restore();
+
+  const operating = new Set((map.transit || []).map((line) => line.name));
+  const otherTracks = new Path2D();
+  for (const line of map.railways || []) {
+    if (!/^(rail|subway|monorail|light_rail)$/.test(line.kind) || operating.has(line.name)) continue;
+    polygonPath(otherTracks, line.centerline, false);
+  }
+  baseCtx.save();
+  baseCtx.lineWidth = 0.65;
+  baseCtx.strokeStyle = 'rgba(162,180,197,0.43)';
+  baseCtx.setLineDash([1.3, 1.35]);
+  baseCtx.stroke(otherTracks);
+  for (const { tracks, color } of map.transit || []) {
+    const { points, spans } = tracks[0];
+    const aerial = new Path2D(), underground = new Path2D();
+    for (const { from, to, mode } of spans) {
+      const path = mode === 'tunnel' ? underground : aerial;
+      path.moveTo(baseX(points[from][0]), baseY(points[from][1]));
+      for (let i = from + 1; i <= to; i++) path.lineTo(baseX(points[i][0]), baseY(points[i][1]));
+    }
+    baseCtx.lineWidth = 1.25;
+    baseCtx.strokeStyle = color;
+    baseCtx.setLineDash([]);
+    baseCtx.stroke(aerial);
+    baseCtx.setLineDash([2.8, 1.65]);
+    baseCtx.stroke(underground);
+  }
   baseCtx.restore();
 
   // 塔楼顶部亮标
@@ -349,6 +379,7 @@ function drawMinimapMarkers(ctx, size, px, py, viewScale, K) {
   }
 
   for (const m of G.markers) marker(m.x, m.z, m.color || '#ffd23d', 4.2);
+  for (const station of G.transit?.stations ?? []) marker(station.x, station.z, station.line.color, 2.8);
   if (guide?.footpath && p.inVehicle) marker(guide.goal.x, guide.goal.z, '#3df0ff', 4.2);
   if (G.jobMarker && G.jobMarker !== gps) marker(G.jobMarker.x, G.jobMarker.z, '#ffd23d', 5.2);
   if (gps && gps !== G.jobMarker) {
@@ -632,6 +663,24 @@ function drawLandmarkLabels(ctx, L, boxes) {
   }
 }
 
+function drawTransitLabels(ctx, L, boxes) {
+  for (const station of G.transit?.stations ?? []) {
+    const [x, y] = viewToMap(L, baseX(station.x), baseY(station.z));
+    if (x < L.mapX || x > L.mapX + L.mapW || y < L.mapY || y > L.mapY + L.mapH) continue;
+    ctx.beginPath(); ctx.arc(x, y, 3.9, 0, Math.PI * 2);
+    ctx.fillStyle = station.line.color;
+    ctx.strokeStyle = '#0b1420'; ctx.lineWidth = 1.5;
+    ctx.fill(); ctx.stroke();
+    if (view.zoom < 1.35 && station.name !== '李子坝') continue;
+    const font = `11px ${FONT}`;
+    ctx.font = font;
+    const w = ctx.measureText(station.name).width + 4;
+    if (overlaps(boxes, x + 8 + w * 0.5, y, w, 14)) continue;
+    drawMapText(ctx, station.name, x + 8, y, { font, align: 'left', color: '#e4eff5', outline: '#09121c', lineWidth: 2.2 });
+    boxes.push({ x: x + 8 + w * 0.5, y, w, h: 14 });
+  }
+}
+
 function drawPoiLabels(ctx, L, boxes) {
   if (view.zoom < 1.45) return;
   const kinds = /station|terminal|ferry|bus_stop|museum|attraction|historic|viewpoint|park|hospital|university|college/;
@@ -766,11 +815,13 @@ function drawPanel(ctx, L) {
   ctx.font = `10px ${FONT}`;
   ctx.fillStyle = 'rgba(140,180,210,0.55)';
   ctx.fillText('地标 / 区域', x, y);
+  const transit = baseMap.transit || [];
+  const legend = transit.length > 0 && L.panelH >= 200;
   y += 14;
 
   ctx.font = `12px ${FONT}`;
   for (const landmark of LANDMARKS) {
-    if (y > L.panelY + L.panelH - 56) break;
+    if (y > L.panelY + L.panelH - (legend ? 83 : 56)) break;
     const style = LANDMARK_STYLE[landmark.kind] || { color: '#8dd8ff', glyph: '·' };
     ctx.fillStyle = style.color;
     ctx.fillText(style.glyph, x, y);
@@ -785,6 +836,17 @@ function drawPanel(ctx, L) {
   }
 
   const bottom = L.panelY + L.panelH - 18;
+  if (legend) {
+    ctx.font = `11px ${FONT}`;
+    let at = x;
+    for (const line of transit) {
+      ctx.fillStyle = line.color;
+      ctx.fillRect(at, bottom - 53, 10, 2);
+      ctx.fillStyle = '#c0d5e5';
+      ctx.fillText(line.name, at + 14, bottom - 49);
+      at += 72;
+    }
+  }
   ctx.font = `10px ${FONT}`;
   ctx.fillStyle = 'rgba(140,180,210,0.62)';
   ctx.fillText('© OpenStreetMap contributors · ODbL 1.0', x, bottom - 22);
@@ -819,6 +881,7 @@ export function drawBigMap(canvas) {
   const boxes = [];
   drawRiverLabels(ctx, L, boxes);
   drawDistrictLabels(ctx, L, boxes);
+  drawTransitLabels(ctx, L, boxes);
   drawPoiLabels(ctx, L, boxes);
   drawLandmarkLabels(ctx, L, boxes);
   drawDynamic(ctx, L, boxes);
@@ -949,6 +1012,18 @@ export function attachMapControls(canvas, opts = {}) {
       if (!p0) return;
       const world = bigMapPointToWorld(canvas, p0.px, p0.py);
       if (!world) { onToast?.('点在地图上', '右侧是地标档案'); return; }
+      const L = bigMapLayout(canvas.width, canvas.height);
+      let stop, distance = 8 ** 2;
+      for (const station of G.transit?.stations ?? []) {
+        const [x, y] = viewToMap(L, baseX(station.x), baseY(station.z));
+        const d2 = (x - p0.px) ** 2 + (y - p0.py) ** 2;
+        if (d2 < distance) { stop = station; distance = d2; }
+      }
+      if (stop) {
+        onWaypoint?.({ x: stop.x, z: stop.z, station: `${stop.line.name} ${stop.name}` });
+        schedule();
+        return;
+      }
       onWaypoint?.(world);
       schedule();
     }, CLICK_DELAY);

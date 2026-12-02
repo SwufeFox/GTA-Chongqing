@@ -19,6 +19,7 @@ export const G = {
   /* 地图与几何 */
   map: null,            // buildMap() 结果
   colliders: null,      // 空间哈希碰撞索引
+  transit: null,        // 轨道线路、列车时刻和乘车状态
 
   /* 玩家 */
   player: null,

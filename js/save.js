@@ -137,6 +137,7 @@ function snapshotAssets(assets) {
 
 function saveGame(game, getStorage, catalog) {
   const st = readSettings(getStorage);
+  const stationExit = game.transit?.savePosition();
   const data = {
     v: VERSION,
     chapterIndex: game.chapterIndex,
@@ -147,9 +148,9 @@ function saveGame(game, getStorage, catalog) {
     ammo: { pistol: 0, smg: 0, shotgun: 0, rifle: 0, sniper: 0, ...(game.ammo || {}) },
     health: game.player?.health ?? 100,
     armor: game.player?.armor ?? 0,
-    x: game.player?.x ?? 0,
-    z: game.player?.z ?? 0,
-    y: game.player?.inVehicle?.y ?? game.player?.y,
+    x: stationExit?.x ?? game.player?.x ?? 0,
+    z: stationExit?.z ?? game.player?.z ?? 0,
+    y: stationExit?.y ?? game.player?.inVehicle?.y ?? game.player?.y,
     radioIndex: game.radioIndex,
     time: game.time,
     timeOfDay: game.timeOfDay,

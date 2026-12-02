@@ -7,6 +7,7 @@
     "sidewalk": { "url": "assets/textures/sidewalk.webp", "colorSpace": "srgb", "repeat": [1, 1] },
     "facade_glass": { "url": "assets/textures/facade_glass.webp", "colorSpace": "srgb", "repeat": [1, 1] },
     "facade_concrete": { "url": "assets/textures/facade_concrete.webp", "colorSpace": "srgb", "repeat": [1, 1] },
-    "facade_oldtown": { "url": "assets/textures/facade_oldtown.webp", "colorSpace": "srgb", "repeat": [1, 1] }
+    "facade_oldtown": { "url": "assets/textures/facade_oldtown.webp", "colorSpace": "srgb", "repeat": [1, 1] },
+    "tree_canopy": { "url": "assets/textures/tree_canopy.webp", "colorSpace": "srgb" }
   }
 }

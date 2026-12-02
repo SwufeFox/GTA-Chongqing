@@ -5,7 +5,7 @@
    · 道路：OSM 中心线挤出，真实宽度 / 桥面 / 隧道
    · 建筑：OSM 足迹挤出，高度读标签，缺失时确定性回退
    · 水系：OSM 多边形三角化，单独一张合并网格
-   · 街区细节：路灯 / 行道树 / 桥栏 / 挡土墙，全部顶点色合并
+   · 街区细节：近景立面和树冠按距离细化，路灯、桥栏和挡墙并入分块网格
    只有玩家附近的块会生成网格；远处块按需建造、离开后释放。
    ============================================================ */
 
@@ -21,6 +21,11 @@ import { DAY, DUSK, NIGHT, BLOOM, EXPOSURE } from '../art/palette.js';
 import { createRiverMaterial } from '../art/river-material.js';
 import { addRoadPaint } from '../art/road-markings.js';
 import { createTerrainMaterial } from '../art/terrain-material.js';
+import { createBuildingMaterial, FACADE, facadeOpening } from '../art/building-material.js';
+import { addBuildingRoof, addRoofFascia, roofPitch } from './building-roof.js';
+import { createCityVegetation } from './city-vegetation.js';
+import { createRailNetwork, sampleTrack } from './rail-network.js';
+import { CHONGQING_BUILDINGS, addChongqingLandmark } from './chongqing-landmarks.js';
 import { ASPHALT_LIFT, WALK_LIFT } from './streets.js';
 import { texture } from '../assets.js';
 import { authoredSites, storySites, storyStairs, storyTreadHeight } from './storysites.js';
@@ -58,6 +63,15 @@ const FRONTAGE_ROADS = new Set([
   'primary', 'primary_link', 'secondary', 'secondary_link', 'tertiary', 'tertiary_link',
   'residential', 'living_street', 'unclassified', 'service',
 ]);
+const RESIDENTIAL = /^(residential|apartments|house|detached|dormitory|terrace|hotel)$/;
+const COMMERCIAL = /^(commercial|retail|shop|supermarket|marketplace)$/;
+const WALL_PALETTE = ['#eee8dd', '#ded9d0', '#d6e1df', '#e2ddcf', '#e9e1d6', '#efefed'];
+const SHOP_COLORS = ['#695144', '#42645a', '#6e5e3d', '#475971', '#654f5b'];
+const BAY_WIDTH = [2.7, 2.65, 2.9, 3.4, 2.65, 3.75];
+const UNTAGGED_FACADES = [FACADE.plaster, FACADE.apartment, FACADE.brick, FACADE.plaster];
+const LIZIBA_BUILDING = 'way/481835399';
+const HONGYA_DONG = 'way/939578294';
+const GLASS_TINTS = ['#a2b8c4', '#a7b8c1', '#b7c8ce', '#acbac0', '#a6bbbd', '#b1c5d4'];
 
 function roadWidth(road) {
   return Math.max(2.2, road.widthMeters || 4);
@@ -112,6 +126,7 @@ class GeoBuilder {
     this.uv = textured ? new Float32Array(0) : null;
     this.surface = surface === 'ground' ? new Uint8Array(0) : null;
     this.paint = surface === 'road' ? new Uint16Array(0) : null;
+    this.facade = surface === 'building' ? new Uint8Array(0) : null;
     this.col = new Float32Array(0);
     this.idx = [];
     this.count = 0;
@@ -125,6 +140,7 @@ class GeoBuilder {
     if (this.uv) this.uv = growAttribute(this.uv, capacity * 2);
     if (this.surface) this.surface = growAttribute(this.surface, capacity * 4);
     if (this.paint) this.paint = growAttribute(this.paint, capacity * 3);
+    if (this.facade) this.facade = growAttribute(this.facade, capacity);
   }
 
   vertex(x, y, z, nx, ny, nz, u, v, color, plant, rock, silt) {
@@ -155,6 +171,7 @@ class GeoBuilder {
   }
   triangle(a, b, c) { this.idx.push(a, b, c); }
   quad(a, b, c, d) { this.idx.push(a, b, c, a, c, d); }
+  styleFaces(first, style) { this.facade.fill(style, first, this.count); }
   get empty() { return this.idx.length === 0; }
   build() {
     const steps = this.buildSteps();
@@ -187,6 +204,7 @@ class GeoBuilder {
       geo.setAttribute('terrainSurface', new THREE.BufferAttribute(this.surface.subarray(0, this.count * 4), 4, true));
     }
     if (this.paint) geo.setAttribute('roadMarking', new THREE.BufferAttribute(this.paint.subarray(0, this.count * 3), 3));
+    if (this.facade) geo.setAttribute('facadeStyle', new THREE.BufferAttribute(this.facade.subarray(0, this.count), 1));
     geo.setIndex(yield* buildIndex(this.idx, this.count > 65000 ? Uint32Array : Uint16Array));
     geo.boundingBox = new THREE.Box3(new THREE.Vector3(minX, minY, minZ), new THREE.Vector3(maxX, maxY, maxZ));
     geo.boundingSphere = geo.boundingBox.getBoundingSphere(new THREE.Sphere());
@@ -401,6 +419,8 @@ export function buildRealCity(scene, map, opts = {}) {
   const shore = riverShoreFor(map);
   const embankments = riverEmbankmentsFor(map);
   const hillsideStairs = hillsideStairsFor(map);
+  const lizibaOutline = map.buildings.find((building) => building.id === LIZIBA_BUILDING)?.outline;
+  const railNetwork = createRailNetwork(map.transit || [], terrainHeightAtRaw, lizibaOutline);
   const shoreCellsByChunk = new Map();
   for (const cell of shore?.heightTiles.keys() ?? []) {
     const key = chunkIndex(Math.floor((cell % MAP_W) / CHUNK_CELLS), Math.floor(cell / MAP_W / CHUNK_CELLS));
@@ -458,7 +478,6 @@ export function buildRealCity(scene, map, opts = {}) {
     return t;
   };
   const texAsphalt = ownTexture(assetTexture('asphalt') || canvasTexture('asphalt'), 4);
-  const texFacade = ownTexture(assetTexture('facade_concrete') || canvasTexture('facade'), 12.8);
   const texGround = ownTexture(canvasTexture('ground'), 9);
 
   const matGround = createTerrainMaterial(texGround);
@@ -468,15 +487,15 @@ export function buildRealCity(scene, map, opts = {}) {
     polygonOffset: true, polygonOffsetFactor: -1.5, polygonOffsetUnits: -1.5,
   });
   addRoadPaint(matRoad);
-  const matBuilding = new THREE.MeshStandardMaterial({
-    map: texFacade, vertexColors: true, roughness: 0.86, metalness: 0.02,
-    emissive: 0xffc48a, emissiveIntensity: 0,
-  });
+  const facadeMaterial = createBuildingMaterial();
+  const matBuilding = facadeMaterial.material;
+  const vegetation = createCityVegetation(assetTexture('tree_canopy'));
+  group.add(vegetation.group);
   const matProp = new THREE.MeshStandardMaterial({
     vertexColors: true, roughness: 0.8, metalness: 0.05,
   });
   // 沥青标线由路面材质绘制，斑马线与停车线合并进同一个网格。
-  ownedMaterials.push(matGround, matRoad, matBuilding, matProp);
+  ownedMaterials.push(matGround, matRoad, matBuilding, facadeMaterial.lowMaterial, matProp);
 
   /* ---------------- 天空 / 光照 ---------------- */
   const skyGeo = new THREE.SphereGeometry(4200, 24, 12);
@@ -593,12 +612,6 @@ export function buildRealCity(scene, map, opts = {}) {
     sitesByChunk.set(key, { ...site, solids: prepareSiteSolids(site.blocks) });
     occAdd({ ...site.reserve, owner: site });
   }
-  for (const building of map.buildings) {
-    for (const { outer } of building.polygons || [{ outer: building.outline }]) {
-      occAdd({ ...boxOfRing(outer), owner: building });
-    }
-  }
-
   const buildRejects = { clean: 0, ring: 0, ok: 0 };
 
   /* ---------------- 索引：建筑 / 道路 / 绿地 ---------------- */
@@ -608,14 +621,16 @@ export function buildRealCity(scene, map, opts = {}) {
     for (const polygon of polygons) {
       const record = prepareBuilding(building, polygon);
       if (!record) continue;
-      const { x, z, height, wallBottom, roofY, ring, holes, bounds } = record;
+      const { x, z, height, wallBottom, roofY, rings, bounds, concave, overhead } = record;
       const key = chunkKeyAtWorld(x, z);
       let list = buildingsByChunk.get(key);
       if (!list) buildingsByChunk.set(key, list = []);
       list.push(record);
       buildingHeights.push({ x, z, h: height });
-      if (holes.length || overlapsSite(bounds.x0, bounds.z0, bounds.x1, bounds.z1)) {
-        addCourtyardColliders(ring, holes, bounds, wallBottom, roofY);
+      if (overhead) continue;
+      occAdd({ ...bounds, owner: building });
+      if (concave || rings.length > 1 || overlapsSite(bounds.x0, bounds.z0, bounds.x1, bounds.z1)) {
+        addFootprintColliders(rings, wallBottom, roofY);
       } else {
         addBuildingCollider(bounds.x0, bounds.z0, bounds.x1, bounds.z1, wallBottom, roofY);
       }
@@ -674,8 +689,6 @@ export function buildRealCity(scene, map, opts = {}) {
     }
   }
 
-  /* 铁路 / 单轨 / 地铁：按块索引。地面线铺设轨道，高架线生成桥梁 + 支柱，
-     地下线只在站体附近露出（这里先跳过，避免在街面上画出看不见的隧道）。 */
   /* ---------------- 路口索引 ----------------
      斑马线必须画在真实岔口上。OSM 把路口两侧的 way 拆开，共享节点即路口；
      一个 2.5 m 量化格里出现 ≥3 条不同 way，说明这里确实是个岔口。
@@ -833,17 +846,31 @@ export function buildRealCity(scene, map, opts = {}) {
   }
 
   const railByChunk = new Map();
+  function indexRail(a, b, line, grade) {
+    const key = chunkKeyAtWorld((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5);
+    let list = railByChunk.get(key);
+    if (!list) railByChunk.set(key, list = []);
+    list.push({ a, b, line, grade });
+  }
+  const servicedLines = new Set();
+  for (const { name, kind, tracks } of railNetwork) {
+    servicedLines.add(name);
+    for (const { points } of tracks) {
+      for (let i = 1; i < points.length; i++) {
+        const a = points[i - 1], b = points[i];
+        if (a.mode === 'tunnel') continue;
+        const passage = a.mode === 'passage';
+        const bridge = passage || a.mode === 'bridge' || Math.max(a.y - a.ground, b.y - b.ground) > 2.5;
+        indexRail([a.x, a.z], [b.x, b.z], { kind, bridge, passage, layer: a.layer }, { a, b });
+      }
+    }
+  }
   for (const line of map.railways || []) {
-    if (line.tunnel || line.layer < 0) continue;
+    if (line.tunnel || line.layer < 0 || servicedLines.has(line.name)) continue;
     const pts = line.centerline;
     if (!pts || pts.length < 2) continue;
     for (let i = 1; i < pts.length; i++) {
-      const mx = (pts[i - 1][0] + pts[i][0]) / 2;
-      const mz = (pts[i - 1][1] + pts[i][1]) / 2;
-      const key = chunkKeyAtWorld(mx, mz);
-      let list = railByChunk.get(key);
-      if (!list) railByChunk.set(key, list = []);
-      list.push({ line, a: pts[i - 1], b: pts[i] });
+      indexRail(pts[i - 1], pts[i], line);
     }
   }
 
@@ -967,7 +994,8 @@ export function buildRealCity(scene, map, opts = {}) {
   }
 
   /* ---------------- 块几何 ---------------- */
-  const chunkMaterials = { ground: matGround, road: matRoad, building: matBuilding, prop: matProp, details: matProp };
+  const chunkMaterials = { ground: matGround, road: matRoad,
+    building: quality === 'low' ? facadeMaterial.lowMaterial : matBuilding, prop: matProp, details: matProp };
 
   const groundColors = [];
   groundColors[LAND_COVER.unknown] = hexToLinear('#7c8165');
@@ -1759,7 +1787,6 @@ export function buildRealCity(scene, map, opts = {}) {
      ------------------------------------------------------------ */
   const RAIL_COL = {
     ballast: '#585349',
-    sleeper: '#6a5f52',
     // 钢轨顶面是磨光的：反照率不高，天光靠金属度抬；这里压到 #6e7378，
     // 否则在阳光直射下会变成一条刺眼的白楔子（上一版 #9aa0a4 就是这个毛病）。
     steel: '#6e7378',
@@ -1767,32 +1794,23 @@ export function buildRealCity(scene, map, opts = {}) {
     pier: '#a3a5a7',
   };
 
-  function addRailSegment(propBuilder, a, b, line) {
+  function addRailSegment(propBuilder, a, b, line, grade) {
     const dx = b[0] - a[0], dz = b[1] - a[1];
     const len = Math.hypot(dx, dz);
     if (len < 0.6) return;
     const nx = -dz / len, nz = dx / len;
     const monorail = line.kind === 'monorail';
-    const halfGauge = monorail ? 0.0 : 0.72;
-    const deckHalf = monorail ? 1.5 : 2.6;
+    const deckHalf = monorail ? 0.43 : 2.6;
     const elevated = line.bridge || line.layer > 0;
-    const surfaceY = (x, z) => terrainHeightAt(x, z);
-    /* 高架净空：单轨/铁路在重庆普遍 10–14 m。
-       关键：桥面高度必须按**沿线墩位**插值，而不是「每个顶点各自加固定抬升」——
-       后者会让梁面沿坡面上下锯齿（每个顶点都贴着起伏的地面 +11.5 m）。
-       这里用两端中点处的地面高程做线性插值，得到平顺的刚性梁。 */
-    const clearance = monorail ? 11.5 : 12.5;
-    const lift = elevated ? clearance + Math.max(0, line.layer) * 1.2 : 0.12;
-    const midAx = a[0], midAz = a[1], midBx = b[0], midBz = b[1];
-    const deckA = surfaceY(midAx, midAz) + lift;
-    const deckB = surfaceY(midBx, midBz) + lift;
+    const surfaceY = terrainHeightAtRaw;
+    const lift = elevated ? (monorail ? 11.5 : 12.5) + Math.max(0, line.layer) * 1.2 : 0.12;
+    const railLift = monorail ? 0 : 0.12;
+    const deckA = grade ? grade.a.y - railLift : surfaceY(a[0], a[1]) + lift;
+    const deckB = grade ? grade.b.y - railLift : surfaceY(b[0], b[1]) + lift;
     const liftY = (x, z) => {
-      if (!elevated) return surfaceY(x, z) + lift;
-      // 沿 a→b 的投影参数，插值到刚性桥面
-      const vx = b[0] - a[0], vz = b[1] - a[1];
-      const l2 = vx * vx + vz * vz || 1;
-      const t = clamp(((x - a[0]) * vx + (z - a[1]) * vz) / l2, 0, 1);
-      return deckA + (deckB - deckA) * t;
+      if (!grade && !elevated) return surfaceY(x, z) + lift;
+      const t = clamp(((x - a[0]) * dx + (z - a[1]) * dz) / (len * len), 0, 1);
+      return lerp(deckA, deckB, t);
     };
 
     const ballast = hexToLinear(RAIL_COL.ballast);
@@ -1811,9 +1829,8 @@ export function buildRealCity(scene, map, opts = {}) {
     propBuilder.vertex(bL[0], liftY(bL[0], bL[1]), bL[1], 0, 1, 0, 0, 1, col);
     propBuilder.quad(p0, p0 + 3, p0 + 2, p0 + 1);
 
-    // 钢轨（单轨只有一根导轨）
-    const rails = monorail ? [0] : [-halfGauge, halfGauge];
-    for (const off of rails) {
+    // The monorail tires ride on top of the concrete beam.
+    if (!monorail) for (const off of [-0.72, 0.72]) {
       const rh = 0.16;
       const s0 = propBuilder.count;
       const gx = nx * off, gz = nz * off;
@@ -1833,15 +1850,16 @@ export function buildRealCity(scene, map, opts = {}) {
     // 高架：箱梁腹板 + 支柱
     if (elevated) {
       const beam = hexToLinear(RAIL_COL.beam);
-      const depth = monorail ? 1.1 : 1.5;
+      const depth = monorail ? 1.35 : 1.5;
       for (const side of [1, -1]) {
         const ox = nx * deckHalf * side, oz = nz * deckHalf * side;
         const w0 = propBuilder.count;
-        propBuilder.vertex(a[0] + ox, liftY(a[0], a[1]) - depth, a[1] + oz, -nx * side, 0, -nz * side, 0, 0, beam);
-        propBuilder.vertex(b[0] + ox, liftY(b[0], b[1]) - depth, b[1] + oz, -nx * side, 0, -nz * side, 1, 0, beam);
-        propBuilder.vertex(b[0] + ox, liftY(b[0], b[1]), b[1] + oz, -nx * side, 0, -nz * side, 1, 1, beam);
-        propBuilder.vertex(a[0] + ox, liftY(a[0], a[1]), a[1] + oz, -nx * side, 0, -nz * side, 0, 1, beam);
-        propBuilder.quad(w0, w0 + 1, w0 + 2, w0 + 3);
+        propBuilder.vertex(a[0] + ox, deckA - depth, a[1] + oz, nx * side, 0, nz * side, 0, 0, beam);
+        propBuilder.vertex(b[0] + ox, deckB - depth, b[1] + oz, nx * side, 0, nz * side, 1, 0, beam);
+        propBuilder.vertex(b[0] + ox, deckB, b[1] + oz, nx * side, 0, nz * side, 1, 1, beam);
+        propBuilder.vertex(a[0] + ox, deckA, a[1] + oz, nx * side, 0, nz * side, 0, 1, beam);
+        if (side > 0) propBuilder.quad(w0, w0 + 1, w0 + 2, w0 + 3);
+        else propBuilder.quad(w0, w0 + 3, w0 + 2, w0 + 1);
       }
       /* 箱梁底板（soffit）：法线朝下。没有这一面时，梁顶面被背面剔除，
          从地面看就是「柱子顶着空气」——高架桥最典型的穿帮。 */
@@ -1851,39 +1869,23 @@ export function buildRealCity(scene, map, opts = {}) {
       propBuilder.vertex(bR[0], liftY(bR[0], bR[1]) - depth, bR[1], 0, -1, 0, 1, 1, beam);
       propBuilder.vertex(bL[0], liftY(bL[0], bL[1]) - depth, bL[1], 0, -1, 0, 0, 1, beam);
       propBuilder.quad(s0, s0 + 1, s0 + 2, s0 + 3);
+      if (line.passage) return;
       // 支柱：每 30 m 一对
-      const pier = hexToLinear(RAIL_COL.pier);
+      const ux = dx / len, uz = dz / len;
       const pierEvery = 30;
-      const n = Math.floor(len / pierEvery);
-      for (let i = 0; i <= n; i++) {
-        const t = n ? i / n : 0;
+      const firstPier = grade ? Math.ceil(grade.a.s / pierEvery) * pierEvery - grade.a.s : 0;
+      for (let at = firstPier; at < len; at += pierEvery) {
+        const t = at / len;
         const px = a[0] + dx * t, pz = a[1] + dz * t;
         const groundY = surfaceY(px, pz);
         const topY = liftY(px, pz) - depth;
         if (topY - groundY < 2) continue;
-        /* 支柱：单轨是粗墩（真实 2 号线墩身 1.5–2 m 见方），铁路是细高墩。
-           柱顶加一段横梁（盖梁）接到箱梁两侧，视觉上把梁「托住」。 */
-        const pr = monorail ? 0.9 : 1.15;
-        const capHalf = deckHalf + 0.35;
-        // 墩身四棱
-        const corners = [[-pr, -pr], [pr, -pr], [pr, pr], [-pr, pr]];
-        for (let ci = 0; ci < 4; ci++) {
-          const [x0, z0] = corners[ci], [x1, z1] = corners[(ci + 1) % 4];
-          const q0 = propBuilder.count;
-          propBuilder.vertex(px + x0, groundY - 1.0, pz + z0, 0, 0, 1, 0, 0, pier);
-          propBuilder.vertex(px + x1, groundY - 1.0, pz + z1, 0, 0, 1, 1, 0, pier);
-          propBuilder.vertex(px + x1, topY, pz + z1, 0, 0, 1, 1, 1, pier);
-          propBuilder.vertex(px + x0, topY, pz + z0, 0, 0, 1, 0, 1, pier);
-          propBuilder.quad(q0, q0 + 1, q0 + 2, q0 + 3);
-        }
-        // 盖梁：横跨桥面宽度的一条厚板，从墩顶伸到箱梁底
-        const capY0 = topY, capY1 = topY + 0.55;
-        const c0 = propBuilder.count;
-        propBuilder.vertex(px - nx * capHalf, capY0, pz - nz * capHalf, 0, 1, 0, 0, 0, pier);
-        propBuilder.vertex(px + nx * capHalf, capY0, pz + nz * capHalf, 0, 1, 0, 1, 0, pier);
-        propBuilder.vertex(px + nx * capHalf, capY1, pz + nz * capHalf, 0, 1, 0, 1, 1, pier);
-        propBuilder.vertex(px - nx * capHalf, capY1, pz - nz * capHalf, 0, 1, 0, 0, 1, pier);
-        propBuilder.quad(c0, c0 + 3, c0 + 2, c0 + 1);
+        const postWidth = monorail ? 1.8 : 2.3;
+        const baseY = groundY - 1, shoulderY = topY - 0.55;
+        addBox(propBuilder, px, (baseY + shoulderY) * 0.5, pz, postWidth, shoulderY - baseY, postWidth,
+          RAIL_COL.pier, 1, ux, uz);
+        addBox(propBuilder, px, topY - 0.275, pz, postWidth, 0.55, Math.max(postWidth + 0.35, 2 * deckHalf + 0.7),
+          RAIL_COL.pier, 1, ux, uz);
       }
     }
   }
@@ -1953,6 +1955,30 @@ export function buildRealCity(scene, map, opts = {}) {
     return inside;
   }
 
+  function lizibaOpening(bounds) {
+    const tracks = railNetwork.find(({ id }) => id === '2')?.tracks;
+    const track = tracks?.[0];
+    const station = track?.stops.find(({ name }) => name === '李子坝');
+    if (!station) return null;
+    const { dx, dz } = sampleTrack(track, station.s, {});
+    const nx = dz, nz = -dx;
+    let bottom = Infinity, top = -Infinity, left = Infinity, right = -Infinity;
+    for (const { points } of tracks) {
+      for (let i = 0; i < points.length; i++) {
+        const p = points[i];
+        if (p.mode !== 'passage' && points[i - 1]?.mode !== 'passage') continue;
+        if (p.x < bounds.x0 - 2 || p.x > bounds.x1 + 2 || p.z < bounds.z0 - 2 || p.z > bounds.z1 + 2) continue;
+        const across = p.x * nx + p.z * nz;
+        left = Math.min(left, across);
+        right = Math.max(right, across);
+        bottom = Math.min(bottom, p.y);
+        top = Math.max(top, p.y);
+      }
+    }
+    if (!Number.isFinite(bottom)) return null;
+    return { nx, nz, left: left - 1.85, right: right + 1.85, bottom: bottom - 1.45, top: top + 5.5 };
+  }
+
   function prepareBuilding(building, polygon) {
     const ring = cleanRing(polygon.outer);
     if (!ring) { buildRejects.clean++; return null; }
@@ -1964,25 +1990,44 @@ export function buildRealCity(scene, map, opts = {}) {
     const rings = [ring, ...holes];
     const bounds = boxOfRing(ring);
     const x = (bounds.x0 + bounds.x1) / 2, z = (bounds.z0 + bounds.z1) / 2;
-    const base = terrainHeightAt(x, z);
-    let low = base, high = base;
+    const groundBase = terrainHeightAtRaw(x, z);
+    let low = groundBase, high = groundBase, concave = false;
     for (const boundary of rings) {
-      for (const [px, pz] of boundary) {
-        const y = terrainHeightAt(px, pz);
-        low = Math.min(low, y);
-        high = Math.max(high, y);
+      for (let i = 1; i < boundary.length; i++) {
+        const [ax, az] = boundary[i - 1], [bx, bz] = boundary[i];
+        const dx = bx - ax, dz = bz - az;
+        if (boundary === ring) {
+          const [cx, cz] = ring[i + 1 < ring.length ? i + 1 : 1];
+          concave ||= dx * (cz - bz) - dz * (cx - bx) > 0.85 * Math.hypot(cx - ax, cz - az);
+        }
+        const steps = Math.max(1, Math.ceil(Math.hypot(dx, dz) / 9));
+        for (let j = 0; j < steps; j++) {
+          const t = j / steps;
+          const y = terrainHeightAtRaw(ax + dx * t, az + dz * t);
+          low = Math.min(low, y);
+          high = Math.max(high, y);
+        }
       }
     }
-    const height = Math.max(2.4, Number(building.heightMeters) || 6);
-    const roofY = Math.max(base + height, high + Math.min(height, 2.4));
-    const levels = Math.max(1, Math.round(Number(building.levels) || height / 3.2));
-    const floorHeight = (roofY - base) / levels;
-    const hashKey = String(building.id);
+    const landmark = CHONGQING_BUILDINGS[building.id];
+    const passage = building.id === LIZIBA_BUILDING ? lizibaOpening(bounds) : null;
+    const nominalHeight = landmark?.height ?? (passage ? 57 : Math.max(2.4, Number(building.heightMeters) || 6));
+    const minHeight = building.minHeightMeters || 0;
+    const height = nominalHeight - minHeight;
+    const base = groundBase + minHeight;
+    const datum = building.id === HONGYA_DONG ? low : groundBase;
+    const roofY = Math.max(datum + nominalHeight, high + 2.4, (passage?.top ?? -Infinity) + 10);
+    const allLevels = landmark?.levels ?? (passage ? 19 : Math.round(Number(building.levels) || nominalHeight / 3.2));
+    const levels = Math.max(1, allLevels - Math.round(minHeight / 3));
+    const roof = roofPitch(building, ring, holes, height, roofY - high);
+    const eaveY = roofY - (roof?.rise ?? 0), floorHeight = (eaveY - base) / levels;
+    const wallBottom = minHeight ? base : low - 2;
     let hash = 2166136261;
-    for (const ch of hashKey) hash = Math.imul(hash ^ ch.charCodeAt(0), 16777619) >>> 0;
+    for (const ch of String(building.id)) hash = Math.imul(hash ^ ch.charCodeAt(0), 16777619) >>> 0;
+    const style = buildingStyle(building, height, hash);
     buildRejects.ok++;
-    return { building, ring, holes, rings, bounds, x, z, base, height, roofY, wallBottom: low - 2,
-      levels, floorHeight, hash };
+    return { building, ring, holes, rings, bounds, x, z, base, height, roofY, eaveY, roof, wallBottom,
+      levels, floorHeight, hash, style, concave, landmark, passage, overhead: wallBottom > high + 5 };
   }
 
   function addBuildingCollider(x0, z0, x1, z1, baseY, h) {
@@ -1991,78 +2036,136 @@ export function buildRealCity(scene, map, opts = {}) {
       hw: (x1 - x0) / 2, hd: (z1 - z0) / 2, h, baseY });
   }
 
-  function addCourtyardColliders(ring, holes, bounds, baseY, roofY) {
-    // The engine consumes boxes. Split the solid footprint into strips, breaking at every vertex.
-    const rings = [ring, ...holes];
-    const cuts = new Set(rings.flatMap((boundary) => boundary.map((p) => p[1])));
-    for (let z = bounds.z0 + 2; z < bounds.z1; z += 2) cuts.add(z);
-    const rows = [...cuts].sort((a, b) => a - b);
-    const crossings = [];
-    for (let row = 1; row < rows.length; row++) {
-      const z0 = rows[row - 1], z1 = rows[row];
-      const z = (z0 + z1) / 2;
-      crossings.length = 0;
-      for (const boundary of rings) {
-        for (let i = 1; i < boundary.length; i++) {
-          const a = boundary[i - 1], b = boundary[i];
-          if ((a[1] > z) !== (b[1] > z)) crossings.push(lerp(a[0], b[0], (z - a[1]) / (b[1] - a[1])));
+  function addFootprintColliders(rings, baseY, roofY) {
+    // The engine consumes boxes. Break at polygon vertices, then subdivide slanted edges.
+    const cuts = new Set();
+    const edges = [];
+    for (const boundary of rings) {
+      for (let i = 1; i < boundary.length; i++) {
+        let [x0, z0] = boundary[i - 1], [x1, z1] = boundary[i];
+        if (z0 === z1) continue;
+        if (z0 > z1) {
+          [x0, x1] = [x1, x0];
+          [z0, z1] = [z1, z0];
         }
+        cuts.add(z0);
+        cuts.add(z1);
+        edges.push({ x0, z0, z1, slope: (x1 - x0) / (z1 - z0) });
       }
-      crossings.sort((a, b) => a - b);
-      for (let i = 1; i < crossings.length; i += 2) {
-        addBuildingCollider(crossings[i - 1], z0, crossings[i], z1, baseY, roofY);
+    }
+    const rows = [...cuts].sort((a, b) => a - b);
+    const active = [], crossings = [];
+    for (let row = 1; row < rows.length; row++) {
+      const start = rows[row - 1], end = rows[row];
+      const span = end - start;
+      let sweep = 0;
+      active.length = 0;
+      for (const edge of edges) {
+        if (edge.z0 > start || edge.z1 < end) continue;
+        active.push(edge);
+        sweep = Math.max(sweep, Math.abs(edge.slope) * span);
+      }
+      const steps = Math.max(1, Math.ceil(Math.min(span, sweep) / 1.6));
+      for (let step = 0; step < steps; step++) {
+        const z0 = start + span * step / steps, z1 = start + span * (step + 1) / steps;
+        const z = (z0 + z1) * 0.5;
+        crossings.length = 0;
+        for (const edge of active) crossings.push(edge.x0 + (z - edge.z0) * edge.slope);
+        crossings.sort((a, b) => a - b);
+        for (let i = 1; i < crossings.length; i += 2) {
+          addBuildingCollider(crossings[i - 1], z0, crossings[i], z1, baseY, roofY);
+        }
       }
     }
   }
 
-  const RESIDENTIAL = /^(residential|apartments|house|dormitory|terrace|hotel)$/;
-  const COMMERCIAL = /^(commercial|retail|shop|supermarket|marketplace)$/;
-  const WALL_PALETTE = ['#ded9d1', '#d2c7b8', '#d5d5d0', '#c6d1d9', '#e0d6ce', '#c9c4bc',
-    '#a89f92', '#9aa4ad', '#b8a894', '#8f9aa6'];
-  const TOWER_PALETTE = ['#d8e2ec', '#c9d6e2', '#e2e9f0', '#a9b6c2', '#8fa0ae', '#cfd9e0'];
-  const SHOP_COLORS = ['#6b4538', '#30554c', '#65502c', '#3a4b64', '#634351'];
+  function buildingStyle(building, height, hash) {
+    const { kind, wallMaterial, use } = building;
+    const commercial = COMMERCIAL.test(kind) || use === 'retail';
+    if (wallMaterial === 'glass' || kind === 'office' || use === 'office' || (commercial && height > 32) ||
+        (kind === 'yes' && height >= 70 && (hash & 3) !== 0) || building.minHeightMeters >= 40) return FACADE.glass;
+    if (wallMaterial === 'brick') return FACADE.brick;
+    if (/^(industrial|warehouse|transportation|train_station|hangar|roof|garage)$/.test(kind)) return FACADE.workshop;
+    if (commercial) return FACADE.shop;
+    if (height >= 23 || RESIDENTIAL.test(kind)) return hash % 6 ? FACADE.apartment : FACADE.plaster;
+    return UNTAGGED_FACADES[hash & 3];
+  }
 
-  function addBuildingShell(walls, roofs, record) {
-    const { rings, base, wallBottom, roofY, floorHeight, levels, hash, height } = record;
-    const palette = height > 60 ? TOWER_PALETTE : WALL_PALETTE;
-    const tint = hexToLinear(palette[hash % palette.length]);
-    const wallColor = tint.map((c) => c * (0.86 + levels % 5 * 0.03));
-    const wallLow = wallColor.map((c) => c * 0.72);
-    const tileWidth = 6 * (2.0 + ((hash >>> 3) % 7) * 0.13);
-    const tileHeight = 4 * floorHeight;
-    const v0 = (wallBottom - base) / tileHeight, v1 = (roofY - base) / tileHeight;
-    let u = ((hash >>> 13) % 23) / 23;
+  function facadeEdge(record, boundary, i) {
+    const [x, z] = boundary[i - 1], [bx, bz] = boundary[i];
+    const dx = bx - x, dz = bz - z, len = Math.hypot(dx, dz);
+    if (len < 0.05) return null;
+    const ux = dx / len, uz = dz / len;
+    const bays = Math.max(1, Math.round(len / BAY_WIDTH[record.style]));
+    return { x, z, bx, bz, len, ux, uz, nx: -uz, nz: ux, bays, uvStart: ((record.hash >>> 8) + i * 3) & 255 };
+  }
+
+  function buildingWall(builder, edge, y0, y1, u0, u1, v0, v1, lowColor, highColor, style) {
+    const { x, z, bx, bz, nx, nz } = edge;
+    const first = builder.count;
+    builder.vertex(x, y0, z, nx, 0, nz, u0, v0, lowColor);
+    builder.vertex(bx, y0, bz, nx, 0, nz, u1, v0, lowColor);
+    builder.vertex(bx, y1, bz, nx, 0, nz, u1, v1, highColor);
+    builder.vertex(x, y1, z, nx, 0, nz, u0, v1, highColor);
+    builder.quad(first, first + 1, first + 2, first + 3);
+    builder.styleFaces(first, style);
+  }
+
+  function addStationBand(builder, edge, passage, color) {
+    const { x, z, bx, bz, len, uvStart, bays } = edge;
+    const from = x * passage.nx + z * passage.nz;
+    const advance = bx * passage.nx + bz * passage.nz - from;
+    const { bottom, top } = passage;
+    if (Math.abs(advance) < len * 0.28) {
+      const glass = hexToLinear('#92a9b5');
+      buildingWall(builder, edge, bottom, top, uvStart, uvStart + bays, 0, 2, glass, glass, FACADE.glass);
+      return;
+    }
+    const a = clamp((passage.left - from) / advance, 0, 1), b = clamp((passage.right - from) / advance, 0, 1);
+    for (const [start, end] of [[0, Math.min(a, b)], [Math.max(a, b), 1]]) {
+      if ((end - start) * len < 0.05) continue;
+      const section = { ...edge, x: lerp(x, bx, start), z: lerp(z, bz, start), bx: lerp(x, bx, end), bz: lerp(z, bz, end) };
+      buildingWall(builder, section, bottom, top, start * len / 2.4, end * len / 2.4, 0, (top - bottom) / 2.4,
+        color, color, FACADE.plinth);
+    }
+  }
+
+  function addBuildingShell(builder, record) {
+    if (record.landmark) {
+      addChongqingLandmark(builder, record);
+      return;
+    }
+    const { rings, base, wallBottom, eaveY, levels, hash, style, passage, floorHeight } = record;
+    const palette = style === FACADE.glass ? GLASS_TINTS : WALL_PALETTE;
+    const wallColor = hexToLinear(palette[hash % palette.length]);
+    const foundation = wallColor.map((c) => c * 0.69);
+    const lowWall = wallColor.map((c) => c * (style === FACADE.glass ? 0.89 : 0.83));
+    const floorPhase = (hash >>> 19) & 127;
     for (const boundary of rings) {
       for (let i = 1; i < boundary.length; i++) {
-        const [ax, az] = boundary[i - 1], [bx, bz] = boundary[i];
-        const dx = bx - ax, dz = bz - az;
-        const len = Math.hypot(dx, dz);
-        const nx = -dz / len, nz = dx / len;
-        const nextU = u + len / tileWidth;
-        const p = walls.count;
-        walls.vertex(ax, wallBottom, az, nx, 0, nz, u, v0, wallLow);
-        walls.vertex(bx, wallBottom, bz, nx, 0, nz, nextU, v0, wallLow);
-        walls.vertex(bx, roofY, bz, nx, 0, nz, nextU, v1, wallColor);
-        walls.vertex(ax, roofY, az, nx, 0, nz, u, v1, wallColor);
-        walls.quad(p, p + 1, p + 2, p + 3);
-        u = nextU;
+        const edge = facadeEdge(record, boundary, i);
+        if (!edge) continue;
+        const { len, bays, uvStart } = edge, u1 = uvStart + bays, v1 = floorPhase + levels;
+        if (wallBottom < base) {
+          buildingWall(builder, edge, wallBottom, base, 0, len / 2.4, (wallBottom - base) / 2.4, 0,
+            foundation, lowWall, FACADE.plinth);
+        }
+        if (!passage) {
+          buildingWall(builder, edge, base, eaveY, uvStart, u1, floorPhase, v1, lowWall, wallColor, style);
+          continue;
+        }
+        const lowerV = floorPhase + (passage.bottom - base) / floorHeight;
+        const upperV = floorPhase + (passage.top - base) / floorHeight;
+        buildingWall(builder, edge, base, passage.bottom, uvStart, u1, floorPhase, lowerV, lowWall, wallColor, style);
+        buildingWall(builder, edge, passage.top, eaveY, uvStart, u1, upperV, v1, wallColor, wallColor, style);
+        addStationBand(builder, edge, passage, lowWall);
       }
     }
-    const roofTone = 0.82 + ((hash >>> 5) % 100) * 0.0038;
-    const roofColor = hexToLinear('#626367').map((c) => c * roofTone);
-    const contours = rings.map((boundary) => boundary.slice(0, -1).map(([x, z]) => new THREE.Vector2(x, z)));
-    const faces = THREE.ShapeUtils.triangulateShape(contours[0], contours.slice(1));
-    const first = roofs.count;
-    for (const contour of contours) {
-      for (const { x, y: z } of contour) roofs.vertex(x, roofY, z, 0, 1, 0, 0, 0, roofColor);
-    }
-    for (const [a, b, c] of faces) {
-      const at = (first + a) * 3, bt = (first + b) * 3, ct = (first + c) * 3;
-      const p = roofs.pos;
-      const cross = (p[bt] - p[at]) * (p[ct + 2] - p[at + 2]) - (p[bt + 2] - p[at + 2]) * (p[ct] - p[at]);
-      if (cross > 0) roofs.triangle(first + a, first + c, first + b);
-      else if (cross < 0) roofs.triangle(first + a, first + b, first + c);
-    }
+    addBuildingRoof(builder, record);
+    if (passage) {
+      addBuildingRoof(builder, { ...record, roofY: passage.bottom, roof: null });
+      addBuildingRoof(builder, record, passage.top);
+    } else if (record.overhead) addBuildingRoof(builder, record, base);
   }
 
   function footprintContains(x, z, ring, holes) {
@@ -2084,21 +2187,16 @@ export function buildRealCity(scene, map, opts = {}) {
   }
 
   function addRoofDetails(builder, record) {
-    const { rings, bounds, height, roofY, hash, building } = record;
-    if (height < 5 || (building.roofShape && building.roofShape !== 'flat')) return;
+    const { rings, bounds, height, roofY, hash, roof } = record;
     const width = bounds.x1 - bounds.x0, depth = bounds.z1 - bounds.z0;
-    if (Math.min(width, depth) < 4) return;
+    if (height < 4 || (!roof && Math.min(width, depth) < 4)) return;
     for (const boundary of rings) {
       for (let i = 1; i < boundary.length; i++) {
-        const a = boundary[i - 1], b = boundary[i];
-        const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
-        if (len < 0.32) continue;
-        const ux = (b[0] - a[0]) / len, uz = (b[1] - a[1]) / len;
-        addBox(builder, (a[0] + b[0]) / 2 + uz * 0.06, roofY + 0.25,
-          (a[1] + b[1]) / 2 - ux * 0.06, len, 0.56, 0.18, '#83817c', 1, ux, uz);
+        const edge = facadeEdge(record, boundary, i);
+        if (edge?.len >= 1.6) addRoofFascia(builder, edge, record.eaveY, !!roof);
       }
     }
-    if (height < 8 || width * depth < 70) return;
+    if (roof || height < 8 || width * depth < 70) return;
     // Test the whole pad against roof edges and courtyard walls before placing any equipment.
     const pads = [];
     function place(radius) {
@@ -2193,6 +2291,57 @@ export function buildRealCity(scene, map, opts = {}) {
     builder.quad(p, p + 1, p + 2, p + 3);
   }
 
+  function edgeLedge(builder, edge, at, out, y, width, height, hex) {
+    edgePanel(builder, edge, at, out, y - height, width, height, hex);
+    const x = edge.x + edge.ux * at, z = edge.z + edge.uz * at;
+    const wx = width * edge.ux / 2, wz = width * edge.uz / 2;
+    const color = hexToLinear(hex), ox = edge.nx * out, oz = edge.nz * out;
+    const p = builder.vertex(x - wx + ox, y, z - wz + oz, 0, 1, 0, 0, 0, color);
+    builder.vertex(x + wx + ox, y, z + wz + oz, 0, 1, 0, 0, 0, color);
+    builder.vertex(x + wx, y, z + wz, 0, 1, 0, 0, 0, color);
+    builder.vertex(x - wx, y, z - wz, 0, 1, 0, 0, 0, color);
+    builder.quad(p, p + 1, p + 2, p + 3);
+  }
+
+  function addFacadeRelief(builder, record, edge, streetFacing) {
+    const { style, eaveY, base, floorHeight, levels, building, hash } = record;
+    const bayWidth = edge.len / edge.bays;
+    const step = Math.max(1, Math.ceil(edge.bays / (quality === 'low' ? 4 : 7)));
+    const phase = (hash >>> 19) & 3;
+    const trim = style === FACADE.brick ? '#b4a08e' : style === FACADE.glass ? '#6c7779' : '#c2bcb0';
+    for (let bay = 0; bay < edge.bays; bay += step) {
+      const at = (bay + 0.5) * bayWidth;
+      const x = edge.x + edge.ux * at, z = edge.z + edge.uz * at;
+      const px = x + edge.nx * 0.52, pz = z + edge.nz * 0.52;
+      if (footprintContains(px, pz, record.ring, record.holes) || occHits(px, pz, px, pz, 0.20, building)) continue;
+      const ground = terrainHeightAtRaw(x, z);
+      const first = Math.max(streetFacing ? 1 : 0, Math.floor((ground - base) / floorHeight));
+      const top = Math.min(levels, first + (quality === 'low' ? 3 : style === FACADE.glass ? 4 : 5));
+      for (let floor = first; floor < top; floor++) {
+        const opening = facadeOpening(style, (edge.uvStart + bay) & 3, 3 - ((floor + phase) & 3));
+        if (!opening) continue;
+        const width = opening.width * bayWidth, openingHeight = opening.height * floorHeight;
+        const sill = base + (floor + opening.sill) * floorHeight;
+        if (sill < ground + 0.18 || sill + openingHeight + 0.18 >= eaveY) continue;
+        const center = at + (opening.center - 0.5) * bayWidth;
+        edgeLedge(builder, edge, center, 0.16, sill - 0.025, width + 0.23, 0.10, trim);
+        edgeLedge(builder, edge, center, 0.105, sill + openingHeight + 0.12, width + 0.21, 0.095, trim);
+        if (style === FACADE.glass) {
+          edgePanel(builder, edge, center - width * 0.5, 0.107, sill, 0.072, openingHeight + 0.10, '#68787d');
+        } else if (floor > 0 && ((hash + bay * 7 + floor * 9) & 7) <= 1) {
+          edgeBox(builder, edge, center + width * 0.24, 0.19, sill - 0.28, 0.73, 0.52, 0.35, '#9da19b');
+          for (let slot = 0; slot < 4; slot++) edgePanel(builder, edge, center + width * 0.24, 0.372, sill - 0.47 + slot * 0.085, 0.56, 0.038, '#596260');
+        }
+      }
+    }
+    if (style === FACADE.glass || edge.len < 5.5) return;
+    const at = (hash & 1) ? 0.20 : edge.len - 0.20;
+    const x = edge.x + edge.ux * at + edge.nx * 0.10, z = edge.z + edge.uz * at + edge.nz * 0.10;
+    if (footprintContains(x + edge.nx * 0.14, z + edge.nz * 0.14, record.ring, record.holes) || occHits(x, z, x, z, 0.10, building)) return;
+    const y = terrainHeightAtRaw(x, z) + 0.35, height = Math.min(eaveY - y, 15.0);
+    if (height > 1) addCylinder(builder, x, y, z, 0.058, height, '#65716b', 5);
+  }
+
   function addDoor(builder, edge, at, y, width, height, color) {
     edgeBox(builder, edge, at, 0.04, y + height * 0.5, width, height, 0.16, '#666661');
     edgePanel(builder, edge, at, 0.123, y + 0.06, width - 0.15, height - 0.12, color);
@@ -2200,13 +2349,13 @@ export function buildRealCity(scene, map, opts = {}) {
   }
 
   function addEntrance(builder, record, frontage, edge, at, width, shop) {
-    const { hash, roofY } = record;
+    const { hash, eaveY } = record;
     const x = edge.x + edge.ux * at, z = edge.z + edge.uz * at;
     const reach = Math.min(1.22, frontage.reach + 0.15);
     const pavement = terrainHeightAtRaw(x + edge.nx * reach, z + edge.nz * reach) + 0.09;
     const y = Math.max(frontage.ground + 0.12, pavement + 0.05);
     const rise = y - pavement;
-    if (rise > 0.58 || y + 3.32 > roofY) return;
+    if (rise > 0.58 || y + 3.32 > eaveY) return;
     const sign = SHOP_COLORS[hash % SHOP_COLORS.length];
     const span = shop ? width : Math.min(2.6, width);
     const doorW = Math.min(span - 0.4, shop ? 1.38 : 1.85);
@@ -2234,10 +2383,10 @@ export function buildRealCity(scene, map, opts = {}) {
   }
 
   function addBalconies(builder, record, edge) {
-    const { base, roofY, levels, floorHeight, hash } = record;
+    const { base, eaveY, levels, floorHeight, hash } = record;
     if (levels < 3 || floorHeight < 2.5 || edge.len < 6.5) return;
-    const bays = Math.min(2, Math.max(1, Math.floor(edge.len / 4.4)));
-    const span = Math.min(edge.len / bays - 1.2, 3.05);
+    const bays = Math.min(3, Math.max(1, Math.floor(edge.len / 4.4)));
+    const span = Math.min(edge.len / bays - 1.2, 3.15);
     const depth = 0.96 + (hash % 4) * 0.09;
     for (let bay = 0; bay < bays; bay++) {
       const at = edge.len * (bay + 0.5) / bays;
@@ -2251,37 +2400,50 @@ export function buildRealCity(scene, map, opts = {}) {
       const ground = terrainHeightAt(x, z);
       for (let floor = 1; floor < levels; floor += stride) {
         const y = base + floor * floorHeight;
-        if (y + 2.3 > roofY) break;
+        if (y + 2.3 > eaveY) break;
         if (y < ground + 2.25) continue;
         edgeBox(builder, edge, at, depth / 2 - 0.04, y - 0.1, span, 0.2, depth + 0.12, '#aaa69d');
         addDoor(builder, edge, at, y, 1.42, 2.15, '#48585d');
         for (const side of [-1, 1]) {
           const sideAt = at + side * (span / 2 - 0.05);
-          edgeBox(builder, edge, sideAt, depth / 2, y + 0.43, 0.075, 0.86, depth, '#626a69');
+          edgeBox(builder, edge, sideAt, depth / 2, y + 0.42, 0.085, 0.84, depth, '#727d77');
         }
-        edgeBox(builder, edge, at, depth - 0.05, y + 0.47, span, 0.94, 0.11, '#808c8c');
+        edgeBox(builder, edge, at, depth - 0.04, y + 0.98, span, 0.065, 0.09, '#65716f');
+        edgeLedge(builder, edge, at, depth + 0.025, y + 0.34, span, 0.24, '#a19988');
+        for (let bar = -span * 0.38; bar < span * 0.49; bar += 0.29) {
+          edgePanel(builder, edge, at + bar, depth, y + 0.32, 0.036, 0.65, '#697674');
+        }
       }
     }
   }
 
   function addBuildingDetails(builder, record, streetIndex) {
-    const { building, ring, height, hash } = record;
+    const { building, ring, height, hash, style, landmark, passage, overhead } = record;
+    if (landmark || passage || overhead) return;
     addRoofDetails(builder, record);
     if (height < 4) return;
-    const residential = RESIDENTIAL.test(building.kind);
-    const shop = COMMERCIAL.test(building.kind) || (building.kind === 'yes' && hash % 4 === 0);
-    let facade = null;
-    let balcony = null;
+    const residential = RESIDENTIAL.test(building.kind) || (building.kind === 'yes' && style === FACADE.apartment);
+    const shop = COMMERCIAL.test(building.kind) || building.use === 'retail' || (building.kind === 'yes' && hash % 4 === 0);
+    let facade = null, balcony = null;
+    const exposed = [];
     for (let i = 1; i < ring.length; i++) {
-      const [x, z] = ring[i - 1];
-      const dx = ring[i][0] - x, dz = ring[i][1] - z;
-      const len = Math.hypot(dx, dz);
-      if (len < 3.1) continue;
-      const edge = { x, z, len, ux: dx / len, uz: dz / len, nx: -dz / len, nz: dx / len };
+      const edge = facadeEdge(record, ring, i);
+      if (!edge || edge.len < 3.1) continue;
+      const { x, z, ux, uz, nx, nz, len } = edge;
+      const frontX = x + ux * len * 0.5 + nx * 0.65, frontZ = z + uz * len * 0.5 + nz * 0.65;
+      if (footprintContains(frontX, frontZ, ring, record.holes) || occHits(frontX, frontZ, frontX, frontZ, 0.28, building)) continue;
+      exposed.push(edge);
       if (residential && len > (balcony?.len || 0)) balcony = edge;
-      if (!facade || len > facade.len) {
-        if (streetFrontage(streetIndex, record, edge, len / 2)) facade = edge;
-      }
+      if (len > (facade?.len || 0) && streetFrontage(streetIndex, record, edge, len / 2)) facade = edge;
+    }
+    if (facade) addFacadeRelief(builder, record, facade, true);
+    exposed.sort((a, b) => b.len - a.len);
+    let remaining = facade ? (quality === 'low' ? 0 : 1) : quality === 'low' ? 1 : 2;
+    for (const edge of exposed) {
+      if (remaining === 0) break;
+      if (edge === facade) continue;
+      addFacadeRelief(builder, record, edge, false);
+      if (--remaining === 0) break;
     }
     if (facade) {
       const bays = shop ? Math.min(4, Math.max(1, Math.round(facade.len / 5.4))) : 1;
@@ -2295,67 +2457,14 @@ export function buildRealCity(scene, map, opts = {}) {
     if (balcony) addBalconies(builder, record, (facade && facade.len > balcony.len * 0.72) ? facade : balcony);
   }
 
-  // 城区树冠较开阔，山坡混交林的树高、冠幅和密度随坡面变化。
-  const TREE_TRUNK = ['#4a3a2a', '#443429', '#51402f', '#3d3226'];
-  const TREE_LEAF = ['#31512f', '#3a5c34', '#2b472b', '#456a3a', '#3f6136'];
-  const crownX = Array.from({ length: 7 }, (_, i) => Math.cos(i * Math.PI * 2 / 7));
-  const crownZ = Array.from({ length: 7 }, (_, i) => Math.sin(i * Math.PI * 2 / 7));
-
-  function addWoodlandCrown(builder, x, y, z, radius, height, hash) {
-    const shade = hexToLinear(TREE_LEAF[(hash >>> 17) % TREE_LEAF.length]);
-    const lit = hexToLinear(TREE_LEAF[(hash >>> 5) % TREE_LEAF.length]);
-    const base = builder.count, sides = crownX.length;
-    const tipX = ((hash & 15) - 7.5) * radius * 0.046, tipZ = (((hash >>> 10) & 15) - 7.5) * radius * 0.046;
-    const turn = (hash & 63) * (Math.PI / 32), c = Math.cos(turn), s = Math.sin(turn);
-    const spreadX = 0.78 + ((hash >>> 21) & 15) * 0.027;
-    const spreadZ = 1.52 - spreadX * 0.50;
-    for (let i = 0; i < sides; i++) {
-      let grit = Math.imul(hash ^ i, 0x45d9f3b) >>> 0;
-      grit ^= grit >>> 16;
-      const r = radius * (0.68 + (grit & 31) * 0.018);
-      const h = (((grit >>> 13) & 15) - 7.5) * height * 0.043;
-      const dx = crownX[i] * c - crownZ[i] * s, dz = crownX[i] * s + crownZ[i] * c;
-      const rx = dx * r * spreadX, rz = dz * r * spreadZ;
-      const upper = 0.51 + ((grit >>> 6) & 15) * 0.023;
-      builder.vertex(x + rx, y + height * 0.10 + h, z + rz, dx * 0.98, -0.2, dz * 0.98, 0, 0, i & 1 ? shade : lit);
-      builder.vertex(x + tipX * 0.55 + rx * upper, y + height * 0.78 + h, z + tipZ * 0.55 + rz * upper,
-        dx * 0.72, 0.69, dz * 0.72, 0, 0, i % 3 ? lit : shade);
-    }
-    const bottom = builder.vertex(x, y - height * 0.38, z, 0, -1, 0, 0, 0, shade);
-    const top = builder.vertex(x + tipX, y + height * 1.16, z + tipZ, 0, 1, 0, 0, 0, lit);
-    for (let i = 0; i < sides; i++) {
-      const a = base + i * 2, b = base + ((i + 1) % sides) * 2;
-      builder.triangle(bottom, a, b);
-      builder.quad(a, a + 1, b + 1, b);
-      builder.triangle(top, b + 1, a + 1);
-    }
-  }
-  function addTree(builder, x, y, z, hash, hillside = false) {
-    const h = hash >>> 0;
-    const trunkH = hillside ? 2.3 + (h % 13) * 0.37 : 2.4 + (h % 7) * 0.55;
-    const trunkR = 0.14 + ((h >>> 4) % 5) * 0.044;
-    const spread = hillside ? 2.4 + ((h >>> 7) % 9) * 0.47 : 1.58 + ((h >>> 7) % 9) * 0.23;
-    const trunkCol = TREE_TRUNK[(h >>> 3) % TREE_TRUNK.length];
-    const leafCol = TREE_LEAF[(h >>> 9) % TREE_LEAF.length];
-    addCylinder(builder, x, y - 0.3, z, trunkR, trunkH + 0.3, trunkCol, 4, trunkR * 0.5);
-    const crown = y + trunkH;
-    if (hillside) {
-      const height = (0.73 + ((h >>> 23) & 7) * 0.12) * (1.7 + spread * 0.36);
-      addWoodlandCrown(builder, x, crown - 0.45, z, spread, height, h);
-    } else {
-      addCylinder(builder, x, crown - 0.95, z, spread * 0.48, 1.33, leafCol, 6, spread);
-      addCylinder(builder, x, crown + 0.32, z, spread * 0.94, 1.22 + spread * 0.26, leafCol, 6, spread * 0.38, true);
-    }
-  }
-
-  function* addLandcoverTrees(propBuilder, key, x0, z0, x1, z1) {
+  function* collectLandcoverTrees(trees, key, x0, z0, x1, z1) {
     const planted = new Set();
     let work = 0;
     for (const { outer, holes, bounds, forest } of greenByChunk.get(key) || []) {
-      const step = forest ? 21 : 29;
-      const endX = Math.min(bounds.x1, x1), endZ = Math.min(bounds.z1, z1);
-      for (let x = Math.ceil(Math.max(bounds.x0, x0) / step) * step; x < endX; x += step) {
-        for (let z = Math.ceil(Math.max(bounds.z0, z0) / step) * step; z < endZ; z += step) {
+      const step = forest ? 17 : 27;
+      const endX = Math.min(bounds.x1, x1) + 9, endZ = Math.min(bounds.z1, z1) + 9;
+      for (let x = Math.ceil((Math.max(bounds.x0, x0) - 9) / step) * step; x <= endX; x += step) {
+        for (let z = Math.ceil((Math.max(bounds.z0, z0) - 9) / step) * step; z <= endZ; z += step) {
           if (++work % 64 === 0) yield;
           const hash = Math.imul(x, 73856093) ^ Math.imul(z, 19349663);
           const patch = (Math.imul(Math.floor(x / 92), 733) ^ Math.imul(Math.floor(z / 92), 1619)) & 31;
@@ -2366,7 +2475,7 @@ export function buildRealCity(scene, map, opts = {}) {
           if (map.cells[k] !== CELL_LAND || map.road[k] || occHits(px, pz, px, pz, 0.7)) continue;
           if (!footprintContains(px, pz, outer, holes)) continue;
           planted.add(hash);
-          addTree(propBuilder, px, terrainHeightAtRaw(px, pz), pz, hash, forest);
+          trees.push({ x: px, y: terrainHeightAtRaw(px, pz), z: pz, hash: hash >>> 0, kind: forest ? 2 : 1 });
         }
       }
     }
@@ -2501,7 +2610,7 @@ export function buildRealCity(scene, map, opts = {}) {
     const { cx0, cy0, cx1, cy1 } = chunk;
     const builders = {
       ground: chunk.groundBuilder || new GeoBuilder(true, 'ground'),
-      road: new GeoBuilder(true, 'road'), building: new GeoBuilder(), prop: new GeoBuilder(false),
+      road: new GeoBuilder(true, 'road'), building: new GeoBuilder(true, 'building'), prop: new GeoBuilder(false),
     };
     chunk.groundBuilder = null;
     if (builders.ground.empty) yield* addTerrainChunk(builders.ground, cx0, cy0, cx1, cy1);
@@ -2564,9 +2673,9 @@ export function buildRealCity(scene, map, opts = {}) {
       addCrosswalks(builders.road, j);
       if (++work % 24 === 0) yield;
     }
-    // 行道树：按坐标散开树干/冠幅，避免全城同一个绿球
-    for (const t of streetTreesByChunk.get(key) || []) {
-      addTree(builders.prop, t.x, terrainHeightAt(t.x, t.z), t.z, t.hash);
+    const trees = [];
+    for (const { x, z, hash } of streetTreesByChunk.get(key) || []) {
+      trees.push({ x, y: terrainHeightAtRaw(x, z), z, hash, kind: (hash >>> 9) % 4 ? 0 : 1 });
       if (++work % 24 === 0) yield;
     }
     // 架空线：电线杆 + 两根带垂度的导线
@@ -2575,7 +2684,12 @@ export function buildRealCity(scene, map, opts = {}) {
       if (++work % 24 === 0) yield;
     }
     // 铁路：地面线铺道砟 + 钢轨，高架线出箱梁 + 支柱
-    for (const { line, a, b } of railByChunk.get(key) || []) {
+    for (const { line, a, b, grade } of railByChunk.get(key) || []) {
+      if (grade) {
+        addRailSegment(builders.prop, a, b, line, grade);
+        if (++work % 12 === 0) yield;
+        continue;
+      }
       const segLen = Math.hypot(b[0] - a[0], b[1] - a[1]);
       // 高架段整段一次成型：墩距由 addRailSegment 的 pierEvery 控制，
       // 再按 24 m 细分只会在接缝处生成重复支柱。
@@ -2589,10 +2703,10 @@ export function buildRealCity(scene, map, opts = {}) {
       }
     }
     for (const record of buildingsByChunk.get(key) || []) {
-      addBuildingShell(builders.building, builders.prop, record);
+      addBuildingShell(builders.building, record);
       if (++work % 24 === 0) yield;
     }
-    yield* addLandcoverTrees(builders.prop, key, WORLD_MIN_X + cx0 * CELL, WORLD_MIN_Z + cy0 * CELL,
+    yield* collectLandcoverTrees(trees, key, WORLD_MIN_X + cx0 * CELL, WORLD_MIN_Z + cy0 * CELL,
       WORLD_MIN_X + (cx1 + 1) * CELL, WORLD_MIN_Z + (cy1 + 1) * CELL);
     yield* addBankDetails(builders.prop, key);
     // 路灯：沿主干道每 70 m 一盏，只在当前块内
@@ -2623,6 +2737,7 @@ export function buildRealCity(scene, map, opts = {}) {
       installChunkMesh(chunk, name, geo);
       yield;
     }
+    vegetation.setChunk(key, trees);
     chunk.ready = true;
   }
 
@@ -2665,6 +2780,7 @@ export function buildRealCity(scene, map, opts = {}) {
 
   function disposeChunk(key) {
     const chunk = chunkGroups.get(key);
+    vegetation.removeChunk(key);
     if (chunk.meshes.ground && !disposed) distantTerrain.dirty = true;
     for (const name of Object.keys(chunk.meshes)) removeChunkMesh(chunk, name);
     group.remove(chunk.group);
@@ -2734,6 +2850,7 @@ export function buildRealCity(scene, map, opts = {}) {
       }
     }
     if (sync) while (queue.length) advanceChunkJob();
+    syncVegetation();
     refreshDistantTerrain();
   }
 
@@ -2745,16 +2862,22 @@ export function buildRealCity(scene, map, opts = {}) {
     return true;
   }
 
+  function syncVegetation() {
+    if (vegetation.sync(playerPos.x, playerPos.z, quality) && quality !== 'low') sun.shadow.needsUpdate = true;
+  }
+
   function streamFrame() {
     if (!deferChunks || disposed) return;
     readPlayerPosition();
     refreshChunks();
-    if (!queue.length) return;
-    const deadline = performance.now() + STREAM_BUDGET_MS;
-    // Stop after one finished job, or as soon as the time slice ends between batches.
-    for (let step = 0; step < 24; step++) {
-      if (advanceChunkJob() || performance.now() >= deadline) break;
+    if (queue.length) {
+      const deadline = performance.now() + STREAM_BUDGET_MS;
+      // Stop after one finished job, or as soon as the time slice ends between batches.
+      for (let step = 0; step < 24; step++) {
+        if (advanceChunkJob() || performance.now() >= deadline) break;
+      }
     }
+    syncVegetation();
     refreshDistantTerrain();
   }
 
@@ -2829,14 +2952,7 @@ export function buildRealCity(scene, map, opts = {}) {
     bounce.target.position.set(shadowFocus.x, 40, shadowFocus.z);
     sun.intensity = k.sun * (1 - blackout * 0.9);
     sun.color.set(sky.sun);
-    /* 夜间窗灯：只让**贴图上的窗格**亮，不要整面墙一起发光。
-       matBuilding.emissive 是 #ffc48a，emissiveIntensity 一给就让整张立面（含墙身）
-       被染成橙色 —— 夜里远看是一堵橙色墙。这里只在贴图的窗格区域有足够的亮度差，
-       因此把强度压到 0.10 以内，墙身保持中性，窗格仍能透出暖光。 */
-    matBuilding.emissive.setHex(k.sun > 1.2 ? 0x000000 : 0x6a5a48);
-    matBuilding.emissiveIntensity = Math.min(k.neon, 0.55) * 0.22 * (1 - blackout);
-    // 白天（k.sun > 1.2）完全关掉窗灯自发光，否则整面墙被暖色提亮成棕色
-    if (k.sun > 1.2) matBuilding.emissiveIntensity = 0;
+    facadeMaterial.setNight(0.73 * clamp((1.75 - k.sun) / 0.95, 0, 1) * (1 - blackout));
     river?.setLighting({ skyColor: sky.skyHor, sunColor: sky.sun, sunDirection: _sunDir,
       day: clamp((k.sun - 0.68) / 1.6, 0, 1), rain: wetState });
     // 湿路：更光滑 + 更强环境反射（干 0.85/0.4 → 湿 0.42/1.25）
@@ -2875,6 +2991,7 @@ export function buildRealCity(scene, map, opts = {}) {
   function update(dt, timeOfDay) {
     if (disposed) return;
     river?.advance(dt);
+    vegetation.advance(dt);
     blackout += (blackoutTarget - blackout) * Math.min(1, dt * 2.5);
     readPlayerPosition();
     updateShadows(playerPos.x, playerPos.z);
@@ -2885,6 +3002,13 @@ export function buildRealCity(scene, map, opts = {}) {
 
   function setQuality(q) {
     if (disposed || quality === q) return;
+    if ((quality === 'low') !== (q === 'low')) {
+      queue = queue.filter((job) => !job.detail);
+      for (const chunk of chunkGroups.values()) {
+        removeChunkMesh(chunk, 'details');
+        chunk.detailed = false;
+      }
+    }
     quality = q;
     sun.castShadow = q !== 'low';
     sun.shadow.mapSize.set(q === 'high' ? 2048 : 1024, q === 'high' ? 2048 : 1024);
@@ -2892,10 +3016,14 @@ export function buildRealCity(scene, map, opts = {}) {
     // 否则这一帧起所有接收者都采样空贴图，整屏变成黑色硬边阴影。
     if (sun.shadow.map) { sun.shadow.map.dispose(); sun.shadow.map = null; }
     sun.shadow.needsUpdate = true;
+    chunkMaterials.building = q === 'low' ? facadeMaterial.lowMaterial : matBuilding;
     readPlayerPosition();
     refreshChunks(true);
     for (const chunk of chunkGroups.values()) {
-      for (const [name, mesh] of Object.entries(chunk.meshes)) mesh.castShadow = q !== 'low' && castsChunkShadow(name);
+      for (const [name, mesh] of Object.entries(chunk.meshes)) {
+        mesh.castShadow = q !== 'low' && castsChunkShadow(name);
+        if (name === 'building') mesh.material = chunkMaterials.building;
+      }
     }
   }
 
@@ -2929,6 +3057,7 @@ export function buildRealCity(scene, map, opts = {}) {
     queue.length = 0;
     heightCache.clear();
     for (const key of chunkGroups.keys()) disposeChunk(key);
+    vegetation.dispose();
     group.traverse((object) => {
       if (object.geometry) object.geometry.dispose();
     });
@@ -2943,6 +3072,7 @@ export function buildRealCity(scene, map, opts = {}) {
     colliders,
     landmarks,
     storySites,
+    railNetwork,
     buildingHeights,
     randomRoadPoint,
     update,

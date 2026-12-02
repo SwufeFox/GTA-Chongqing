@@ -58,7 +58,14 @@ buffers. Two runs on the same inputs produce the same module hash.
   Other mapped water areas use their local SRTM median. Waterways mapped only as
   lines follow the surface with their tagged or class-default width.
 - Tagged woodland, grass, farmland, and developed areas determine ground cover.
-  Building geometry uses mapped footprints and the game's authored story sites.
+  Building geometry preserves mapped corners and courtyard rings at decimeter
+  resolution. The building entries retain tagged roof shapes, roof height,
+  surface materials and minimum heights where available. The named landmarks
+  use authored geometry on the measured footprints.
+  Landmark proportions follow the Chongqing construction archives for
+  [洪崖洞](https://zfcxjw.cq.gov.cn/cqcjdag/csjy/202504/t20250416_14526589.html)
+  and [解放碑](https://zfcxjw.cq.gov.cn/cqcjdag/csjy/202505/t20250515_14624256.html),
+  and the municipal heritage listing for [人民大礼堂](https://whlyw.cq.gov.cn/zjwl/yzq/cqwlzy/zqwwzy/202405/t20240514_13203775.html).
 
 ## Road grading
 
@@ -77,6 +84,17 @@ buffers. Two runs on the same inputs produce the same module hash.
 - Bridge abutment grades follow transitions along the mapped road centreline.
   Remaining bridge-deck or abutment steps above 4.5 m appear in
   `MAP_DATA.roadStats.bridgeGradeExceptions` with the OSM feature ID.
+
+## Rail transit
+
+- The game imports both tracks for Lines 1 and 2 by shared OSM way-node IDs.
+  The playable area covers 磁器口–朝天门 (17 stops) and 较场口–马王场 (15 stops).
+- Track and stop positions come from the snapshot. The runtime estimates rail
+  elevations from terrain, bridge and tunnel tags. Both tracks through the
+  李子坝 station building share the elevated passage treatment.
+- The snapshot has no tagged subway entrances. Connected mapped station
+  approaches are used when available. Other game entrances are placed on safe
+  ground near the station. Service frequency and interiors are gameplay designs.
 
 ## Story anchors
 

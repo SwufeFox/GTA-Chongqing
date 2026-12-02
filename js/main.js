@@ -42,6 +42,7 @@ import { initOccupants, updateOccupants, occupantCounts } from './world/occupant
 import { releaseDriver, resetDriver } from './world/driver.js';
 import { setWeather, rainAmount } from './world/weather.js';
 import { storySites } from './world/storysites.js';
+import { createTransit } from './world/transit.js';
 import { QUALITY_PRESETS, loadTier, saveTier, stepTier, fxPreset } from './quality.js';
 import { createGradePass, applyGradePreset } from './render/grade-pass.js';
 import { createContactShadows } from './render/contact.js';
@@ -630,6 +631,12 @@ function buildWorld() {
   const baseColliders = city.colliders.concat(paintColliders);
   const propColliders = buildStreetProps(scene, map, baseColliders) || [];
   G.colliders = buildColliderIndex(baseColliders.concat(propColliders));
+  if (city.railNetwork?.length) {
+    G.transit = createTransit(scene, city.railNetwork, {
+      roads: G.roadnet, isLand: isDrivableAt, groundAt: surfaceHeightAt, colliders: G.colliders,
+    }, placePlayer);
+    G.transit.update(player, G.time);
+  }
 
   initCombat(scene);
   initOccupants(scene);
@@ -907,6 +914,7 @@ G.ejectBurningPlayer = (v) => {
    ============================================================ */
 function startWasted(kind, title, line) {
   if (G.mode === 'wasted' || G.mode === 'result') return;
+  G.transit?.reset(player);
   // 死亡 / 被捕结束副业；布局面板前先松开鼠标（结算按钮得点得到）
   stopActivity();
   releasePointerLock();
@@ -1199,6 +1207,7 @@ function resetRunState() {
   clearWanted();
   clearPursuit();
   resetDriver(player);
+  G.transit?.reset(player);
   renderMotion.clear();
 
   G.activityText = '';
@@ -1463,7 +1472,7 @@ function updateHUD(dt) {
     const driveByW = player.weapon === 'smg' || player.weapon === 'pistol'
       ? player.weapon
       : (G.ammo.smg > 0 ? 'smg' : G.ammo.pistol > 0 ? 'pistol' : null);
-    const showAim = G.mode === 'play' && (
+    const showAim = G.mode === 'play' && !G.transit?.active && (
       (!player.inVehicle && player.weapon !== 'fists') ||
       (player.inVehicle && !!driveByW)
     );
@@ -1550,9 +1559,9 @@ function updateHUD(dt) {
       : '';
   }
 
-  /* 店门口 / 产业门口：一行交互提示（不在任务里也显示） */
+  /* 世界交互提示：站台、车内、运营入口与街面店铺。 */
   if (UI.econHint) {
-    const hint = G.mode === 'play' ? nearbyEconomyHint() : null;
+    const hint = G.mode === 'play' ? G.transit?.hint(player) || nearbyEconomyHint() : null;
     UI.econHint.classList.toggle('hidden', !hint);
     if (hint) UI.econHint.textContent = hint;
   }
@@ -1727,6 +1736,12 @@ function bindUI() {
           showToast('路点已清除', '');
           return;
         }
+        if (w.station) {
+          G.waypoint = { x: w.x, z: w.z };
+          Audio?.sfx('ui');
+          showToast('已设车站路点', w.station);
+          return;
+        }
         const hit = G.roadnet?.nearestLane(w.x, w.z);
         if (!hit || hit.dist > 45) { showToast('那里没有路', '点街区里的路面'); return; }
         const lane = hit.lane;
@@ -1776,6 +1791,7 @@ function bindUI() {
     }
 
     if (e.code === 'KeyF' && G.mode === 'play' && !player.entering && !player.exiting && !player.roll) {
+      if (G.transit?.exit(player)) { renderMotion.clear(); return; }
       if (player.inVehicle) {
         if (!beginVehicleExit(player)) showHint('车门被挡住了，挪一下车再下车');
       } else {
@@ -1792,9 +1808,17 @@ function bindUI() {
     }
 
     if (e.code === 'KeyE' && G.mode === 'play') {
+      const transit = G.transit;
+      if (transit?.active) {
+        showHint(transit.interact(player));
+        renderMotion.clear();
+        return;
+      }
       if (isNearObjectiveInteraction(G.currentObjective, player)) return;
       // 枪店 / 产业：门口按 E 优先（买枪、买店、收钱）
       if (tryEconomyInteract()) return;
+      const stationAction = transit?.interact(player, G.wanted > 0 || !!G.activity);
+      if (stationAction) { showHint(stationAction); renderMotion.clear(); return; }
       // 副业：按 E 接活 / 收工
       if (G.activity) {
         stopActivity({ title: '收工', sub: '' });
@@ -1811,6 +1835,7 @@ function bindUI() {
     }
 
     if (e.code === 'KeyQ' && G.mode === 'play') {
+      if (G.transit?.switchPlatform(player)) { renderMotion.clear(); return; }
       /* 只循环已解锁电台：locked 台要等 chapterIndex >= unlockChapter */
       let idx = G.radioIndex;
       for (let i = 0; i < RADIO_STATIONS.length; i++) {
@@ -1866,6 +1891,7 @@ const driving = { controls: driveControls };
 const simulation = createSimulation(G, {
   tickDialogue: dialogue.tick,
   updateEnvironment(dt, time, blackout) {
+    G.transit?.update(player, G.time);
     city?.setBlackout?.(blackout);
     city?.update(dt, time);
     // 润湿程度跟随天气过渡，量化后只在材质参数实际变化时更新。
@@ -2023,7 +2049,7 @@ function render(dtReal, simSteps, alpha) {
     updateDynamicLights(dtReal);
     updateOccupants();
     contactShadows?.update(dtReal, G);
-    if ((G.mode === 'play' || G.mode === 'wasted' || G.mode === 'title') && updateCamera(dtReal)) {
+    if (G.transit?.cameraPose(camera) || ((G.mode === 'play' || G.mode === 'wasted' || G.mode === 'title') && updateCamera(dtReal))) {
       player.obj.visible = false;
     }
     composer.render();
@@ -2060,9 +2086,9 @@ function loop() {
 /* ============================================================
    启动
    ============================================================ */
-/* 生成贴图：先加载再建城，让 matRoad/matSidewalk/立面一次就用上真实纹理；
+/* 启动时先预加载贴图，再建立场景；
    2.5 秒超时兜底——慢网络下先按程序化贴图开门，绝不让标题画面卡住。 */
-const PRELOAD_TEXTURES = ['asphalt', 'sidewalk', 'facade_glass', 'facade_concrete', 'facade_oldtown'];
+const PRELOAD_TEXTURES = ['asphalt', 'sidewalk', 'facade_glass', 'facade_concrete', 'facade_oldtown', 'tree_canopy'];
 const ASSET_TIMEOUT_MS = 2500;
 
 async function boot() {
@@ -2242,6 +2268,7 @@ window.NBGame = {
     return { yaw: camYaw, pitch: camPitch };
   },
   teleport: (x, z) => {
+    G.transit?.reset(player);
     placePlayer(player, x, z);
     const v = player.inVehicle;
     if (v) {

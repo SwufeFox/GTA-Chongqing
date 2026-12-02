@@ -3,6 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { LAND_COVER, landCoverForKind } from '../js/world/land-cover.js';
+import { importTransit } from './import_transit.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const INPUT_DIR = join(ROOT, 'data/geodata');
@@ -444,6 +445,18 @@ function ringArea(ring) {
   return Math.abs(area) / 2;
 }
 
+function buildingRing(ring) {
+  if (!ring) return null;
+  const points = [];
+  for (const [x, z] of ring) {
+    const point = [Math.round(x * 10) / 10, Math.round(z * 10) / 10];
+    if (!points.length || !near(points.at(-1), point, 0.001)) points.push(point);
+  }
+  const closed = closeRing(points);
+  return closed && ringArea(closed) > 0.01 ? closed : null;
+}
+
+
 for (const element of sourceElements) {
   const tags = element.tags || {};
   if (tags.highway && element.type === 'way') roads.push(...featureLines(element));
@@ -477,14 +490,17 @@ for (const element of sourceElements) {
 
   if (tags.building && tags.building !== 'no') {
     const polygons = polygonParts(element).map((p) => {
-      const outer = cleanRing(clipRing(p.outer), 0.35);
-      return outer ? { outer, holes: p.holes.map((h) => cleanRing(clipRing(h), 0.35)).filter(Boolean) } : null;
+      const outer = buildingRing(clipRing(p.outer));
+      return outer ? { outer, holes: p.holes.map((h) => buildingRing(clipRing(h))).filter(Boolean) } : null;
     }).filter((p) => p && ringArea(p.outer) >= 12);
     if (polygons.length) {
       const levels = Number(tags['building:levels']);
       let levelsOut = Number.isFinite(levels) && levels > 0 ? Math.min(120, levels) : null;
       let heightMeters = parseMeters(tags.height);
-      if (!(heightMeters > 0) && levelsOut) heightMeters = levelsOut * 3;
+      const taggedRoofHeight = parseMeters(tags['roof:height']);
+      const roofLevels = Number(tags['roof:levels']);
+      const roofHeight = taggedRoofHeight > 0 ? taggedRoofHeight : roofLevels > 0 ? roofLevels * 2.4 : null;
+      if (!(heightMeters > 0) && levelsOut) heightMeters = levelsOut * 3 + (roofHeight && roofHeight < 12 ? roofHeight : 0);
       if (!(heightMeters > 0)) {
         let h = (Number(element.id) ^ 0x9e3779b9) >>> 0;
         h = Math.imul(h ^ (h >>> 16), 0x45d9f3b) >>> 0;
@@ -493,13 +509,21 @@ for (const element of sourceElements) {
         heightMeters = 6 + (h / 0xffffffff) * 18;
       }
       if (!levelsOut) levelsOut = Math.max(1, Math.round(heightMeters / 3));
+      const raisedLevels = Math.max(0, Number(tags['building:min_level']) || 0);
+      const minHeight = parseMeters(tags.min_height) || raisedLevels * 3;
+      const use = tags.office ? 'office' : tags.shop ? 'retail' : tags.tourism === 'hotel' ? 'hotel' : '';
       buildings.push({
         id: stableId(element),
         kind: tags.building,
         name: featureName(tags),
         levels: levelsOut,
         heightMeters: Math.round(heightMeters * 100) / 100,
+        minHeightMeters: minHeight > 0 && minHeight < heightMeters ? Math.round(minHeight * 100) / 100 : 0,
+        use,
         roofShape: tags['roof:shape'] || null,
+        roofHeight: roofHeight > 0 && roofHeight <= Math.min(12, heightMeters * 0.6) ? Math.round(roofHeight * 100) / 100 : null,
+        wallMaterial: tags['building:material'] || null,
+        roofMaterial: tags['roof:material'] || null,
         outline: polygons[0].outer,
         holes: polygons[0].holes,
         polygons,
@@ -601,6 +625,10 @@ riverLabels.sort((a, b) => a.name.localeCompare(b.name) || a.x - b.x || a.z - b.
 landcover.sort((a, b) => a.id.localeCompare(b.id));
 pois.sort((a, b) => a.id.localeCompare(b.id));
 const districts = [...districtFeatures.values()].sort((a, b) => a.id.localeCompare(b.id));
+const transit = importTransit(sourceElements, {
+  toWorld: xyFromLatLon,
+  bounds: { minX: worldMinX, maxX: worldMaxX, minZ: worldMinZ, maxZ: worldMaxZ },
+});
 
 const cells = new Uint8Array(count).fill(1);
 const road = new Uint8Array(count);
@@ -1337,17 +1365,16 @@ const roadTuples = roads.map((road) => {
     road.lanes, road.oneway == null ? -1 : (road.oneway ? 1 : 0),
     road.bridge ? 1 : 0, road.tunnel ? 1 : 0, road.layer, o, n, no, n, road.viaduct ? 1 : 0, road.pier];
 });
-const buildingTuples = buildings.map((building) => {
-  const [o, n] = packPoints(building.outline);
-  return [building.id, building.kind, building.name || '', building.levels,
-    building.heightMeters, building.roofShape || '', o, n,
-    building.holes.map((hole) => packPoints(hole))];
-});
+const buildingTuples = buildings.map((building) => [building.id, building.kind, building.name || '', building.levels,
+  building.heightMeters, building.minHeightMeters, building.use, building.roofShape, building.roofHeight,
+  building.wallMaterial, building.roofMaterial, packPolygons(building.polygons)]);
 const railwayTuples = railways.map((line) => {
   const [o, n] = packPoints(line.centerline);
   return [line.id, line.kind, line.name || '', line.layer, line.bridge ? 1 : 0,
     line.tunnel ? 1 : 0, line.operator || '', o, n];
 });
+const transitTuples = transit.map(({ id, name, color, kind, tracks }) => [id, name, color, kind,
+  tracks.map(({ points, spans, stops }) => [packPoints(points), spans, stops])]);
 const waterTuples = water.map((feature) => {
   const [o, n] = feature.centerline ? packPoints(feature.centerline) : [0, 0];
   return [feature.id, feature.kind, feature.name || '', feature.widthMeters || 0, packPolygons(feature.polygons),
@@ -1379,13 +1406,18 @@ const moduleText = [
   `const RAW_ROADS = ${JSON.stringify(roadTuples)};`,
   `const RAW_BUILDINGS = ${JSON.stringify(buildingTuples)};`,
   `const RAW_RAILWAYS = ${JSON.stringify(railwayTuples)};`,
+  `const RAW_TRANSIT = ${JSON.stringify(transitTuples)};`,
   `const RAW_WATER = ${JSON.stringify(waterTuples)};`,
   `const RAW_LANDCOVER = ${JSON.stringify(landcoverTuples)};`,
   `const RAW_DISTRICTS = ${JSON.stringify(districtTuples)};`,
   `const RAW_POIS = ${JSON.stringify(poiTuples)};`,
   'const roads = RAW_ROADS.map((r) => ({ id: r[0], highway: r[1], name: r[2], widthMeters: r[3], lanes: r[4], oneway: r[5] < 0 ? null : r[5] === 1, bridge: r[6] === 1, tunnel: r[7] === 1, layer: r[8], centerline: readPts(r[9], r[10]), nodeIds: Array.from(NI.subarray(r[11], r[11] + r[12])), viaduct: r[13] === 1, pier: r[14] }));',
-  'const buildings = RAW_BUILDINGS.map((b) => ({ id: b[0], kind: b[1], name: b[2], levels: b[3], heightMeters: b[4], roofShape: b[5] || null, outline: readPts(b[6], b[7]), holes: b[8].map((h) => readPts(h[0], h[1])) }));',
+  'const buildings = RAW_BUILDINGS.map(([id, kind, name, levels, heightMeters, minHeightMeters, use, roofShape, roofHeight, wallMaterial, roofMaterial, parts]) => {',
+  '  const polygons = parts.map(readPoly);',
+  '  return { id, kind, name, levels, heightMeters, minHeightMeters, use, roofShape, roofHeight, wallMaterial, roofMaterial, polygons, outline: polygons[0].outer, holes: polygons[0].holes };',
+  '});',
   'const railways = RAW_RAILWAYS.map((r) => ({ id: r[0], kind: r[1], name: r[2], layer: r[3], bridge: r[4] === 1, tunnel: r[5] === 1, operator: r[6], centerline: readPts(r[7], r[8]) }));',
+  'const transit = RAW_TRANSIT.map(([id, name, color, kind, tracks]) => ({ id, name, color, kind, tracks: tracks.map(([points, spans, stops]) => ({ points: readPts(...points), spans, stops })) }));',
   'const water = RAW_WATER.map(([id, kind, name, widthMeters, rings, levels, o, n]) => {',
   '  const polygons = rings.map((ring, i) => ({ ...readPoly(ring), levelMeters: levels[i] }));',
   '  return { id, kind, name, polygons, outline: polygons[0].outer, ...(n ? { widthMeters, centerline: readPts(o, n) } : {}) };',
@@ -1395,7 +1427,7 @@ const moduleText = [
   'const districts = RAW_DISTRICTS.map((d) => ({ id: d[0], name: d[1], en: d[2], level: d[3], sourceId: d[4], polygons: d[5].map(readPoly) }));',
   'const pois = RAW_POIS.map((p) => ({ id: p[0], kind: p[1], name: p[2], x: p[3], z: p[4] }));',
   'export const MAP_DATA = {',
-  '  schemaVersion: 3,',
+  '  schemaVersion: 5,',
   `  source: ${JSON.stringify(source)},`,
   `  crs: ${JSON.stringify(anchorsInput.crs)},`,
   `  origin: ${JSON.stringify({ lat: origin.lat, lon: origin.lon, eastingMeters: origin.easting, northingMeters: origin.northing })},`,
@@ -1403,7 +1435,7 @@ const moduleText = [
   `  grid: ${JSON.stringify(grid)},`,
   `  terrain: { datumMeters: ${datumMeters}, heightsMeters: F32('${b64(heights)}'), bridgeDecks: new Map(${JSON.stringify(bridgeDecks)}) },`,
   `  raster: { cells: U8('${b64(cells)}'), road: U8('${b64(road)}'), green: U8('${b64(green)}'), cover: U8('${b64(cover)}'), district: I16('${b64(district)}'), roadLayer: I8('${b64(roadLayer)}'), roadBridge: U8('${b64(roadBridge)}'), roadTunnel: U8('${b64(roadTunnel)}') },`,
-  '  districts, roads, railways, buildings, water, landcover, pois,',
+  '  districts, roads, railways, transit, buildings, water, landcover, pois,',
   `  riverLabels: ${JSON.stringify(riverLabels)},`,
   `  storyAnchors: ${JSON.stringify(storyAnchors)},`,
   `  roadStats: ${JSON.stringify({ ...roadStats, gradePasses, gradeExceptions, bridgeGradeMax, abutmentGradeMax, bridgeGradeExceptions })},`,
@@ -1416,6 +1448,7 @@ writeFileSync(OUTPUT, moduleText);
 console.log(`Wrote ${OUTPUT}`);
 console.log(`Grid ${width}x${height} (${count} cells), bounds ${minE},${minN}..${maxE},${maxN} m`);
 console.log(`OSM features: ${roads.length} roads, ${railways.length} railways, ${buildings.length} buildings, ${water.length} water, ${landcover.length} landcover, ${districts.length} districts, ${pois.length} POIs`);
+console.log(`Transit: ${transit.map((line) => `${line.name} ${line.tracks[0].stops.length} stops`).join(', ')}`);
 console.log(`Road raster: ${roadStats.cells} cells, ${roadStats.components} components; grade passes ${gradePasses}; exceptions ${gradeExceptions.length}`);
 console.log(`Terrain: ${measuredLandSamples} unchanged land samples; ${gradedRoadSamples} graded road samples; ${bridgeDecks.length} separate deck samples`);
 console.log(`Story anchors: ${storyAnchors.length}; SRTM voids filled ${voidCount}; datum ${datumMeters.toFixed(2)} m`);

@@ -297,7 +297,7 @@ let cachedMap = null;
 /**
  * 生成完整地图数据。
  * 栅格与矢量来自同一份离线快照；任何调用者都不应修改返回的数组。
- * @returns {{cells, dist, road, green, height, roadLayer, roadBridge, roadTunnel,
+ * @returns {{cells, dist, road, green, cover, height, bridgeDecks, roadLayer, roadBridge, roadTunnel,
  *   roadStats, bridges, roads, buildings, water, landcover, pois, districts,
  *   storyAnchors, bounds, origin, realMap: true}}
  */
@@ -309,8 +309,10 @@ export function buildMap() {
     dist: data.raster.district,
     road: data.raster.road,
     green: data.raster.green,
+    cover: data.raster.cover,
     height: data.terrain.heightsMeters,
     groundHeight: data.terrain.heightsMeters,
+    bridgeDecks: data.terrain.bridgeDecks,
     roadLayer: data.raster.roadLayer,
     roadBridge: data.raster.roadBridge,
     roadTunnel: data.raster.roadTunnel,
@@ -320,6 +322,7 @@ export function buildMap() {
     railways: data.railways || [],
     buildings: data.buildings,
     water: data.water,
+    riverLabels: data.riverLabels,
     landcover: data.landcover,
     pois: data.pois,
     districts: data.districts,

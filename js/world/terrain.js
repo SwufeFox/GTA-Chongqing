@@ -27,7 +27,13 @@ function isDeck(kind) {
   return kind === CELL_BRIDGE || kind === CELL_LAND;
 }
 
-function terrainHeightInCell(map, fx, fz, cx, cz) {
+function deckSample(map, cx, cz) {
+  if (cx < 0 || cz < 0 || cx >= MAP_W || cz >= MAP_H) return 0;
+  const index = cz * MAP_W + cx;
+  return map.bridgeDecks?.get(index) ?? map.height[index] ?? 0;
+}
+
+function rasterSurfaceHeightInCell(map, fx, fz, cx, cz) {
   let kind = cellKind(map, cx, cz);
   const gap = kind === CELL_WATER || kind < 0;
   if (gap || kind === CELL_BRIDGE) {
@@ -46,10 +52,10 @@ function terrainHeightInCell(map, fx, fz, cx, cz) {
     }
   }
 
-  const h00 = groundHeight(map, cx, cz);
-  let h10 = groundHeight(map, cx + 1, cz);
-  let h01 = groundHeight(map, cx, cz + 1);
-  let h11 = groundHeight(map, cx + 1, cz + 1);
+  const h00 = deckSample(map, cx, cz);
+  let h10 = deckSample(map, cx + 1, cz);
+  let h01 = deckSample(map, cx, cz + 1);
+  let h11 = deckSample(map, cx + 1, cz + 1);
   if (kind === CELL_BRIDGE) {
     const west = cellKind(map, cx - 1, cz), east = cellKind(map, cx + 1, cz);
     const south = cellKind(map, cx, cz - 1), north = cellKind(map, cx, cz + 1);
@@ -66,9 +72,9 @@ function terrainHeightInCell(map, fx, fz, cx, cz) {
         alongX = linksX > linksZ;
       } else {
         const dx = Math.max(eastDeck ? Math.abs(h10 - h00) : 0,
-          isDeck(west) ? Math.abs(groundHeight(map, cx - 1, cz) - h00) : 0);
+          isDeck(west) ? Math.abs(deckSample(map, cx - 1, cz) - h00) : 0);
         const dz = Math.max(northDeck ? Math.abs(h01 - h00) : 0,
-          isDeck(south) ? Math.abs(groundHeight(map, cx, cz - 1) - h00) : 0);
+          isDeck(south) ? Math.abs(deckSample(map, cx, cz - 1) - h00) : 0);
         alongX = dx >= dz;
       }
     }
@@ -87,6 +93,10 @@ function terrainHeightInCell(map, fx, fz, cx, cz) {
   // 共享边归到西/南格时，fx-cx 略大于 1，夹回 1，避免算进水格。
   const u = Math.min(1, Math.max(0, fx - cx));
   const v = Math.min(1, Math.max(0, fz - cz));
+  return meshHeight(h00, h10, h01, h11, u, v);
+}
+
+function meshHeight(h00, h10, h01, h11, u, v) {
   const N = TERRAIN_SUBDIV;
   const gx = u * N, gz = v * N;
   const si = Math.min(N - 1, Math.max(0, Math.floor(gx)));
@@ -108,12 +118,33 @@ function terrainHeightInCell(map, fx, fz, cx, cz) {
   return Number.isFinite(h) ? h : 0;
 }
 
+function measuredGroundAt(map, fx, fz) {
+  if (fx < -1e-6 || fx > MAP_W + 1e-6 || fz < -1e-6 || fz > MAP_H + 1e-6) return 0;
+  // HGT values are resampled at cell centres. The 15 m mesh includes those centres as vertices.
+  const x = Math.min(MAP_W - 1, Math.max(0, fx - 0.5));
+  const z = Math.min(MAP_H - 1, Math.max(0, fz - 0.5));
+  const cx = Math.min(MAP_W - 2, Math.floor(x));
+  const cz = Math.min(MAP_H - 2, Math.floor(z));
+  const i = cz * MAP_W + cx;
+  const h = map.height;
+  return meshHeight(h[i], h[i + 1], h[i + MAP_W], h[i + MAP_W + 1], x - cx, z - cz);
+}
+
 /** 世界坐标处的地形海拔，按渲染网格的 b–c 对角线插值。 */
 export function terrainHeightAt(map, x, z) {
   if (!map) return 0;
   const fx = (x - WORLD_MIN_X) / CELL;
   const fz = (z - WORLD_MIN_Z) / CELL;
-  return terrainHeightInCell(map, fx, fz, Math.floor(fx), Math.floor(fz));
+  if (map.realMap) return measuredGroundAt(map, fx, fz);
+  return rasterSurfaceHeightInCell(map, fx, fz, Math.floor(fx), Math.floor(fz));
+}
+
+/** Imported raster deck height, separate from the terrain under the span. */
+export function bridgeDeckHeightAt(map, x, z) {
+  const fx = (x - WORLD_MIN_X) / CELL, fz = (z - WORLD_MIN_Z) / CELL;
+  const cx = Math.floor(fx), cz = Math.floor(fz);
+  if (cellKind(map, cx, cz) === CELL_BRIDGE) return rasterSurfaceHeightInCell(map, fx, fz, cx, cz);
+  return undefined;
 }
 
 /** True where a vector bridge supplies a driving surface over the land/water raster. */
@@ -136,9 +167,9 @@ export function surfaceHeightAt(map, x, z) {
   const fx = (x - WORLD_MIN_X) / CELL;
   const fz = (z - WORLD_MIN_Z) / CELL;
   const cx = Math.floor(fx), cz = Math.floor(fz);
-  const base = terrainHeightInCell(map, fx, fz, cx, cz);
+  if (cellKind(map, cx, cz) === CELL_BRIDGE) return rasterSurfaceHeightInCell(map, fx, fz, cx, cz) + ASPHALT_LIFT;
+  const base = map.realMap ? measuredGroundAt(map, fx, fz) : rasterSurfaceHeightInCell(map, fx, fz, cx, cz);
   if (cx < 0 || cz < 0 || cx >= MAP_W || cz >= MAP_H) return base;
-  if (map.cells[cz * MAP_W + cx] === CELL_BRIDGE) return base + ASPHALT_LIFT;
   // 30 m 栅格边缘：任一 3×3 邻格是道路就按沥青抬升，避免车轮四角跨在
   // 沥青/人行道两侧时被 8 cm 高差掀起。
   for (let dy = -1; dy <= 1; dy++) {

@@ -1425,7 +1425,11 @@ function aiControl(v, dt, ctx, brakeForce, roadGrip) {
   const nextRaw = v.trip && v.trip.idx < v.trip.route.length ? v.trip.route[v.trip.idx] : null;
   let nextLane = nextRaw?.isLink ? nextRaw.next : nextRaw;
   const endNode = lane.isLink ? null : net.nodes[lane.to];
-  const stopGap = remain - v.len * 0.5 - (endNode?.deg >= 3 ? LANE_OFFSET + 1.5 : 1.2);
+  // Leave the full crossing clear even if a car stops on the downhill approach.
+  const stopLine = endNode?.deg >= 3
+    ? clamp((lane.seg.road?.widthMeters || 0) * 0.5 + 2, LANE_OFFSET + 1.5, Math.max(LANE_OFFSET + 1.5, laneLen - v.len * 0.5))
+    : 1.2;
+  const stopGap = remain - v.len * 0.5 - stopLine;
   // 先在停止线前确认持续的占道，再沿同一路网换到可用的出口。
   if (!lane.isLink && nextLane && remain < 22) {
     if (v.boxExit !== nextLane || G.time >= v.boxCheckAt) {

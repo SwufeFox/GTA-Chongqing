@@ -26,8 +26,8 @@ The HGT tile has no SRTM void samples in this coverage (`hgtVoidSamplesFilled: 0
 - Game coordinates: `x = easting - origin.eastingMeters`,
   `z = origin.northingMeters - northing`.
 - Raster: 30 m cells, 724 × 903, row 0 on the north edge.
-- Vertical datum: median SRTM elevation of river water cells
-  (`terrain.datumMeters` in the generated module).
+- Vertical datum: median SRTM elevation inside the mapped Yangtze and Jialing
+  riverbanks (`terrain.datumMeters` in the generated module).
 
 ## Regeneration
 
@@ -49,13 +49,23 @@ Determinism: the importer sorts every feature collection by stable OSM ID,
 uses no `Math.random`, and packs coordinates/rasters into fixed-order base64
 buffers. Two runs on the same inputs produce the same module hash.
 
+## Ground and water
+
+- Land elevation comes from the SRTM sample at each 30 m cell centre. The terrain
+  mesh, collision height, and map relief share those samples.
+- The Yangtze and Jialing use OSM bank and island polygons. Other mapped water
+  areas use their local SRTM median, and waterways mapped only as lines follow
+  the surface with their tagged or class-default width.
+- Tagged woodland, grass, farmland, and developed areas determine ground cover.
+  Building geometry uses mapped footprints and the game's authored story sites.
+
 ## Road grading
 
 - Off-road terrain keeps the sampled SRTM elevation.
 - Land road cells are relaxed so adjacent same-level road cells differ by at
   most `MAX_CLIMB = 4.5 m / 30 m`.
-- Water crossings with at least 3 raster cells remain elevated bridge decks.
-  Shorter culverts become causeways at the nearest bank height.
+- Water crossings with at least 3 raster cells store their deck elevations
+  separately from the terrain. Shorter culverts are graded to the nearby road.
 - Remaining bridge-deck/abutment steps above 4.5 m are listed explicitly in
   `MAP_DATA.roadStats.bridgeGradeExceptions` with the OSM feature ID; there are
   no silent connector roads through water or buildings.

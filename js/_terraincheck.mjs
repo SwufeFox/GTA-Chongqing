@@ -34,31 +34,22 @@ function meshHeight(wx, wz) {
   return y10 * (1 - tz) + y01 * (1 - tx) + y11 * (tx + tz - 1);
 }
 
-let maxErr = 0, sumErr = 0, n = 0, terrainCells = 0;
+let maxErr = 0, sumErr = 0, n = 0;
 const samples = 4 * N;
-// 72 万格全采样太慢；按固定步长抽 4000 格，误差覆盖每个子格中心。
+// Sample the entire map at fixed intervals, including road, water, and bridge cells.
 const sampleStride = Math.max(1, Math.floor((MAP_W * MAP_H) / 4000));
 let sampleCursor = 0;
 for (let cy = 0; cy < MAP_H; cy++) {
   for (let cx = 0; cx < MAP_W; cx++) {
-    const cell = cy * MAP_W + cx;
-    if (map.cells[cell] !== CELL_LAND || map.road[cell] === 1) continue;
-    terrainCells++;
     if ((sampleCursor++ % sampleStride) !== 0) continue;
     for (let j = 0; j < samples; j++) {
       for (let i = 0; i < samples; i++) {
         const wx = (cx + (i + 0.5) / samples) * CELL + WORLD_MIN_X;
         const wz = (cy + (j + 0.5) / samples) * CELL + WORLD_MIN_Z;
         const err = Math.abs(meshHeight(wx, wz) - terrainHeightAt(wx, wz));
+        maxErr = Math.max(maxErr, err);
         sumErr += err;
         n++;
-      }
-    }
-    for (let j = 0; j < N; j++) {
-      for (let i = 0; i < N; i++) {
-        const wx = (cx + (i + 0.5) / N) * CELL + WORLD_MIN_X;
-        const wz = (cy + (j + 0.5) / N) * CELL + WORLD_MIN_Z;
-        maxErr = Math.max(maxErr, Math.abs(meshHeight(wx, wz) - terrainHeightAt(wx, wz)));
       }
     }
   }
@@ -67,7 +58,16 @@ console.log(`细分 N=${N}：抽样 ${n} 点，最大误差 ${maxErr.toFixed(4)}
 const maxAllowedError = 0.002;
 assert.ok(maxErr < maxAllowedError, `地形最大误差 ${maxErr.toFixed(4)}m 超出 ${maxAllowedError}m 上限`);
 console.log(`✓ 地形最大误差低于 ${maxAllowedError}m（与渲染三角面一致）`);
-console.log(`估算三角形：${(terrainCells * N * N * 2).toLocaleString()}（地形 ${terrainCells} 格）`);
+for (let i = 0; i < map.height.length; i += sampleStride) {
+  const x = WORLD_MIN_X + (i % MAP_W + 0.5) * CELL;
+  const z = WORLD_MIN_Z + (Math.floor(i / MAP_W) + 0.5) * CELL;
+  assert.ok(Math.abs(terrainHeightAt(x, z) - map.height[i]) < 0.002, `SRTM sample is shifted at cell ${i}`);
+}
+assert.ok(!map.water.some(({ id }) => id === 'relation/11331927'), 'OSM running track must stay dry');
+assert.ok(map.water.some(({ kind, polygons }) => kind === 'reservoir' && polygons.some((p) => p.levelMeters > 20)),
+  'inland reservoirs must retain their measured elevation above the rivers');
+assert.ok(['长江', '嘉陵江'].every((name) => map.riverLabels.some((label) => label.name === name)), 'both main river labels are retained');
+console.log('✓ SRTM 格中心对齐，内陆水体使用独立高程，两江标签保留');
 
 // 坡度分布
 let walk = 0, steep = 0;

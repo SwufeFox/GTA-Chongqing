@@ -89,12 +89,7 @@ try {
 }
 const ms = Date.now() - t0;
 console.log(`  构建耗时 ${ms}ms`);
-/* 预算 6000 ms。
- * 原值 3500 ms 是在「只有合成路网、没有真实街区填充」时标定的；现在
- * 构建包含 1 万栋真实 OSM 足迹 + 2 千栋临街填充 + 653 772 格地形分块。
- * 更关键的是这台开发机上 magpie/chrome 常驻占用 60–85% CPU，
- * 同一份代码实测 2.7–6.4 s（对照：换成改动前的合成地图在同负载下也会到 4.4–12 s）。
- * 用 6000 ms 保留「明显变慢就报警」的意义，同时不再被无关进程的负载刷红。 */
+// Budget for the streamed terrain, mapped road geometry and building footprints.
 ok('构建耗时 < 6000ms', ms < 6000, `${ms}ms`);
 ok('有 group', !!city.group);
 ok('地标 18 个', Object.keys(city.landmarks).length === 18, `${Object.keys(city.landmarks).length}`);
@@ -104,7 +99,9 @@ ok('路网路段 > 200', net.segments.length > 200, `${net.segments.length}`);
 ok('车道 > 100', net.lanes.length > 100, `${net.lanes.length}`);
 ok('碰撞盒 > 2000', city.colliders.length > 2000, `${city.colliders.length}`);
 ok('分块流式加载', city.stats.chunks > 0 && city.stats.chunks < 120, `${city.stats.chunks}`);
-ok('建筑高度表', Array.isArray(city.buildingHeights) && city.buildingHeights.length > 1000, `${city.buildingHeights.length}`);
+const mappedFootprints = map.buildings.reduce((sum, building) => sum + (building.polygons?.length ?? 1), 0);
+ok('建筑体量来自 OSM 足迹', city.buildingHeights.length > 1000 && city.buildingHeights.length <= mappedFootprints,
+  `${city.buildingHeights.length} / ${mappedFootprints}`);
 
 console.log('\n== 地标位置 ==');
 for (const [id, lm] of Object.entries(city.landmarks)) {
@@ -179,6 +176,12 @@ const bridgeRay = new THREE.Raycaster(new THREE.Vector3(-1353, 500, 1279), new T
 const bridgeRoadMeshes = city.group.children.flatMap((chunk) => chunk.children.filter((mesh) => mesh.name.startsWith('road#')));
 const bridgeY = bridgeRay.intersectObjects(bridgeRoadMeshes, false)[0]?.point.y;
 ok('桥面网格与行驶高度一致', Math.abs(bridgeY - surfaceHeightAt(map, -1353, 1279)) < 0.06);
+const waterMesh = city.group.getObjectByName('Water');
+const riverRay = new THREE.Raycaster(new THREE.Vector3(-1310, 500, 1599), new THREE.Vector3(0, -1, 0));
+const waterY = riverRay.intersectObject(waterMesh, false)[0]?.point.y;
+const riverDeck = riverRay.intersectObjects(bridgeRoadMeshes, false)[0]?.point.y;
+ok('桥面独立跨过江面，江心洲露出水面', Math.abs(waterY - 0.12) < 0.002 && riverDeck - waterY > 3
+  && bridgeRay.intersectObject(waterMesh, false).length === 0);
 
 console.log('\n== 随机路点 ==');
 const rp = city.randomRoadPoint();
@@ -249,7 +252,12 @@ ok('街区细节仍按 3 m 对齐取样', Math.abs(landmark.y - terrainHeightAt(
 
 tracked.x = WORLD_MAX_X - CELL * 5;
 tracked.z = WORLD_MAX_Z - CELL * 5;
+const distant = other.group.getObjectByName('DistantTerrain');
+const farRay = new THREE.Raycaster(new THREE.Vector3(tracked.x, 8000, tracked.z), new THREE.Vector3(0, -1, 0));
+const farGround = farRay.intersectObject(distant)[0]?.point.y;
+ok('远处先显示实测地形轮廓', Math.abs(farGround - terrainHeightAt(otherMap, tracked.x, tracked.z)) < 0.002);
 other.update(0, 12);
+ok('近处地形就绪后移除重叠的远景地面', farRay.intersectObject(distant).length === 0);
 ok('指定跟踪对象触发附近地形加载', groundMesh(other, tracked) && !groundMesh(other, START_WORLD));
 ok('独立城市持续留在出生点', groundMesh(city, START_WORLD) === spawnGround && !groundMesh(city, tracked));
 other.dispose();

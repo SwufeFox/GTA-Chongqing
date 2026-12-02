@@ -129,9 +129,9 @@ function drawRelief(ctx) {
   const img = g.createImageData(w, h);
   const d = img.data;
   const hAt = (x, y) => {
-    if (x < 0 || y < 0 || x >= MAP_W || y >= MAP_H) return 0;
-    const i = y * MAP_W + x;
-    return baseMap.cells[i] === 0 ? 0 : (baseMap.height[i] || 0);
+    const cx = Math.max(0, Math.min(MAP_W - 1, x));
+    const cy = Math.max(0, Math.min(MAP_H - 1, y));
+    return baseMap.height[cy * MAP_W + cx];
   };
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
@@ -652,16 +652,10 @@ function drawPoiLabels(ctx, L, boxes) {
 }
 
 function drawRiverLabels(ctx, L, boxes) {
-  for (const feature of baseMap.water) {
-    if (!/长江|嘉陵江|Yangtze|Jialing/.test(feature.name)) continue;
-    const poly = feature.polygons[0];
-    if (!poly) continue;
-    let sx = 0, sz = 0;
-    for (const [x, z] of poly.outer) { sx += x; sz += z; }
-    const n = poly.outer.length || 1;
-    const [mx, my] = viewToMap(L, baseX(sx / n), baseY(sz / n));
+  for (const { name, x, z } of baseMap.riverLabels) {
+    const [mx, my] = viewToMap(L, baseX(x), baseY(z));
     if (mx < L.mapX || mx > L.mapX + L.mapW || my < L.mapY || my > L.mapY + L.mapH) continue;
-    const text = feature.name;
+    const text = name;
     const font = `italic 22px ${FONT}`;
     const tw = ctx.measureText(text).width;
     if (overlaps(boxes, mx, my, tw + 20, 26)) continue;

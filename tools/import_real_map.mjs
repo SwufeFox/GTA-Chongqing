@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { sculptTerrain } from './terrain-sculpt.mjs';
+import { LAND_COVER, landCoverForKind } from '../js/world/land-cover.js';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const INPUT_DIR = join(ROOT, 'data/geodata');
@@ -401,6 +401,7 @@ const roads = [];
 const railways = [];
 const buildings = [];
 const water = [];
+const riverLabels = [];
 const landcover = [];
 const districtFeatures = new Map();
 const pois = [];
@@ -435,11 +436,6 @@ function ringArea(ring) {
     area += ring[i - 1][0] * ring[i][1] - ring[i][0] * ring[i - 1][1];
   }
   return Math.abs(area) / 2;
-}
-
-const GREEN_LANDCOVER = /^(leisure:(park|garden|playground|nature_reserve|recreation_ground)|landuse:(grass|meadow|forest|orchard|vineyard|cemetery|recreation_ground|village_green))$/;
-function isGreenLandcover(kind) {
-  return GREEN_LANDCOVER.test(kind);
 }
 
 for (const element of sourceElements) {
@@ -506,45 +502,53 @@ for (const element of sourceElements) {
   }
 
   const polygonalWater = tags.natural === 'water' || tags.waterway === 'riverbank'
-    || tags.water === 'river' || tags.water === 'lake' || tags.landuse === 'reservoir'
-    || tags.area === 'yes';
+    || tags.water === 'river' || tags.water === 'lake' || tags.landuse === 'reservoir';
   if (polygonalWater || (tags.waterway && ['river', 'canal', 'stream', 'ditch'].includes(tags.waterway))) {
     const polygons = polygonalWater ? polygonParts(element).map((p) => {
       const outer = cleanRing(clipRing(p.outer), 1.2);
       return outer ? { outer, holes: p.holes.map((h) => cleanRing(clipRing(h), 1.2)).filter(Boolean) } : null;
     }).filter((p) => p && ringArea(p.outer) >= 20) : [];
     const name = featureName(tags);
-    let waterWidth = parseMeters(tags.width);
-    if (!(waterWidth > 0)) {
-      if (/长江|Yangtze/i.test(name)) waterWidth = 520;
-      else if (/嘉陵江|Jialing/i.test(name)) waterWidth = 300;
-      else waterWidth = tags.waterway === 'river' ? 24 : tags.waterway === 'canal' ? 10 : 5;
-    }
     if (polygons.length) {
-      water.push({ id: stableId(element), kind: tags.waterway || tags.water || tags.natural || 'water', name, polygons, outline: polygons[0].outer });
-    } else if (!polygonalWater && element.type === 'way') {
+      const kind = tags.water || (tags.waterway === 'riverbank' ? 'river' : tags.waterway)
+        || (tags.landuse === 'reservoir' ? 'reservoir' : 'water');
+      water.push({ id: stableId(element), kind, name, polygons, outline: polygons[0].outer });
+    } else if (!polygonalWater && element.type === 'way' && (!tags.tunnel || tags.tunnel === 'no')) {
       const lineParts = clipPolyline(worldGeometry(element.geometry));
-      for (const [part, centerline] of lineParts.entries()) {
-        const outline = cleanRing(clipRing(lineBuffer(centerline, Math.min(600, waterWidth))), 0.8);
-        if (outline) water.push({
-          id: lineParts.length === 1 ? stableId(element) : `${stableId(element)}#${part}`,
-          kind: tags.waterway, name, widthMeters: waterWidth, centerline, outline,
-          polygons: [{ outer: outline, holes: [] }],
-        });
+      if (/^(长江|嘉陵江|Yangtze|Jialing)( River)?$/i.test(name)) {
+        // Keep names on the mapped centreline without drawing a second riverbank.
+        for (const line of lineParts) {
+          const [x, z] = line[line.length >> 1];
+          riverLabels.push({ name, x, z });
+        }
+      } else {
+        const defaultWidth = tags.waterway === 'river' ? 24 : tags.waterway === 'canal' ? 10 : 5;
+        const taggedWidth = parseMeters(tags.width);
+        const waterWidth = Math.min(60, taggedWidth > 0 ? taggedWidth : defaultWidth);
+        for (const [part, centerline] of lineParts.entries()) {
+          const outline = cleanRing(clipRing(lineBuffer(centerline, waterWidth)), 0.8);
+          if (outline) water.push({
+            id: lineParts.length === 1 ? stableId(element) : `${stableId(element)}#${part}`,
+            kind: tags.waterway, name, widthMeters: waterWidth, centerline, outline,
+            polygons: [{ outer: outline, holes: [] }],
+          });
+        }
       }
     }
   }
 
-  if (tags.landuse || tags.leisure) {
-    const kind = tags.leisure ? `leisure:${tags.leisure}` : `landuse:${tags.landuse}`;
+  if (tags.landuse || tags.leisure || tags.natural || tags.aeroway === 'aerodrome') {
+    const kind = tags.leisure ? `leisure:${tags.leisure}` : tags.landuse ? `landuse:${tags.landuse}`
+      : tags.natural ? `natural:${tags.natural}` : 'aeroway:aerodrome';
+    const cover = landCoverForKind(kind);
     const name = featureName(tags);
-    if (isGreenLandcover(kind) || name) {
+    if (cover !== LAND_COVER.unknown || (name && (tags.landuse || tags.leisure))) {
       const polygons = polygonParts(element).map((p) => {
         const outer = cleanRing(clipRing(p.outer), 1.5);
         return outer ? { outer, holes: p.holes.map((h) => cleanRing(clipRing(h), 1.5)).filter(Boolean) } : null;
       }).filter((p) => p && ringArea(p.outer) >= 60);
       if (polygons.length) landcover.push({
-        id: stableId(element), kind, name, polygons, outline: polygons[0].outer,
+        id: stableId(element), kind, name, cover, polygons, outline: polygons[0].outer,
       });
     }
   }
@@ -587,6 +591,7 @@ for (const [id, name] of districtNames) {
 roads.sort((a, b) => a.id.localeCompare(b.id));
 buildings.sort((a, b) => a.id.localeCompare(b.id));
 water.sort((a, b) => a.id.localeCompare(b.id));
+riverLabels.sort((a, b) => a.name.localeCompare(b.name) || a.x - b.x || a.z - b.z);
 landcover.sort((a, b) => a.id.localeCompare(b.id));
 pois.sort((a, b) => a.id.localeCompare(b.id));
 const districts = [...districtFeatures.values()].sort((a, b) => a.id.localeCompare(b.id));
@@ -594,6 +599,8 @@ const districts = [...districtFeatures.values()].sort((a, b) => a.id.localeCompa
 const cells = new Uint8Array(count).fill(1);
 const road = new Uint8Array(count);
 const green = new Uint8Array(count);
+const cover = new Uint8Array(count);
+const waterOwner = new Int16Array(count).fill(-1);
 const district = new Int16Array(count).fill(-1);
 const districtPriority = new Int8Array(count).fill(-1);
 const roadLayer = new Int8Array(count).fill(-128);
@@ -620,14 +627,28 @@ function rasterizePolygon(polygon, visit) {
   }
 }
 
+const waterAreas = [];
 for (const feature of water) {
-  for (const polygon of feature.polygons || []) rasterizePolygon(polygon, (i) => { cells[i] = 0; });
+  if (feature.centerline) continue;
+  for (const polygon of feature.polygons) {
+    const area = ringArea(polygon.outer);
+    const owner = waterAreas.length;
+    waterAreas.push({ polygon, area, mainRiver: feature.kind === 'river' && area > 500_000, samples: [] });
+    rasterizePolygon(polygon, (i) => {
+      cells[i] = 0;
+      if (waterOwner[i] < 0 || waterAreas[waterOwner[i]].area < area) waterOwner[i] = owner;
+    });
+  }
 }
-for (const feature of landcover) {
-  const greenKind = /^(leisure:(park|garden|playground|nature_reserve)|landuse:(grass|meadow|forest|orchard|vineyard|cemetery|recreation_ground|village_green))$/.test(feature.kind);
-  if (!greenKind) continue;
-  for (const polygon of feature.polygons) rasterizePolygon(polygon, (i) => { if (cells[i] === 1) green[i] = 1; });
+
+// A small park or field inside a broader land-use polygon keeps its own surface.
+const coverAreas = landcover.flatMap((feature) => feature.cover === LAND_COVER.unknown ? []
+  : feature.polygons.map((polygon) => ({ polygon, area: ringArea(polygon.outer), kind: feature.cover })));
+coverAreas.sort((a, b) => b.area - a.area);
+for (const { polygon, kind } of coverAreas) {
+  rasterizePolygon(polygon, (i) => { if (cells[i] === 1) cover[i] = kind; });
 }
+for (let i = 0; i < count; i++) green[i] = Number(cover[i] === LAND_COVER.grass || cover[i] === LAND_COVER.forest);
 for (let di = 0; di < districts.length; di++) {
   const level = districts[di].level;
   for (const polygon of districts[di].polygons) rasterizePolygon(polygon, (i) => {
@@ -810,17 +831,37 @@ for (let cy = 0; cy < height; cy++) {
 }
 
 const riverSamples = [];
-for (let i = 0; i < count; i++) if (cells[i] === 0 && Number.isFinite(rawHeights[i])) riverSamples.push(rawHeights[i]);
-if (riverSamples.length < 100) throw new Error(`Only ${riverSamples.length} water cells; river datum is not reliable`);
-riverSamples.sort((a, b) => a - b);
-const datumMeters = riverSamples[riverSamples.length >> 1];
-const groundHeights = new Float32Array(count);
-const heights = new Float32Array(count);
 for (let i = 0; i < count; i++) {
-  const h = cells[i] === 0 ? 0 : rawHeights[i] - datumMeters;
-  groundHeights[i] = h;
-  heights[i] = h;
+  if (waterOwner[i] < 0) continue;
+  const area = waterAreas[waterOwner[i]];
+  if (area.mainRiver) riverSamples.push(rawHeights[i]);
+  else area.samples.push(rawHeights[i]);
 }
+if (riverSamples.length < 100) throw new Error(`Only ${riverSamples.length} main river samples; river datum is not reliable`);
+function median(samples) {
+  samples.sort((a, b) => a - b);
+  return samples[samples.length >> 1];
+}
+const datumMeters = median(riverSamples);
+for (const { mainRiver, polygon, samples } of waterAreas) {
+  if (mainRiver) { polygon.levelMeters = 0; continue; }
+  // Small mapped ponds may fall between all raster centres. Sample their actual perimeter.
+  if (!samples.length) {
+    for (const [x, z] of polygon.outer.slice(0, -1)) {
+      const { lat, lon } = unproject(x + origin.easting, origin.northing - z);
+      samples.push(sampleHgt(lat, lon));
+    }
+  }
+  polygon.levelMeters = Math.round((median(samples) - datumMeters) * 100) / 100;
+}
+
+const groundHeights = new Float32Array(count);
+for (let i = 0; i < count; i++) {
+  // The DEM measures the water surface. Hide ground triangles just below the mapped water.
+  groundHeights[i] = waterOwner[i] < 0 || shortBridgeCells.has(i) ? rawHeights[i] - datumMeters
+    : waterAreas[waterOwner[i]].polygon.levelMeters - 0.4;
+}
+const heights = groundHeights.slice();
 
 function assertFiniteHeights(stage) {
   const i = heights.findIndex((value) => !Number.isFinite(value));
@@ -846,23 +887,6 @@ for (const i of shortBridgeCells) {
   groundHeights[i] = base;
 }
 assertFiniteHeights('causeway');
-
-/* ------------------------------------------------------------
-   山城地形雕刻（见 tools/terrain-sculpt.mjs）
-   SRTM 只给「圆缓山包」，重庆的可读性来自江岸崖壁 / 台地 / 梯坎 / 陡脊。
-   在道路分级之前做，这样随后那一步会把道路格重新抹平到两侧地面。
-   ------------------------------------------------------------ */
-const sculptStats = sculptTerrain({
-  heights,
-  cells,
-  road,
-  width,
-  height,
-  cell: CELL,
-  seed: 0x5c1b7f,
-  districtIdOf: (i) => (district[i] >= 0 ? districts[district[i]].id : null),
-});
-assertFiniteHeights('sculpt');
 
 const bridgeCells = [];
 for (let i = 0; i < count; i++) if (cells[i] === 2) bridgeCells.push(i);
@@ -1076,7 +1100,7 @@ for (let pass = 0; pass < 4000; pass++) {
   }
   if (!changed) break;
 }
-for (const i of bridgeCells) heights[i] = Math.max(3, heights[i]);
+for (const i of bridgeCells) heights[i] = Math.max(groundHeights[i] + 3.4, heights[i]);
 assertFiniteHeights('bridge final');
 
 const bridgeGradeExceptions = [];
@@ -1207,6 +1231,17 @@ for (const input of anchorsInput.anchors.slice().sort((a, b) => a.id.localeCompa
   });
 }
 
+const bridgeDecks = bridgeCells.map((i) => [i, heights[i]]);
+for (const i of bridgeCells) heights[i] = groundHeights[i];
+let measuredLandSamples = 0;
+let gradedRoadSamples = 0;
+for (let i = 0; i < count; i++) {
+  if (waterOwner[i] >= 0) continue;
+  if (heights[i] === Math.fround(rawHeights[i] - datumMeters)) measuredLandSamples++;
+  else if (road[i] && cells[i] === 1) gradedRoadSamples++;
+  else throw new Error(`Terrain outside the road corridor changed at ${i}`);
+}
+
 const invalidHeightIndex = heights.findIndex((h) => !Number.isFinite(h));
 if (invalidHeightIndex >= 0) throw new Error(`Non-finite road-adjusted terrain at ${invalidHeightIndex}: height=${heights[invalidHeightIndex]} ground=${groundHeights[invalidHeightIndex]} datum=${datumMeters}`);
 let heightsMin = Infinity, heightsMax = -Infinity;
@@ -1262,8 +1297,7 @@ const source = {
 };
 const bounds = { minEastingMeters: minE, minNorthingMeters: minN, maxEastingMeters: maxE, maxNorthingMeters: maxN };
 const grid = { width, height, cellMeters: CELL };
-const raster = { cells, road, green, district, roadLayer, roadBridge, roadTunnel };
-const arraysLength = [cells, road, green, district, roadLayer, roadBridge, roadTunnel, heights, groundHeights].every((a) => a.length === count);
+const arraysLength = [cells, road, green, cover, district, roadLayer, roadBridge, roadTunnel, heights].every((a) => a.length === count);
 if (!arraysLength) throw new Error('Raster or terrain array length does not match grid');
 for (let i = 0; i < heights.length; i++) if (!Number.isFinite(heights[i]) || !Number.isFinite(groundHeights[i])) throw new Error(`Invalid elevation at ${i}`);
 for (const a of storyAnchors) {
@@ -1303,8 +1337,11 @@ const railwayTuples = railways.map((line) => {
   return [line.id, line.kind, line.name || '', line.layer, line.bridge ? 1 : 0,
     line.tunnel ? 1 : 0, line.operator || '', o, n];
 });
-const waterTuples = water.map((feature) => [feature.id, feature.kind, feature.name || '',
-  feature.widthMeters || 0, packPolygons(feature.polygons)]);
+const waterTuples = water.map((feature) => {
+  const [o, n] = feature.centerline ? packPoints(feature.centerline) : [0, 0];
+  return [feature.id, feature.kind, feature.name || '', feature.widthMeters || 0, packPolygons(feature.polygons),
+    feature.polygons.map((polygon) => polygon.levelMeters ?? null), o, n];
+});
 const landcoverTuples = landcover.map((feature) => [feature.id, feature.kind, feature.name || '',
   0, packPolygons(feature.polygons)]);
 const districtTuples = districts.map((feature) => [feature.id, feature.name, feature.en || '',
@@ -1338,25 +1375,28 @@ const moduleText = [
   'const roads = RAW_ROADS.map((r) => ({ id: r[0], highway: r[1], name: r[2], widthMeters: r[3], lanes: r[4], oneway: r[5] < 0 ? null : r[5] === 1, bridge: r[6] === 1, tunnel: r[7] === 1, layer: r[8], centerline: readPts(r[9], r[10]), nodeIds: Array.from(NI.subarray(r[11], r[11] + r[12])) }));',
   'const buildings = RAW_BUILDINGS.map((b) => ({ id: b[0], kind: b[1], name: b[2], levels: b[3], heightMeters: b[4], roofShape: b[5] || null, outline: readPts(b[6], b[7]), holes: b[8].map((h) => readPts(h[0], h[1])) }));',
   'const railways = RAW_RAILWAYS.map((r) => ({ id: r[0], kind: r[1], name: r[2], layer: r[3], bridge: r[4] === 1, tunnel: r[5] === 1, operator: r[6], centerline: readPts(r[7], r[8]) }));',
-  'const water = RAW_WATER.map((w) => ({ id: w[0], kind: w[1], name: w[2], ...(w[3] ? { widthMeters: w[3] } : {}), polygons: w[4].map(readPoly) }));',
-  'for (const w of water) w.outline = w.polygons[0].outer;',
+  'const water = RAW_WATER.map(([id, kind, name, widthMeters, rings, levels, o, n]) => {',
+  '  const polygons = rings.map((ring, i) => ({ ...readPoly(ring), levelMeters: levels[i] }));',
+  '  return { id, kind, name, polygons, outline: polygons[0].outer, ...(n ? { widthMeters, centerline: readPts(o, n) } : {}) };',
+  '});',
   'const landcover = RAW_LANDCOVER.map((l) => ({ id: l[0], kind: l[1], name: l[2], polygons: l[4].map(readPoly) }));',
   'for (const l of landcover) l.outline = l.polygons[0].outer;',
   'const districts = RAW_DISTRICTS.map((d) => ({ id: d[0], name: d[1], en: d[2], level: d[3], sourceId: d[4], polygons: d[5].map(readPoly) }));',
   'const pois = RAW_POIS.map((p) => ({ id: p[0], kind: p[1], name: p[2], x: p[3], z: p[4] }));',
   'export const MAP_DATA = {',
-  '  schemaVersion: 1,',
+  '  schemaVersion: 2,',
   `  source: ${JSON.stringify(source)},`,
   `  crs: ${JSON.stringify(anchorsInput.crs)},`,
   `  origin: ${JSON.stringify({ lat: origin.lat, lon: origin.lon, eastingMeters: origin.easting, northingMeters: origin.northing })},`,
   `  bounds: ${JSON.stringify(bounds)},`,
   `  grid: ${JSON.stringify(grid)},`,
-  `  terrain: { datumMeters: ${datumMeters}, heightsMeters: F32('${b64(heights)}') },`,
-  `  raster: { cells: U8('${b64(cells)}'), road: U8('${b64(road)}'), green: U8('${b64(green)}'), district: I16('${b64(district)}'), roadLayer: I8('${b64(roadLayer)}'), roadBridge: U8('${b64(roadBridge)}'), roadTunnel: U8('${b64(roadTunnel)}') },`,
+  `  terrain: { datumMeters: ${datumMeters}, heightsMeters: F32('${b64(heights)}'), bridgeDecks: new Map(${JSON.stringify(bridgeDecks)}) },`,
+  `  raster: { cells: U8('${b64(cells)}'), road: U8('${b64(road)}'), green: U8('${b64(green)}'), cover: U8('${b64(cover)}'), district: I16('${b64(district)}'), roadLayer: I8('${b64(roadLayer)}'), roadBridge: U8('${b64(roadBridge)}'), roadTunnel: U8('${b64(roadTunnel)}') },`,
   '  districts, roads, railways, buildings, water, landcover, pois,',
+  `  riverLabels: ${JSON.stringify(riverLabels)},`,
   `  storyAnchors: ${JSON.stringify(storyAnchors)},`,
-  `  roadStats: ${JSON.stringify({ ...roadStats, gradePasses, gradeExceptions, bridgeGradeMax, abutmentGradeMax, bridgeGradeExceptions, sculpt: sculptStats })},`,
-  `  diagnostics: ${JSON.stringify({ rawElevationMinMeters: rawMin, rawElevationMaxMeters: rawMax, elevationMinMeters: heightsMin, elevationMaxMeters: heightsMax, utmControlEastingMeters: control.easting, utmControlNorthingMeters: control.northing })},`,
+  `  roadStats: ${JSON.stringify({ ...roadStats, gradePasses, gradeExceptions, bridgeGradeMax, abutmentGradeMax, bridgeGradeExceptions })},`,
+  `  diagnostics: ${JSON.stringify({ rawElevationMinMeters: rawMin, rawElevationMaxMeters: rawMax, elevationMinMeters: heightsMin, elevationMaxMeters: heightsMax, measuredLandSamples, gradedRoadSamples, utmControlEastingMeters: control.easting, utmControlNorthingMeters: control.northing })},`,
   '};',
   '',
 ].join('\n');
@@ -1366,6 +1406,6 @@ console.log(`Wrote ${OUTPUT}`);
 console.log(`Grid ${width}x${height} (${count} cells), bounds ${minE},${minN}..${maxE},${maxN} m`);
 console.log(`OSM features: ${roads.length} roads, ${railways.length} railways, ${buildings.length} buildings, ${water.length} water, ${landcover.length} landcover, ${districts.length} districts, ${pois.length} POIs`);
 console.log(`Road raster: ${roadStats.cells} cells, ${roadStats.components} components; grade passes ${gradePasses}; exceptions ${gradeExceptions.length}`);
-console.log(`Terrain sculpt: cliffs ${sculptStats.cliffs}, terraces ${sculptStats.terraces}, benches ${sculptStats.benches}, ridges ${sculptStats.ridges}`);
+console.log(`Terrain: ${measuredLandSamples} unchanged land samples; ${gradedRoadSamples} graded road samples; ${bridgeDecks.length} separate deck samples`);
 console.log(`Story anchors: ${storyAnchors.length}; SRTM voids filled ${voidCount}; datum ${datumMeters.toFixed(2)} m`);
 console.log(`UTM origin: ${control.easting.toFixed(3)} E, ${control.northing.toFixed(3)} N; output SHA-256 ${sha256(Buffer.from(moduleText))}`);

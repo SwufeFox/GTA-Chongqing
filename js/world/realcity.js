@@ -11,11 +11,11 @@
 
 import * as THREE from '../../vendor/three.module.js';
 import {
-  MAP_W, MAP_H, CELL, CELL_WATER, CELL_LAND,
-  WORLD_MIN_X, WORLD_MIN_Z, WORLD_MAX_X, WORLD_MAX_Z,
-  DISTRICTS, LANDMARKS, START_WORLD, districtOf,
+  MAP_W, MAP_H, CELL, CELL_WATER, CELL_LAND, WORLD_MIN_X, WORLD_MIN_Z,
+  DISTRICTS, LANDMARKS, START_WORLD,
 } from '../mapdata.js';
-import { TERRAIN_SUBDIV, terrainHeightAt as sampleTerrainHeight } from './terrain.js';
+import { TERRAIN_SUBDIV, bridgeDeckHeightAt, terrainHeightAt as sampleTerrainHeight } from './terrain.js';
+import { LAND_COVER, landCoverForKind } from './land-cover.js';
 import { DAY, DUSK, NIGHT, BLOOM, EXPOSURE } from '../art/palette.js';
 import { ASPHALT_LIFT, WALK_LIFT } from './streets.js';
 import { texture } from '../assets.js';
@@ -33,6 +33,8 @@ const SIDEWALK_WIDTH = 3.2;
 const STREAM_BUDGET_MS = 3;
 const CAMERA_TERRAIN_MARGIN = 24;
 const ATTRIBUTE_BATCH = 12_288;
+const TERRAIN_STEP = CELL / TERRAIN_SUBDIV;
+const DISTANT_TERRAIN_STEP = CELL * 5;
 
 /** 会铺人行道的车行道等级 */
 const MOTOR_WITH_WALK = new Set([
@@ -46,6 +48,10 @@ const CENTER_LINE_ROADS = new Set([
   'secondary', 'secondary_link', 'tertiary', 'tertiary_link',
 ]);
 const LAMP_ROADS = new Set(['primary', 'secondary', 'tertiary', 'trunk', 'motorway', 'residential']);
+const FRONTAGE_ROADS = new Set([
+  'primary', 'primary_link', 'secondary', 'secondary_link', 'tertiary', 'tertiary_link',
+  'residential', 'living_street', 'unclassified', 'service',
+]);
 
 function roadWidth(road) {
   return Math.max(2.2, road.widthMeters || 4);
@@ -333,6 +339,7 @@ function assetTexture(name) {
    ------------------------------------------------------------ */
 export function buildRealCity(scene, map, opts = {}) {
   const terrainHeightAtRaw = (x, z) => sampleTerrainHeight(map, x, z);
+  const bridgeHeightAt = (x, z) => bridgeDeckHeightAt(map, x, z) ?? terrainHeightAtRaw(x, z);
   // 街区细节用 3 m 对齐的缓存；地形网格直接采样真实顶点坐标。
   const heightCache = new Map();
   function terrainHeightAt(x, z) {
@@ -460,20 +467,11 @@ export function buildRealCity(scene, map, opts = {}) {
   if (!scene.fog || !scene.fog.isFogExp2) scene.fog = new THREE.FogExp2(0x1b2436, 0.0018);
   const fog = scene.fog;
 
-  /* ------------------------------------------------------------
-     临街填充：OSM 在重庆的覆盖率只有 2 %（CBD 附近约 12 %），
-     只画真实足迹会得到「路网 + 空地」。这里沿车道按固定间距补建低层沿街体量，
-     让街墙连续；真实足迹优先，冲突位置一律让给 OSM。
-     ------------------------------------------------------------ */
   const cellIndexAtWorld = (x, z) => {
     const cx = clamp(Math.floor((x - WORLD_MIN_X) / CELL), 0, MAP_W - 1);
     const cy = clamp(Math.floor((z - WORLD_MIN_Z) / CELL), 0, MAP_H - 1);
     return cy * MAP_W + cx;
   };
-  const inBounds = (x, z, margin) => (
-    x > WORLD_MIN_X + margin && x < WORLD_MAX_X - margin
-    && z > WORLD_MIN_Z + margin && z < WORLD_MAX_Z - margin
-  );
 
   /* 占位索引：按 60 m 网格分桶存 AABB，避免「一格占用」把整片街区锁死。 */
   const OCC_CELL = 60;
@@ -539,255 +537,25 @@ export function buildRealCity(scene, map, opts = {}) {
     }
   }
 
-  /**
-   * 把候选中心推到最近的空闲陆地格中心。
-   * 真实路网是 30–60 m 的毛细血管网，按几何偏移算出的落点几乎总压在另一条路上；
-   * 扫到半径 maxCells（±30/60 m），取最近的空闲格，找不到就返回 null。
-   */
-  /** 沿给定方向（路轴）在 ±maxCells 格内找最近的空闲陆地格，保持退线不变。 */
-  function snapAlong(x, z, ux, uz, maxCells = 2) {
-    const base = cellIndexAtWorld(x, z);
-    if (map.cells[base] === CELL_LAND && !map.road[base] && !map.green[base]) return [x, z];
-    for (let step = 1; step <= maxCells; step++) {
-      for (const sign of [1, -1]) {
-        for (const scale of [1, 2, 3, 4]) {
-          const d = step * CELL * 0.5 * scale * 0.5;
-          const wx = x + ux * d * sign;
-          const wz = z + uz * d * sign;
-          const k = cellIndexAtWorld(wx, wz);
-          if (map.cells[k] !== CELL_LAND || map.road[k] || map.green[k]) continue;
-          return [wx, wz];
-        }
-      }
-    }
-    return null;
-  }
-
-  function snapToFreeCell(x, z, maxCells = 2) {
-    const base = cellIndexAtWorld(x, z);
-    if (map.cells[base] === CELL_LAND && !map.road[base] && !map.green[base]) return [x, z];
-    const bx = base % MAP_W, bz = (base / MAP_W) | 0;
-    for (let r = 1; r <= maxCells; r++) {
-      let best = null, bestD2 = Infinity;
-      for (let j = -r; j <= r; j++) {
-        for (let i = -r; i <= r; i++) {
-          if (Math.abs(i) !== r && Math.abs(j) !== r) continue;
-          const cx = bx + i, cz = bz + j;
-          if (cx < 0 || cz < 0 || cx >= MAP_W || cz >= MAP_H) continue;
-          const k = cz * MAP_W + cx;
-          if (map.cells[k] !== CELL_LAND || map.road[k] || map.green[k]) continue;
-          const wx = WORLD_MIN_X + (cx + 0.5) * CELL;
-          const wz = WORLD_MIN_Z + (cz + 0.5) * CELL;
-          const d2 = (wx - x) ** 2 + (wz - z) ** 2;
-          if (d2 < bestD2) { bestD2 = d2; best = [wx, wz]; }
-        }
-      }
-      if (best) return best;
-    }
-    return null;
-  }
-
-  /** 临街填充总量上限（性能预算；按 _nodetest 的 3.5 s 构建预算反推）。 */
-  const MAX_INFILL = 9000;
-
-  const FILL_CLASSES = new Set([
-    'primary', 'primary_link', 'secondary', 'secondary_link', 'tertiary', 'tertiary_link',
-    'residential', 'living_street', 'unclassified',
-  ]);
-  /** 沿街体量：矩形沿道路方向拉长，进深随机。 */
-  function streetRing(cx, cz, ux, uz, nx, nz, halfLen, halfDepth) {
-    const ax = cx + ux * halfLen + nx * halfDepth;
-    const az = cz + uz * halfLen + nz * halfDepth;
-    const bx = cx - ux * halfLen + nx * halfDepth;
-    const bz = cz - uz * halfLen + nz * halfDepth;
-    const cxx = cx - ux * halfLen - nx * halfDepth;
-    const czz = cz - uz * halfLen - nz * halfDepth;
-    const dx = cx + ux * halfLen - nx * halfDepth;
-    const dz = cz + uz * halfLen - nz * halfDepth;
-    return [[ax, az], [bx, bz], [cxx, czz], [dx, dz], [ax, az]];
-  }
-
-  function buildStreetInfill() {
-    const generated = [];
-    /**
-     * @param strict true = 临街排（四个角都必须干净）；false = 街区内部（中心格干净即可）。
-     *   内部体量本来就该压住格子边界，逐角判会把整片街区判死。
-     */
-    const push = (startX, startZ, ux, uz, nx, nz, halfLen, halfDepth, district, strict = true) => {
-      // 性能预算：全图铺满会产生 4 万栋，构建时间翻倍。
-      // 只填玩家可能到达的核心区（出生点 3.2 km 内），并给总量设硬上限。
-      if (generated.length >= MAX_INFILL) return false;
-      {
-        const d = Math.hypot(startX - START_WORLD.x, startZ - START_WORLD.z);
-        if (d > 2400) return false;
-      }
-      // 落点先吸附到最近的空闲陆地格：这里的路网是 30–60 m 的毛细血管，
-      // 按几何偏移算出的点几乎总压在另一条路上（实测 15.9 万次拒绝全在这里）。
-      // 临街排沿「路方向」找空位，别沿法线吸：沿法线吸会一路退进街区内部（实测平均偏 26 m），
-      // 街墙就散了。内部填充才用就近吸附。
-      const snapped = strict
-        ? (snapAlong(startX, startZ, ux, uz, 2) || snapToFreeCell(startX, startZ, 1))
-        : snapToFreeCell(startX, startZ, 2);
-      if (!snapped) { infillRejects.onRoad++; return false; }
-      const cx = snapped[0], cz = snapped[1];
-      const ring = streetRing(cx, cz, ux, uz, nx, nz, halfLen, halfDepth);
-      if (!inBounds(cx, cz, Math.max(halfLen, halfDepth) + 3)) { infillRejects.bounds++; return false; }
-      const centerCell = cellIndexAtWorld(cx, cz);
-      if (map.cells[centerCell] !== CELL_LAND) { infillRejects.notLand++; return false; }
-      if (map.green[centerCell]) { infillRejects.onGreen++; return false; }
-      if (strict) {
-        for (const [vx, vz] of ring) {
-          if (!inBounds(vx, vz, 3)) return false;
-          const k = cellIndexAtWorld(vx, vz);
-          if (map.cells[k] !== CELL_LAND || map.road[k] || map.green[k]) { infillRejects.corner++; return false; }
-        }
-      }
-      const box = boxOfRing(ring);
-      // 沿街体量本来就该彼此相接成连续街墙：只留 0.25 m 缝隙；
-      // 与 OSM 真实足迹之间才需要更大的余量。
-      if (occHits(box.x0, box.z0, box.x1, box.z1, strict ? 0.25 : 0.4)) { infillRejects.overlap++; return false; }
-      const hMin = district.hMin === undefined ? 8 : district.hMin;
-      const hMax = district.hMax === undefined ? 40 : district.hMax;
-      const t = rng();
-      let height = hMin + (hMax - hMin) * (t * t * 0.8 + 0.05);
-      /* 高宽比封顶：8 m 宽的进深配 100 m 高会变成纸片塔（街景一眼就是硬纸板剪影）。
-         城市里最细的塔楼也有 20 m 见方，这里按「最窄边 × 4.5」压高度。 */
-      const narrowest = Math.min(halfLen, halfDepth) * 2;
-      height = Math.min(height, Math.max(9, narrowest * 4.5));
-      const building = {
-        id: 'infill',
-        levels: Math.max(1, Math.round(height / 3.2)),
-        heightMeters: Math.round(height * 10) / 10,
-        outline: ring,
-        infill: true,
-      };
-      generated.push(building);
-      occAdd({ ...box, owner: building });
-      return true;
-    };
-
-    const districtAt = (x, z) => districtOf(map.dist, ...(() => {
-      const k = cellIndexAtWorld(x, z);
-      return [k % MAP_W, (k / MAP_W) | 0];
-    })());
-
-    // 1) 沿街一排：两个立面都贴街，形成连续街墙
-    for (const road of map.roads) {
-      if (road.bridge || road.tunnel) continue;
-      if (!FILL_CLASSES.has(road.highway)) continue;
-      const pts = road.centerline;
-      if (!pts || pts.length < 2) continue;
-      const width = Math.max(4, road.widthMeters || 8);
-      // 退线只到路面外沿 + 1.5 m：真实重庆的沿街楼贴着人行道，
-      // 之前 4 m 的人行道外再加 0.8 m，斜向路上就把体量推进了下一格道路。
-      const roadEdge = width / 2 + 1.5;
-      for (let i = 1; i < pts.length; i++) {
-        const a = pts[i - 1], b = pts[i];
-        const dx = b[0] - a[0], dz = b[1] - a[1];
-        const len = Math.hypot(dx, dz);
-        if (len < 12) continue;
-        const nx = -dz / len, nz = dx / len;
-        const ux = dx / len, uz = dz / len;
-        for (let d = 6; d < len - 4; d += 11) {
-          const px = a[0] + dx * (d / len);
-          const pz = a[1] + dz * (d / len);
-          const district = districtAt(px, pz);
-          if (!district) continue;
-          const density = district.density === undefined ? 0.6 : district.density;
-          for (const side of [1, -1]) {
-            // 临街一侧几乎不做抽稀：真实重庆的街墙是连续的，
-            // 抽稀会留下整段空地，远处看就是「路网 + 草坪」。
-            if (rng() > Math.min(1, density * 1.25)) continue;
-            const depth = 12 + rng() * 8;
-            const halfLen = 4.6 + rng() * 2.2;   // 约 9–14 m：与 11 m 间距配合，相邻体量相接成街墙
-            const setback = roadEdge + depth / 2 + 0.5;
-            const cx = px + nx * setback * side;
-            const cz = pz + nz * setback * side;
-            push(cx, cz, ux, uz, nx * side, nz * side, halfLen, depth / 2, district);
-          }
-        }
-      }
-    }
-
-    // 2) 第二排：填进街区内部，让鸟瞰不再是一排孤立的板楼
-    const firstRow = generated.slice();
-    for (const b of firstRow) {
-      const district = districtAt(b.outline[0][0], b.outline[0][1]);
-      if (!district) continue;
-      const density = (district.density === undefined ? 0.6 : district.density) * 0.8;
-      const box = boxOfRing(b.outline);
-      const w = box.x1 - box.x0, h = box.z1 - box.z0;
-      const long = Math.max(w, h);
-      const short = Math.min(w, h);
-      const horizontal = w >= h;
-      const cx = (box.x0 + box.x1) / 2;
-      const cz = (box.z0 + box.z1) / 2;
-      for (const dir of [1, -1]) {
-        if (rng() > density) continue;
-        const off = short / 2 + 15;
-        const nx2 = horizontal ? 0 : dir;
-        const nz2 = horizontal ? dir : 0;
-        const halfDepth = 8 + rng() * 6;
-        push(cx + nx2 * off, cz + nz2 * off,
-          horizontal ? 1 : 0, horizontal ? 0 : 1,
-          nx2, nz2, long / 2 - 1, halfDepth, district);
-      }
-    }
-    /* 3) 街区内部：临街两排之后，把街区进深里仍然空着的地块补成体量。
-       做法是对每个 6×6 格（180 m）区块先判「整块是否可建」，
-       再在块内随机撒 1–3 个体量；比逐点严格判四角宽松得多，
-       OSM 在重庆只覆盖 2 %，靠这一层才有街区体量。 */
-    for (let cy0 = 0; cy0 + 6 <= MAP_H; cy0 += 6) {
-      for (let cx0 = 0; cx0 + 6 <= MAP_W; cx0 += 6) {
-        const district = districtOf(map.dist, cx0 + 3, cy0 + 3);
-        if (!district) continue;
-        // 整块可建率：陆地、非路、非绿
-        let usable = 0;
-        for (let j = 0; j < 6; j++) {
-          for (let i = 0; i < 6; i++) {
-            const k = (cy0 + j) * MAP_W + (cx0 + i);
-            if (map.cells[k] === CELL_LAND && !map.road[k] && !map.green[k]) usable++;
-          }
-        }
-        if (usable < 18) continue;                  // 半块以上可建
-        const density = district.density === undefined ? 0.5 : district.density;
-        const tries = Math.round((usable / 36) * density * 3.0);
-        for (let t = 0; t < tries; t++) {
-          if (rng() > density) continue;
-          const gx = WORLD_MIN_X + (cx0 + rng() * 6) * CELL;
-          const gz = WORLD_MIN_Z + (cy0 + rng() * 6) * CELL;
-          if (!inBounds(gx, gz, 14)) continue;
-          push(gx, gz, 1, 0, 0, 1, 7 + rng() * 6, 6 + rng() * 5, district, false);
-        }
-      }
-    }
-    return generated;
-  }
-
-  const infillRejects = { bounds: 0, notLand: 0, onRoad: 0, onGreen: 0, corner: 0, overlap: 0 };
-  const infillBuildings = buildStreetInfill();
-  infillRejects.generated = infillBuildings.length;
   const buildRejects = { clean: 0, ring: 0, ok: 0 };
 
   /* ---------------- 索引：建筑 / 道路 / 绿地 ---------------- */
   const buildingsByChunk = new Map();
-  for (const buildings of [map.buildings, infillBuildings]) {
-    for (const building of buildings) {
-      const polygons = building.polygons || [{ outer: building.outline, holes: building.holes || [] }];
-      for (const polygon of polygons) {
-        const record = prepareBuilding(building, polygon);
-        if (!record) continue;
-        const { x, z, height, wallBottom, roofY, ring, holes, bounds } = record;
-        const key = chunkKeyAtWorld(x, z);
-        let list = buildingsByChunk.get(key);
-        if (!list) buildingsByChunk.set(key, list = []);
-        list.push(record);
-        buildingHeights.push({ x, z, h: height });
-        if (holes.length || (!building.infill && overlapsSite(bounds.x0, bounds.z0, bounds.x1, bounds.z1))) {
-          addCourtyardColliders(ring, holes, bounds, wallBottom, roofY);
-        } else {
-          addBuildingCollider(bounds.x0, bounds.z0, bounds.x1, bounds.z1, wallBottom, roofY);
-        }
+  for (const building of map.buildings) {
+    const polygons = building.polygons || [{ outer: building.outline, holes: building.holes || [] }];
+    for (const polygon of polygons) {
+      const record = prepareBuilding(building, polygon);
+      if (!record) continue;
+      const { x, z, height, wallBottom, roofY, ring, holes, bounds } = record;
+      const key = chunkKeyAtWorld(x, z);
+      let list = buildingsByChunk.get(key);
+      if (!list) buildingsByChunk.set(key, list = []);
+      list.push(record);
+      buildingHeights.push({ x, z, h: height });
+      if (holes.length || overlapsSite(bounds.x0, bounds.z0, bounds.x1, bounds.z1)) {
+        addCourtyardColliders(ring, holes, bounds, wallBottom, roofY);
+      } else {
+        addBuildingCollider(bounds.x0, bounds.z0, bounds.x1, bounds.z1, wallBottom, roofY);
       }
     }
   }
@@ -987,19 +755,16 @@ export function buildRealCity(scene, map, opts = {}) {
     }
   }
 
-  /* 只给真正「能走进去的绿」上色：公园 / 花园 / 草地 / 林地。
-     landuse:residential / commercial / industrial 也是 landcover，
-     但它们是街区而不是草坪，刷绿会让整片城区变成草地（滨江那条宽绿带就是这个来的）。 */
-  const GREEN_KINDS = /leisure:(park|garden|playground|nature_reserve)|landuse:(grass|meadow|forest|orchard|vineyard|cemetery|recreation_ground|village_green)/;
-
+  // Put canopy in mapped woodland and parks. Open grass, fields and sports grounds stay open.
   const greenByChunk = new Map();
   for (const feature of map.landcover) {
-    if (!GREEN_KINDS.test(feature.kind)) continue;
+    const forest = landCoverForKind(feature.kind) === LAND_COVER.forest;
+    if (!forest && !/^leisure:(park|garden|nature_reserve)$/.test(feature.kind)) continue;
     for (const { outer, holes } of feature.polygons || [{ outer: feature.outline, holes: [] }]) {
       const bounds = boxOfRing(outer);
       const first = chunkOfWorld(bounds.x0, bounds.z0);
       const last = chunkOfWorld(bounds.x1, bounds.z1);
-      const polygon = { outer, holes, bounds };
+      const polygon = { outer, holes, bounds, forest };
       for (let cy = first.cy; cy <= last.cy; cy++) {
         for (let cx = first.cx; cx <= last.cx; cx++) {
           const key = chunkIndex(cx, cy);
@@ -1015,17 +780,29 @@ export function buildRealCity(scene, map, opts = {}) {
   const waterBuilder = new GeoBuilder();
   const waterColor = hexToLinear('#1d3d5c');
   for (const feature of map.water) {
-    for (const polygon of feature.polygons || []) {
-      const ring = polygon.outer;
-      if (!ring || ring.length < 4) continue;
-      const contour = ring.slice(0, -1).map(([x, z]) => new THREE.Vector2(x, -z));
-      let faces = [];
-      try { faces = THREE.ShapeUtils.triangulateShape(contour, []); } catch { faces = []; }
-      const base = waterBuilder.count;
-      for (const p of contour) {
-        waterBuilder.vertex(p.x, 0.12, -p.y, 0, 1, 0, p.x * 0.01, p.y * 0.01, waterColor);
+    if (feature.centerline) {
+      const line = feature.centerline;
+      for (let i = 1; i < line.length; i++) {
+        const a = line[i - 1], b = line[i];
+        const parts = Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / 8);
+        let start = a;
+        for (let part = 1; part <= parts; part++) {
+          const end = part === parts ? b : [lerp(a[0], b[0], part / parts), lerp(a[1], b[1], part / parts)];
+          addRoadRibbon(waterBuilder, start, end, feature.widthMeters, '#1d3d5c', 0.07, feature, terrainHeightAtRaw);
+          start = end;
+        }
       }
-      for (const face of faces) waterBuilder.triangle(base + face[0], base + face[2], base + face[1]);
+      continue;
+    }
+    for (const { outer, holes, levelMeters } of feature.polygons) {
+      const toContour = (ring) => ring.slice(0, -1).map(([x, z]) => new THREE.Vector2(x, -z));
+      const contour = toContour(outer), islands = holes.map(toContour);
+      const faces = THREE.ShapeUtils.triangulateShape(contour, islands);
+      const base = waterBuilder.count;
+      for (const ring of [contour, ...islands]) {
+        for (const p of ring) waterBuilder.vertex(p.x, levelMeters + 0.12, -p.y, 0, 1, 0, p.x * 0.01, p.y * 0.01, waterColor);
+      }
+      for (const [a, b, c] of faces) waterBuilder.triangle(base + a, base + b, base + c);
     }
   }
   const waterGeo = waterBuilder.build();
@@ -1092,9 +869,14 @@ export function buildRealCity(scene, map, opts = {}) {
   /* ---------------- 块几何 ---------------- */
   const chunkMaterials = { ground: matGround, road: matRoad, building: matBuilding, prop: matProp, details: matProp };
 
-  const urbanLinear = hexToLinear('#767b7e');
-  /* 绿地色：压暗去饱和，避免正午下变成一条发光的荧光草皮。 */
-  const greenLinear = hexToLinear('#4e5c44');
+  const groundColors = [];
+  groundColors[LAND_COVER.unknown] = hexToLinear('#6b6b54');
+  groundColors[LAND_COVER.developed] = hexToLinear('#767977');
+  groundColors[LAND_COVER.fields] = hexToLinear('#777e52');
+  groundColors[LAND_COVER.grass] = hexToLinear('#65724d');
+  groundColors[LAND_COVER.forest] = hexToLinear('#425840');
+  const rockColor = hexToLinear('#807469');
+  const bankColor = hexToLinear('#8b795f');
   const riverBedLinear = hexToLinear('#1d3d5c');
 
   function prepareSiteSolids(blocks) {
@@ -1179,86 +961,60 @@ export function buildRealCity(scene, map, opts = {}) {
       addBox(prop, x, terrainHeightAtRaw(x, z) + y, z, width, height, depth, color, 1, Math.cos(yaw), Math.sin(yaw));
     }
   }
-  const tintCache = new Map();
 
-  function* addTerrainChunk(builder, cx0, cy0, cx1, cy1) {
-    const nx = (cx1 - cx0 + 1) * TERRAIN_SUBDIV + 1;
-    const nz = (cy1 - cy0 + 1) * TERRAIN_SUBDIV + 1;
+  function* addTerrainChunk(builder, cx0, cy0, cx1, cy1, step = TERRAIN_STEP) {
+    const width = (cx1 - cx0 + 1) * CELL, depth = (cy1 - cy0 + 1) * CELL;
+    const nx = Math.ceil(width / step) + 1, nz = Math.ceil(depth / step) + 1;
     const originX = WORLD_MIN_X + cx0 * CELL;
     const originZ = WORLD_MIN_Z + cy0 * CELL;
-    const step = CELL / TERRAIN_SUBDIV;
     const firstVertex = builder.count;
     const vertexColor = [0, 0, 0];
     const heights = new Float32Array(nx * nz);
     for (let j = 0; j < nz; j++) {
-      const z = originZ + j * step;
+      const z = originZ + Math.min(j * step, depth);
       for (let i = 0; i < nx; i++) {
-        const x = originX + i * step;
+        const x = originX + Math.min(i * step, width);
         heights[j * nx + i] = terrainHeightAtRaw(x, z);
       }
       if ((j & 7) === 7) yield;
     }
     for (let j = 0; j < nz; j++) {
-      const z = originZ + j * step;
+      const zOffset = Math.min(j * step, depth);
+      const z = originZ + zOffset;
+      const cellY = Math.min(cy0 + Math.floor(zOffset / CELL), MAP_H - 1);
       for (let i = 0; i < nx; i++) {
-        const x = originX + i * step;
-        const hL = heights[j * nx + Math.max(0, i - 1)];
-        const hR = heights[j * nx + Math.min(nx - 1, i + 1)];
-        const hU = heights[Math.max(0, j - 1) * nx + i];
-        const hD = heights[Math.min(nz - 1, j + 1) * nx + i];
+        const xOffset = Math.min(i * step, width);
+        const x = originX + xOffset;
+        const row = j * nx;
+        const h = heights[row + i];
+        const hL = i ? heights[row + i - 1] : cx0 ? terrainHeightAtRaw(x - step, z) : h;
+        const hR = i + 1 < nx ? heights[row + i + 1] : cx1 + 1 < MAP_W ? terrainHeightAtRaw(x + step, z) : h;
+        const hU = j ? heights[row + i - nx] : cy0 ? terrainHeightAtRaw(x, z - step) : h;
+        const hD = j + 1 < nz ? heights[row + i + nx] : cy1 + 1 < MAP_H ? terrainHeightAtRaw(x, z + step) : h;
         const nxv = (hL - hR) / (2 * step);
         const nzv = (hU - hD) / (2 * step);
         const slopeSquared = nxv * nxv + nzv * nzv;
         const normalScale = 1 / Math.sqrt(1 + slopeSquared);
-        const cellX = clamp(cx0 + Math.floor(i / TERRAIN_SUBDIV), 0, MAP_W - 1);
-        const cellY = clamp(cy0 + Math.floor(j / TERRAIN_SUBDIV), 0, MAP_H - 1);
-        const d = districtOf(map.dist, cellX, cellY);
-        const h = heights[j * nx + i];
-        let color;
-        if (map.cells[cellY * MAP_W + cellX] === CELL_WATER) {
-          // OSM 水面多边形不会严丝合缝盖满所有水域栅格；露出来的河床必须读作江水，
-          // 否则江面就成了大片浅灰地形。
-          color = riverBedLinear;
-        } else if (map.green[cellY * MAP_W + cellX]) color = greenLinear;
-        else {
-          color = tintCache.get(d);
-          if (!color) {
-            const tint = d ? hexToLinear(d.fill) : hexToLinear('#7a8078');
-            color = [urbanLinear[0] * 0.88 + tint[0] * 0.12,
-              urbanLinear[1] * 0.88 + tint[1] * 0.12,
-              urbanLinear[2] * 0.88 + tint[2] * 0.12];
-            tintCache.set(d, color);
-          }
+        const cellX = Math.min(cx0 + Math.floor(xOffset / CELL), MAP_W - 1);
+        const k = cellY * MAP_W + cellX;
+        const dry = map.cells[k] === CELL_LAND;
+        const cover = map.cover[k] || (map.road[k] && LAND_COVER.developed);
+        const tint = dry ? groundColors[cover] : riverBedLinear;
+        let exposed = 0, bank = 0;
+        if (dry) {
+          const slope = Math.sqrt(slopeSquared);
+          exposed = clamp((slope - 0.53) / 0.4, 0, 1);
+          let waterEdge = -Infinity;
+          if (cellX > 0 && map.cells[k - 1] !== CELL_LAND) waterEdge = map.height[k - 1];
+          if (cellX < MAP_W - 1 && map.cells[k + 1] !== CELL_LAND) waterEdge = Math.max(waterEdge, map.height[k + 1]);
+          if (cellY > 0 && map.cells[k - MAP_W] !== CELL_LAND) waterEdge = Math.max(waterEdge, map.height[k - MAP_W]);
+          if (cellY < MAP_H - 1 && map.cells[k + MAP_W] !== CELL_LAND) waterEdge = Math.max(waterEdge, map.height[k + MAP_W]);
+          bank = clamp(1 - (h - waterEdge) / 12, 0, 0.85);
         }
-        /* 高程分层：江谷冷、山腰暖、山顶偏雾。
-           只有 ±10% 的明度抖动时，整片地形读起来是一张平板；
-           按 0–300 m 分三段上色（体量参考：河口 0 m、台地 116 m、山顶 267 m）。 */
-        // 坡度压暗：与太阳角度无关的「结构阴影」。
-        // 7° 的缓坡在正午几乎同亮度，按坡度给 0.72–1.0 的乘数后，
-        // 谷/脊/台地的分界立刻读得出来。
-        /* 低频色斑：整片地面同一种灰时，7° 的坡在屏幕上完全读不出体积。
-           sin 组合（非随机）保证确定性，幅度 ±6%。 */
-        const patch = Math.sin(x * 0.0127 + z * 0.0091) * Math.sin(z * 0.0173 - x * 0.0061);
-        /* 铺装斑驳：平地（slopeK 恒为 1）上原本只有 ±6% 的极低频起伏，
-           在 55 m 的俯视角里就是一整块灰色纸板。叠两组 20–90 m 周期的
-           sin 组合（确定性），把「混凝土地坪 / 磨损补丁 / 泥土」的层次读出来。 */
-        const mottle = Math.sin(x * 0.031 + z * 0.019) * Math.sin(z * 0.043 - x * 0.023) * 0.62
-          + Math.sin(x * 0.0107 - z * 0.0089) * 0.38;
-        const slopeK = clamp(1 - Math.sqrt(slopeSquared) * 2.6, 0.72, 1.0)
-          * (1 + patch * 0.06) * (1 + mottle * 0.085);
-        /* 高程分层只调**明度**，不调色相。
-           上一版山腰给了 R/B ≈ 1.2 的暖偏，乘上本就很暖的地表底色后，
-           整片街区内院被染成沙漠色（截图里那块卡其色地面就是这么来的）。
-           重庆的城区地面是中性混凝土灰，冷暖只允许在 ±4% 内做微调。 */
-        const tElev = clamp(h / 260, 0, 1);
-        const bright = 0.80 + 0.26 * tElev;
-        const cool = 0.02 * (1 - tElev);          // 江谷微微偏冷，山顶中性
-        const elevR = bright - cool;
-        const elevG = bright;
-        const elevB = bright + cool * 1.5;
-        vertexColor[0] = color[0] * elevR * slopeK;
-        vertexColor[1] = color[1] * elevG * slopeK;
-        vertexColor[2] = color[2] * elevB * slopeK;
+        const relief = 0.86 + normalScale * 0.14;
+        for (let channel = 0; channel < 3; channel++) {
+          vertexColor[channel] = lerp(lerp(tint[channel], bankColor[channel], bank), rockColor[channel], exposed) * relief;
+        }
         builder.vertex(x, h, z, nxv * normalScale, normalScale, nzv * normalScale, x / 9, z / 9, vertexColor);
       }
       if ((j & 7) === 7) yield;
@@ -1276,6 +1032,37 @@ export function buildRealCity(scene, map, opts = {}) {
     }
   }
 
+  function buildDistantTerrain() {
+    const builder = new GeoBuilder();
+    const offsets = new Uint32Array(CHUNK_COLS * CHUNK_ROWS + 1);
+    for (let cy = 0; cy < CHUNK_ROWS; cy++) {
+      for (let cx = 0; cx < CHUNK_COLS; cx++) {
+        const cx0 = cx * CHUNK_CELLS, cy0 = cy * CHUNK_CELLS;
+        const cx1 = Math.min(MAP_W, cx0 + CHUNK_CELLS) - 1;
+        const cy1 = Math.min(MAP_H, cy0 + CHUNK_CELLS) - 1;
+        const terrain = addTerrainChunk(builder, cx0, cy0, cx1, cy1, DISTANT_TERRAIN_STEP);
+        while (!terrain.next().done) { /* The coarse terrain is ready at the first frame. */ }
+        offsets[chunkIndex(cx, cy) + 1] = builder.idx.length;
+      }
+    }
+    const mesh = new THREE.Mesh(builder.build(), matGround);
+    mesh.name = 'DistantTerrain';
+    const index = mesh.geometry.index;
+    index.setUsage(THREE.DynamicDrawUsage);
+    group.add(mesh);
+    return { index, offsets, fullIndex: index.array.slice() };
+  }
+
+  function showDistantTerrain(key, visible) {
+    const { index, offsets, fullIndex } = distantTerrain;
+    const start = offsets[key], end = offsets[key + 1];
+    // Degenerate the coarse tile once its precise ground mesh is ready. Both use one material.
+    if (visible) index.array.set(fullIndex.subarray(start, end), start);
+    else index.array.fill(0, start, end);
+    index.addUpdateRange(start, end - start);
+    index.needsUpdate = true;
+  }
+
   function addRoadRibbon(builder, a, b, width, colorHex, lift, road, heightAt = terrainHeightAt) {
     const dx = b[0] - a[0], dz = b[1] - a[1];
     const len = Math.hypot(dx, dz);
@@ -1286,11 +1073,10 @@ export function buildRealCity(scene, map, opts = {}) {
     const ax = a[0], az = a[1], bx = b[0], bz = b[1];
     // 每个角按自己的地面取高：横坡上整条路面不能只用中线的两个高程，
     // 否则上坡侧的地形会直接盖住沥青（surfaceHeightAt 语义也是「脚下地形 + 抬升」）。
-    const liftY = lift + (road.bridge && heightAt === terrainHeightAt ? 0.06 : 0);
-    const ayL = heightAt(ax + nx * hw, az + nz * hw) + liftY;
-    const ayR = heightAt(ax - nx * hw, az - nz * hw) + liftY;
-    const byR = heightAt(bx - nx * hw, bz - nz * hw) + liftY;
-    const byL = heightAt(bx + nx * hw, bz + nz * hw) + liftY;
+    const ayL = heightAt(ax + nx * hw, az + nz * hw) + lift;
+    const ayR = heightAt(ax - nx * hw, az - nz * hw) + lift;
+    const byR = heightAt(bx - nx * hw, bz - nz * hw) + lift;
+    const byL = heightAt(bx + nx * hw, bz + nz * hw) + lift;
     const base = builder.count;
     const uW = width / 4, vL = len / 4;
     builder.vertex(ax + nx * hw, ayL, az + nz * hw, 0, 1, 0, 0, 0, color);
@@ -1314,11 +1100,11 @@ export function buildRealCity(scene, map, opts = {}) {
       /* 桥墩 + 梁底：只有护栏的桥面从侧面看是一条悬空的飘带。
          沿跨向两侧各下一根矩形柱到地面，梁底再补一条浅色腹板。 */
       const rail = hexToLinear('#8d9299');
-      for (const side of heightAt === terrainHeightAt ? [1, -1] : []) {
+      for (const side of isStoryBridgeRoad(road) ? [] : [1, -1]) {
         const ox = nx * (hw - 0.6) * side, oz = nz * (hw - 0.6) * side;
         const px = ax + ox, pz = az + oz;
         const deckY = side > 0 ? ayL : ayR;
-        const groundY = terrainHeightAt(px, pz);
+        const groundY = terrainHeightAtRaw(px, pz);
         const drop = deckY - groundY;
         if (drop < 2.2) continue;
         const w = 0.7;
@@ -1366,10 +1152,10 @@ export function buildRealCity(scene, map, opts = {}) {
       const ox = a[0] + nx * outer * side, oz = a[1] + nz * outer * side;
       const px = b[0] + nx * outer * side, pz = b[1] + nz * outer * side;
       // 同样按各自角点取高：人行道跨在坡上时，只用中线高程会一半埋进地里。
-      const ai = terrainHeightAt(ax, az) + WALK_LIFT_LOCAL;
-      const ao = terrainHeightAt(ox, oz) + WALK_LIFT_LOCAL;
-      const bo = terrainHeightAt(px, pz) + WALK_LIFT_LOCAL;
-      const bi = terrainHeightAt(bx, bz) + WALK_LIFT_LOCAL;
+      const ai = terrainHeightAtRaw(ax, az) + WALK_LIFT_LOCAL;
+      const ao = terrainHeightAtRaw(ox, oz) + WALK_LIFT_LOCAL;
+      const bo = terrainHeightAtRaw(px, pz) + WALK_LIFT_LOCAL;
+      const bi = terrainHeightAtRaw(bx, bz) + WALK_LIFT_LOCAL;
       /* 人行道也进 ground 缓冲（省一个 draw call），但地形贴图是按 9 m 平铺的，
          直接沿用就会把 1 m 见方的铺装板放大成 9 m 的色斑。
          这里单独用 1.6 m 的平铺尺度：颗粒密度立刻变成「可以踩的板」，
@@ -1419,7 +1205,7 @@ export function buildRealCity(scene, map, opts = {}) {
    * （24 m = 3 个整周期，相位不会错位），避免逐 6 m 切段把三角形翻几倍。
    */
   function addRoadMarkings(builder, a, b, width, road, heightAt = terrainHeightAt) {
-    const profiled = heightAt !== terrainHeightAt;
+    const profiled = isStoryBridgeRoad(road);
     if ((road.bridge && !profiled) || road.tunnel) return;
     const dx = b[0] - a[0], dz = b[1] - a[1];
     const len = Math.hypot(dx, dz);
@@ -1438,10 +1224,10 @@ export function buildRealCity(scene, map, opts = {}) {
     }
     if (major && !profiled) {
       if (width >= 9) {
-        addStripe(builder, a, b, nx, nz, 0.10, 0.04, yellow);
-        addStripe(builder, a, b, nx, nz, -0.10, 0.04, yellow);
+        addStripe(builder, a, b, nx, nz, 0.10, 0.04, yellow, heightAt);
+        addStripe(builder, a, b, nx, nz, -0.10, 0.04, yellow, heightAt);
       } else {
-        addStripe(builder, a, b, nx, nz, 0, 0.045, yellow);
+        addStripe(builder, a, b, nx, nz, 0, 0.045, yellow, heightAt);
       }
     }
     if (profiled) {
@@ -1468,7 +1254,7 @@ export function buildRealCity(scene, map, opts = {}) {
           const t0 = d / len, t1 = Math.min(1, (d + dash) / len);
           const pa = [a[0] + dx * t0, a[1] + dz * t0];
           const pb = [a[0] + dx * t1, a[1] + dz * t1];
-          addStripe(builder, pa, pb, nx, nz, off, 0.055, white);
+          addStripe(builder, pa, pb, nx, nz, off, 0.055, white, heightAt);
         }
       }
     }
@@ -1736,13 +1522,13 @@ export function buildRealCity(scene, map, opts = {}) {
     for (const side of [1, -1]) {
       const ax = a[0] + nx * hw * side, az = a[1] + nz * hw * side;
       const bx = b[0] + nx * hw * side, bz = b[1] + nz * hw * side;
-      const gA = terrainHeightAt(ax, az), gB = terrainHeightAt(bx, bz);
-      const rA = terrainHeightAt(a[0], a[1]) + ROAD_LIFT;
-      const rB = terrainHeightAt(b[0], b[1]) + ROAD_LIFT;
+      const gA = terrainHeightAtRaw(ax, az), gB = terrainHeightAtRaw(bx, bz);
+      const rA = terrainHeightAtRaw(a[0], a[1]) + ROAD_LIFT;
+      const rB = terrainHeightAtRaw(b[0], b[1]) + ROAD_LIFT;
       const lowA = Math.min(gA, rA), lowB = Math.min(gB, rB);
       const rawHighA = Math.max(gA, rA), rawHighB = Math.max(gB, rB);
       if (rawHighA - lowA < 6 && rawHighB - lowB < 6) continue;
-      // 每级挡土面最多 8 m；更高的切坡交给多级台地，避免出现几十米高的黑色三角墙。
+      // The wall covers the road cut. Leave the hillside above it on the measured surface.
       const highA = Math.min(rawHighA, lowA + 8);
       const highB = Math.min(rawHighB, lowB + 8);
       const col = hexToLinear('#d0d2d6');
@@ -1812,7 +1598,7 @@ export function buildRealCity(scene, map, opts = {}) {
     const rings = [ring, ...holes];
     const bounds = boxOfRing(ring);
     const x = (bounds.x0 + bounds.x1) / 2, z = (bounds.z0 + bounds.z1) / 2;
-    let base = terrainHeightAt(x, z);
+    const base = terrainHeightAt(x, z);
     let low = base, high = base;
     for (const boundary of rings) {
       for (const [px, pz] of boundary) {
@@ -1821,12 +1607,11 @@ export function buildRealCity(scene, map, opts = {}) {
         high = Math.max(high, y);
       }
     }
-    if (building.infill) base -= 0.35;
     const height = Math.max(2.4, Number(building.heightMeters) || 6);
     const roofY = Math.max(base + height, high + Math.min(height, 2.4));
     const levels = Math.max(1, Math.round(Number(building.levels) || height / 3.2));
     const floorHeight = (roofY - base) / levels;
-    const hashKey = building.infill ? `${Math.round(x)}:${Math.round(z)}:${Math.round(height)}` : String(building.id);
+    const hashKey = String(building.id);
     let hash = 2166136261;
     for (const ch of hashKey) hash = Math.imul(hash ^ ch.charCodeAt(0), 16777619) >>> 0;
     buildRejects.ok++;
@@ -2117,8 +1902,8 @@ export function buildRealCity(scene, map, opts = {}) {
     const { building, ring, height, hash } = record;
     addRoofDetails(builder, record);
     if (height < 4) return;
-    const residential = RESIDENTIAL.test(building.kind) || building.infill;
-    const shop = COMMERCIAL.test(building.kind) || ((building.infill || building.kind === 'yes') && hash % 4 === 0);
+    const residential = RESIDENTIAL.test(building.kind);
+    const shop = COMMERCIAL.test(building.kind) || (building.kind === 'yes' && hash % 4 === 0);
     let facade = null;
     let balcony = null;
     for (let i = 1; i < ring.length; i++) {
@@ -2167,13 +1952,13 @@ export function buildRealCity(scene, map, opts = {}) {
     const step = 28;
     const planted = new Set();
     let work = 0;
-    for (const { outer, holes, bounds } of greenByChunk.get(key) || []) {
+    for (const { outer, holes, bounds, forest } of greenByChunk.get(key) || []) {
       const endX = Math.min(bounds.x1, x1), endZ = Math.min(bounds.z1, z1);
       for (let x = Math.ceil(Math.max(bounds.x0, x0) / step) * step; x < endX; x += step) {
         for (let z = Math.ceil(Math.max(bounds.z0, z0) / step) * step; z < endZ; z += step) {
           if (++work % 64 === 0) yield;
           const hash = Math.imul(x, 73856093) ^ Math.imul(z, 19349663);
-          if ((hash >>> 8) % 100 >= 32 || planted.has(hash)) continue;
+          if ((hash >>> 8) % 100 >= (forest ? 58 : 25) || planted.has(hash)) continue;
           const px = x + ((hash >>> 3) % 11) - 5, pz = z + ((hash >>> 15) % 11) - 5;
           if (chunkKeyAtWorld(px, pz) !== key) continue;
           const k = cellIndexAtWorld(px, pz);
@@ -2212,6 +1997,7 @@ export function buildRealCity(scene, map, opts = {}) {
 
   function installChunkMesh(chunk, name, geo) {
     if (!geo) return;
+    if (name === 'ground' && !chunk.meshes.ground) showDistantTerrain(chunkIndex(chunk.cx, chunk.cy), false);
     removeChunkMesh(chunk, name);
     const mesh = new THREE.Mesh(geo, chunkMaterials[name]);
     mesh.name = `${name === 'building' ? 'Buildings' : name}#${chunk.cx},${chunk.cy}`;
@@ -2263,7 +2049,7 @@ export function buildRealCity(scene, map, opts = {}) {
       const profiled = isStoryBridgeRoad(road);
       const heightAt = profiled
         ? (x, z) => storyBridgeHeightAt(map, x, z, sampleTerrainHeight, road.id) ?? terrainHeightAtRaw(x, z)
-        : terrainHeightAt;
+        : road.bridge ? bridgeHeightAt : terrainHeightAtRaw;
       const walk = profiled ? 0 : sidewalkWidth(road, width);
       // 一条 OSM 线段可能长过几百米：按 24 m 折点切开，路面/人行道才能贴住分级后的地形，
       // 否则单块四边形会用两端高程插值，在坡上翘成浮板。
@@ -2362,7 +2148,7 @@ export function buildRealCity(scene, map, opts = {}) {
       for (let cx = Math.max(0, chunk.cx - 1); cx <= Math.min(CHUNK_COLS - 1, chunk.cx + 1); cx++) {
         for (const { road, a, b } of roadsByChunk.get(chunkIndex(cx, cy)) || []) {
           if (++work % 96 === 0) yield;
-          if (road.bridge || road.tunnel || road.layer || (!FILL_CLASSES.has(road.highway) && road.highway !== 'service')) continue;
+          if (road.bridge || road.tunnel || road.layer || !FRONTAGE_ROADS.has(road.highway)) continue;
           const dx = b[0] - a[0], dz = b[1] - a[1];
           const len = Math.hypot(dx, dz);
           if (len < 1.2) continue;
@@ -2391,6 +2177,7 @@ export function buildRealCity(scene, map, opts = {}) {
 
   function disposeChunk(key) {
     const chunk = chunkGroups.get(key);
+    if (chunk.meshes.ground && !disposed) showDistantTerrain(key, true);
     for (const name of Object.keys(chunk.meshes)) removeChunkMesh(chunk, name);
     group.remove(chunk.group);
     chunkGroups.delete(key);
@@ -2584,6 +2371,7 @@ export function buildRealCity(scene, map, opts = {}) {
   }
 
   /* ---------------- 初始化 ---------------- */
+  const distantTerrain = buildDistantTerrain();
   readPlayerPosition();
   shadowFocus.set(playerPos.x, 0, playerPos.z);
   sky.position.copy(shadowFocus);
@@ -2671,7 +2459,6 @@ export function buildRealCity(scene, map, opts = {}) {
     setQuality,
     setBlackout: (on) => { blackoutTarget = on ? 1 : 0; },
     lampSpots,
-    infillRejects,
     buildRejects,
     lampLevel: () => clamp(1 - sampleDay(curTime).sun / 2.4, 0, 1),
     setWetness,

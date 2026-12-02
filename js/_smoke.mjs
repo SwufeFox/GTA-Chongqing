@@ -73,11 +73,11 @@ for (const i of bridgeCells) {
     if (nx >= MAP_W || ny >= MAP_H) continue;
     const j = ny * MAP_W + nx;
     if (map.cells[j] === CELL_LAND) {
-      const step = Math.abs(map.height[i] - map.height[j]);
+      const step = Math.abs(map.bridgeDecks.get(i) - map.height[j]);
       if (step > maxStep) { maxStep = step; maxStepAt = `(${cx},${cy})→(${nx},${ny})`; }
     }
     if (map.cells[j] === CELL_BRIDGE) {
-      const step = Math.abs(map.height[i] - map.height[j]);
+      const step = Math.abs(map.bridgeDecks.get(i) - map.bridgeDecks.get(j));
       if (step > maxAlong) { maxAlong = step; maxAlongAt = `(${cx},${cy})→(${nx},${ny})`; }
     }
   }
@@ -88,9 +88,8 @@ check('桥头引道落差有界（≤20m，挡土墙处理）', map.roadStats.ab
 check('桥面坡度例外逐条记录', Array.isArray(map.roadStats.bridgeGradeExceptions)
   && map.roadStats.bridgeGradeExceptions.every((e) => e.deltaMeters > MAX_CLIMB && e.featureId),
   `${map.roadStats.bridgeGradeExceptions.length} 条`);
-let minBridgeH = Infinity;
-for (const i of bridgeCells) minBridgeH = Math.min(minBridgeH, map.height[i]);
-check('桥面不沉江（≥3m）', minBridgeH >= 3 - 1e-6, `${minBridgeH.toFixed(2)}m`);
+const minClearance = Math.min(...bridgeCells.map((i) => map.bridgeDecks.get(i) - map.height[i]));
+check('桥面独立于下方地形（净空 ≥3m）', minClearance >= 3 - 1e-6, `${minClearance.toFixed(2)}m`);
 check('桥梁命名表存在', Array.isArray(SPANS));
 
 console.log('\n== 路网连通 ==');

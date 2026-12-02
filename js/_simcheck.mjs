@@ -176,7 +176,7 @@ for (let s = 0; s < 1800; s++) {
   const th = terrainHeightAt(x, z);
   const sh = surfaceHeightAt(x, z);
   if (!Number.isFinite(th) || !Number.isFinite(sh)) stepFails++;
-  const bridge = storyBridgeHeightAt(map, x, z, terrain.terrainHeightAt);
+  const bridge = storyBridgeHeightAt(map, x, z, terrain.terrainHeightAt) ?? terrain.bridgeDeckHeightAt(map, x, z);
   if (bridge === undefined ? sh < th || sh - th > 0.1001 : Math.abs(sh - bridge - ASPHALT_LIFT) > 1e-6) stepFails++;
   if (s % 300 === 0) {
     // 定期校验 query 仍复用同一缓冲

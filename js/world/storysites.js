@@ -18,7 +18,7 @@ export const storySites = { hotMoney, bridge };
 
 export const storyStairs = [
   { id: 'studio', x0: -631.85, x1: -628.15, z0: 3456.05, z1: 3457.95, count: 4, color: '#8c8e85' },
-  { id: 'market', x0: -426.5, x1: -418.5, z0: 707.6, z1: 710.6, count: 5, color: '#9a9081' },
+  { id: 'market', x0: -426.5, x1: -418.5, z0: 707.6, z1: 710.6, count: 12, color: '#9a9081' },
 ];
 
 export function storyTreadHeight(stair, step, map, terrainAt) {

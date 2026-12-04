@@ -41,6 +41,7 @@ const ROAD_LIFT = ASPHALT_LIFT;
 const WALK_LIFT_LOCAL = WALK_LIFT;
 const SIDEWALK_WIDTH = 3.2;
 const STREAM_BUDGET_MS = 3;
+const STREAM_MIN_MS = 2;
 const TERRAIN_LOOKAHEAD = 90;
 const ATTRIBUTE_BATCH = 12_288;
 const TERRAIN_STEP = CELL / TERRAIN_SUBDIV;
@@ -1070,7 +1071,7 @@ export function buildRealCity(scene, map, opts = {}) {
     return clipped;
   }
 
-  function addSitePaving(builder, { x0, z0, x1, z1, color, lift }) {
+  function* addSitePaving(builder, { x0, z0, x1, z1, color, lift }) {
     // Clip to the terrain mesh's own triangles, so a shallow overlay cannot cut into the slope.
     const size = CELL / TERRAIN_SUBDIV;
     const tint = hexToLinear(color);
@@ -1092,11 +1093,12 @@ export function buildRealCity(scene, map, opts = {}) {
           for (let i = 2; i < ring.length; i++) builder.triangle(first, first + i - 1, first + i);
         }
       }
+      yield;
     }
   }
 
-  function buildSite(site, { ground, prop }) {
-    for (const patch of site.paving) addSitePaving(ground, patch);
+  function* buildSite(site, { ground, prop }) {
+    for (const patch of site.paving) yield* addSitePaving(ground, patch);
     for (const stair of storyStairs) {
       if (stair.id !== site.id) continue;
       const width = (stair.x1 - stair.x0) / stair.count;
@@ -1356,6 +1358,7 @@ export function buildRealCity(scene, map, opts = {}) {
       return;
     }
 
+    let fineCells = 0;
     for (let cz = cy0; cz <= cy1; cz++) {
       const j = (cz - cy0) * TERRAIN_SUBDIV;
       for (let cx = cx0; cx <= cx1; cx++) {
@@ -1363,6 +1366,7 @@ export function buildRealCity(scene, map, opts = {}) {
         const bank = shore?.heightTiles.get(cell);
         if (bank?.length === (BANK_SUBDIV + 1) ** 2) {
           addBankCell(builder, cx, cz, bank, vertexColor);
+          if ((++fineCells & 3) === 0) yield;
           continue;
         }
         if (shore && !bank && map.cells[cell] === CELL_WATER) {
@@ -2703,8 +2707,7 @@ export function buildRealCity(scene, map, opts = {}) {
       road: new GeoBuilder(true, 'road'), building: new GeoBuilder(true, 'building', true), prop: new GeoBuilder(false),
     };
     const site = sitesByChunk.get(key);
-    if (site) buildSite(site, builders);
-    yield;
+    if (site) yield* buildSite(site, builders);
     let work = 0;
     const roads = roadsByChunk.get(key) || [];
     for (const { road, a, b, along, embankment, stair } of roads) {
@@ -2741,7 +2744,7 @@ export function buildRealCity(scene, map, opts = {}) {
           if (shore && (map.cells[cell] !== CELL_LAND || shore.fineCells.has(cell)) && shore.containsWater(x, z)) continue;
           addRoadRibbon(builders.ground, pa, pb, road.widthMeters,
             road.highway === 'track' || road.highway === 'path' ? '#85806e' : '#908b7c', 0.055, road, heightAt);
-          if (++work % 24 === 0) yield;
+          if (++work % 8 === 0) yield;
           continue;
         }
         // 人行道进 ground builder：地形贴图是细颗粒、无网格线的中性灰，
@@ -2753,7 +2756,7 @@ export function buildRealCity(scene, map, opts = {}) {
         addRoadRibbon(builders.road, pa, pb, width, road.bridge ? '#c2c5cb' : '#a19e96', ROAD_LIFT, road, heightAt, along + segLen * t0);
         if (profiled) addStoryBridgeDetails(builders.prop, road, pa, pb, width, heightAt);
         else addRetainingWall(builders.ground, pa, pb, width, walk, road);
-        if (++work % 24 === 0) yield;
+        if (++work % 8 === 0) yield;
       }
     }
     // 路口：斑马线 + 停止线（画在真实岔口上，不是按固定周期撒）
@@ -2820,7 +2823,12 @@ export function buildRealCity(scene, map, opts = {}) {
       }
     }
     for (const name of Object.keys(builders)) {
-      const installed = yield* buildChunkMesh(chunk, name, builders[name]);
+      const builder = builders[name];
+      let installed = false;
+      // A terrain job may have already installed these exact triangles.
+      if (name !== 'ground' || chunk.meshes.ground?.geometry.index.count !== builder.indexCount) {
+        installed = yield* buildChunkMesh(chunk, name, builder);
+      }
       builders[name] = null;
       if (name === 'ground') {
         chunk.groundBuilder = null;
@@ -2864,7 +2872,7 @@ export function buildRealCity(scene, map, opts = {}) {
     const builder = new GeoBuilder(false);
     for (const record of buildings) {
       addBuildingDetails(builder, record, streetIndex);
-      if (++work % 8 === 0) yield;
+      if (++work % 4 === 0) yield;
     }
     yield* buildChunkMesh(chunk, 'details', builder);
     chunk.detailed = true;
@@ -2888,6 +2896,7 @@ export function buildRealCity(scene, map, opts = {}) {
   let disposed = false;
   let queue = [];
   const evictions = new Set();
+  let vegetationFirst = false;
 
   function readPlayerPosition() {
     if (!Number.isFinite(trackedPlayer?.x) || !Number.isFinite(trackedPlayer?.z)) return;
@@ -2985,24 +2994,33 @@ export function buildRealCity(scene, map, opts = {}) {
   }
 
   function syncVegetation(camera, deadline) {
-    if (vegetation.sync(playerPos.x, playerPos.z, quality, camera, deadline) && quality !== 'low') sun.shadow.needsUpdate = true;
+    const published = vegetation.sync(playerPos.x, playerPos.z, quality, camera, deadline);
+    if (published && quality !== 'low') sun.shadow.needsUpdate = true;
+    return published !== undefined;
   }
 
-  function streamFrame(camera) {
+  function streamGeometry(deadline) {
+    for (let step = 0; queue.length && step < 24 && performance.now() < deadline; step++) {
+      if (advanceChunkJob()) return true;
+    }
+    return false;
+  }
+
+  function streamFrame(camera, frameDeadline = Infinity) {
     if (!deferChunks || disposed) return;
-    const deadline = performance.now() + STREAM_BUDGET_MS;
+    const now = performance.now();
+    const deadline = Math.max(now + STREAM_MIN_MS, Math.min(frameDeadline, now + STREAM_BUDGET_MS));
     readPlayerPosition();
     refreshChunks();
     const terrainFirst = queue[0]?.type === 'terrain';
-    if (!terrainFirst) {
-      syncVegetation(camera, deadline);
-      if (evictions.size && performance.now() < deadline) evictChunk(evictions.values().next().value);
+    if (!terrainFirst && evictions.size && performance.now() < deadline) {
+      evictChunk(evictions.values().next().value);
     }
-    // Yield after revealing a mesh so the next render can upload it on its own.
-    for (let step = 0; queue.length && step < 24 && performance.now() < deadline; step++) {
-      if (advanceChunkJob()) break;
-    }
-    if (terrainFirst) syncVegetation(camera, deadline);
+    // Let each render pick up one mesh or tree batch. Prioritize approaching ground.
+    const treesFirst = !terrainFirst && vegetationFirst;
+    if (treesFirst && syncVegetation(camera, deadline)) vegetationFirst = false;
+    else if (streamGeometry(deadline)) vegetationFirst = true;
+    else if (!treesFirst && syncVegetation(camera, deadline)) vegetationFirst = false;
     refreshDistantTerrain();
   }
 

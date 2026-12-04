@@ -1621,6 +1621,7 @@ export function updateVehicleModelAccessories(mesh, dt, sirenActive, time) {
 export function disposeVehicleModel(mesh) {
   mesh.traverse((o) => {
     if (!o.isMesh) return;
+    if (o.isInstancedMesh) o.dispose();
     if (!o.geometry.userData.shared) o.geometry.dispose();
     const mats = Array.isArray(o.material) ? o.material : [o.material];
     for (const m of mats) {

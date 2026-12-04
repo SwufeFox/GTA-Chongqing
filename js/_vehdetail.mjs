@@ -232,6 +232,10 @@ const idleControls = { controls: {} };
 veh.updateVehicle(repainted, 1 / 60, idleControls);
 const old = repainted.mesh, oldColor = repainted.color;
 if (old.userData.vparts.lampState !== 0 || Math.abs(old.rotation.x) < 0.02) fail('碰撞后应能重现闪灯和车身倾斜');
+const oldWheels = old.userData.vparts.wheels;
+let wheelReleases = 0, sharedGeometryReleases = 0;
+oldWheels.addEventListener('dispose', () => { wheelReleases++; });
+oldWheels.geometry.addEventListener('dispose', () => { sharedGeometryReleases++; });
 updatePaint(2.1);
 const fresh = repainted.mesh;
 if (fresh === old || G.money !== 100 || repainted.hp !== repainted.maxHp || repainted.color === oldColor) {
@@ -239,11 +243,16 @@ if (fresh === old || G.money !== 100 || repainted.hp !== repainted.maxHp || repa
 }
 if (fresh.userData.vparts.doors[1].rotation.y !== old.userData.vparts.doors[1].rotation.y ||
     !fresh.userData.vparts.doors[1].visible) fail('换漆重建网格后应保留门的位置和可见度');
+if (wheelReleases !== 1 || sharedGeometryReleases !== 0 || fresh.userData.vparts.wheels.geometry !== oldWheels.geometry) {
+  fail('喷漆换模应释放旧车轮实例缓冲并保留共用轮毂几何');
+}
 veh.updateVehicle(repainted, 1 / 60, idleControls);
 if (fresh.userData.vparts.lampState !== 1 || Math.abs(fresh.rotation.x) > 0.001) {
   fail('喷漆修理后车灯应稳定点亮，车身应恢复正常姿态');
 }
+fresh.userData.vparts.wheels.addEventListener('dispose', () => { wheelReleases++; });
 veh.removeVehicle(repainted);
+if (wheelReleases !== 2 || sharedGeometryReleases !== 0) fail('车辆离场也应释放车轮实例缓冲');
 
 const ms = Date.now() - t0;
 console.log('kind        body  lights  wheel  wheel#  track  bodyHalf  decals   wR   ratio');

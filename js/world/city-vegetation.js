@@ -206,6 +206,7 @@ export function createCityVegetation(atlas) {
   let dirty = true, lastX = Infinity, lastZ = Infinity, lastQuality;
   const activeChunks = [];
   let pending = null;
+  let pendingShadow = false;
 
   const frustum = new THREE.Frustum();
   const viewPosition = new THREE.Vector3(), viewRotation = new THREE.Quaternion();
@@ -260,7 +261,7 @@ export function createCityVegetation(atlas) {
     const { lod, kind, geo, uploaded } = batch;
     let mesh = batch.mesh;
     if (!trees.length) {
-      if (!mesh?.visible) return false;
+      if (!mesh?.visible) return undefined;
       mesh.count = 0;
       mesh.visible = false;
       uploaded.length = 0;
@@ -287,7 +288,7 @@ export function createCityVegetation(atlas) {
     mesh.castShadow = castShadow;
     let first = 0;
     while (first < trees.length && uploaded[first] === trees[first]) first++;
-    if (first === trees.length && first === uploaded.length) return shadowChanged;
+    if (first === trees.length && first === uploaded.length) return shadowChanged || undefined;
 
     mesh.visible = true;
     mesh.count = trees.length;
@@ -359,12 +360,13 @@ export function createCityVegetation(atlas) {
         trees = visibleTrees;
       }
       // Publish each complete batch so the renderer never sees half-written instances.
-      yield publish(batch, trees, quality);
+      const shadowChanged = publish(batch, trees, quality);
+      if (shadowChanged !== undefined) yield shadowChanged;
     }
   }
 
   function sync(x, z, quality, camera, deadline = Infinity) {
-    if (deadline !== Infinity && performance.now() >= deadline) return false;
+    if (deadline !== Infinity && performance.now() >= deadline) return undefined;
     if (pending && quality !== lastQuality) {
       pending = null;
       activeChunks.length = 0;
@@ -372,20 +374,30 @@ export function createCityVegetation(atlas) {
     if (!pending) {
       const lodChanged = dirty || quality !== lastQuality || (x - lastX) ** 2 + (z - lastZ) ** 2 >= 64;
       const viewChanged = updateView(camera);
-      if (!lodChanged && !viewChanged) return false;
+      if (!lodChanged && !viewChanged) return undefined;
       if (lodChanged) {
         dirty = false;
         lastX = x; lastZ = z; lastQuality = quality;
       }
       pending = refresh(x, z, quality, lodChanged);
     }
-    let shadowChanged = false;
+    let published = false;
     do {
       const { done, value } = pending.next();
-      if (done) { pending = null; break; }
-      if (value) shadowChanged = true;
+      if (done) {
+        pending = null;
+        const shadowChanged = pendingShadow;
+        pendingShadow = false;
+        return shadowChanged || (published ? false : undefined);
+      }
+      if (value !== undefined) {
+        published = true;
+        pendingShadow ||= value;
+        // Coalesce shadow updates for all batches in this refresh.
+        if (deadline !== Infinity) return false;
+      }
     } while (deadline === Infinity || performance.now() < deadline);
-    return shadowChanged;
+    return undefined;
   }
 
   return {

@@ -309,8 +309,8 @@ for (const p of peds) {
 const startPos = new Map();
 let crash = null;
 
-/* 与 main.js 同频的人口维护：0.5 s 一次 despawnFarPeds + maintainPedDensity(0★ 目标 42) */
-const PED_PERIOD = 0.5;
+/* 游戏模拟每 0.1 s 分批补充行人，每批最多两人。 */
+const PED_PERIOD = 0.1;
 let pedAcc = PED_PERIOD;
 let near12 = 0, near15 = 0, nearTotal = 0;
 
@@ -321,7 +321,7 @@ for (let step = 1; step <= STEPS; step++) {
     npc.despawnFarPeds();
     pedAcc += DT;
     if (pedAcc >= PED_PERIOD) {
-      npc.maintainPedDensity(42);
+      npc.maintainPedDensity(42, 2);
       pedAcc = 0;
     }
 

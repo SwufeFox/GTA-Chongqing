@@ -60,7 +60,7 @@ const THREE = await import('../vendor/three.module.js');
 const { buildMap, cellToWorld, START_WORLD } = await import('./mapdata.js');
 const { G, buildColliderIndex, terrainHeightAt } = await import('./state.js');
 const { buildCity, facadeAO } = await import('./city.js');
-const { QUALITY_PRESETS, fxPreset } = await import('./quality.js');
+const { QUALITY_PRESETS, fxPreset, createTierRecovery } = await import('./quality.js');
 const { GRADE_PRESETS, GRADE_TINT, GRADE_FRAG, gradeValues } = await import('./render/grade.js');
 const { createContactShadows, contactFade, contactCaps, contactDaylight, CONTACT_RANGE, CAST_CAPS, sunModel,
   CAST_OPACITY, CAST_FLOOR, castAlphaAt, castFloorFade } = await import('./render/contact.js');
@@ -121,6 +121,19 @@ const t0 = performance.now();
   ok(low.shadowHalf === 60 && high.shadowHalf === 55, '阴影盒 high 更紧（±55 m）');
   ok(fxPreset('nope').contact === low.contact, '非法档位回落 low');
   ok(contactCaps('low').peds === 0 && contactCaps('medium').peds > 0, '接触阴影实例上限按档位');
+
+  const recovery = createTierRecovery();
+  const street = { x: 0, z: 0 }, nextDistrict = { x: 910, z: 0 };
+  recovery.tryUpgrade('high', 16.67, street);
+  recovery.downgraded('high', street);
+  ok(!recovery.tryUpgrade('high', 16.6, street) && !recovery.tryUpgrade('high', 16.7, { x: 150, z: 0 }),
+    '同一路段自动升档失败后，维持当前档位');
+  ok(recovery.tryUpgrade('high', 15.7, street), '帧时改善后可在原处再次升档');
+  recovery.downgraded('high', street);
+  ok(recovery.tryUpgrade('high', 16.67, nextDistrict), '进入新城区后可重新试升档');
+  recovery.settled('high');
+  recovery.downgraded('high', nextDistrict);
+  ok(recovery.tryUpgrade('high', 16.67, street), '成功稳定后的降档仍允许恢复');
 }
 
 /* ---------------- 3. 接地阴影 ---------------- */
@@ -481,6 +494,22 @@ const cs = createContactShadows(scene, { tier: 'high' });
   }
   ok(mid?.count === 2 && plantedZ(mid) === -260 && mid.instanceMatrix.array[30] === -270,
     '跨帧更新期间转身后仍显示最新视角和新加载的树冠');
+
+  trees.setChunk(2, [
+    { x: 0, y: 0, z: -40, hash: 0, kind: 1 },
+    { x: 0, y: 0, z: -45, hash: 0, kind: 2 },
+  ]);
+  trees.sync(0, 0, 'high', eye, Infinity);
+  const canopy1 = trees.group.getObjectByName('Canopy#1-near');
+  const canopy2 = trees.group.getObjectByName('Canopy#2-near');
+  trees.removeChunk(2);
+  // With a generous budget the two changed batches still publish on separate frames.
+  const firstBatch = trees.sync(0, 0, 'high', eye, performance.now() + 1000);
+  ok(canopy1.visible !== canopy2.visible, '流式更新每帧只提交一批树冠');
+  const secondBatch = trees.sync(0, 0, 'high', eye, performance.now() + 1000);
+  ok(!canopy1.visible && !canopy2.visible, '树冠下一帧完成剩余批次');
+  const refreshComplete = trees.sync(0, 0, 'high', eye, performance.now() + 1000);
+  ok(firstBatch === false && secondBatch === false && refreshComplete === true, '树冠全部更新后只请求一次阴影重绘');
   trees.dispose();
 }
 

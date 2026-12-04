@@ -1,11 +1,11 @@
-const TRAFFIC_PERIOD = 0.25;
-const PED_PERIOD = 0.5;
+const AMBIENT_PERIOD = 0.05;
+const AMBIENT_BATCH = 2;
 const PAINT_PERIOD = 0.1;
 const ATMOSPHERE_PERIOD = 0.1;
 
 export function createSimulation(game, systems) {
-  let trafficElapsed = TRAFFIC_PERIOD;
-  let pedElapsed = PED_PERIOD;
+  let ambientElapsed = AMBIENT_PERIOD;
+  let refillPeds = true;
   let paintElapsed = PAINT_PERIOD;
   let atmosphereElapsed = ATMOSPHERE_PERIOD;
   let lastDispatchWanted = 0;
@@ -111,20 +111,9 @@ export function createSimulation(game, systems) {
     systems.updateEffects(dt);
     systems.updatePeds(dt);
     systems.despawnFarPeds();
-    pedElapsed += dt;
-    if (pedElapsed >= PED_PERIOD) {
-      systems.maintainPedDensity(game.wanted >= 5 ? 10 : game.wanted >= 4 ? 14 : game.wanted >= 2 ? 24 : 42);
-      pedElapsed = 0;
-    }
     if (onStreet) systems.updatePickups(dt);
 
-    trafficElapsed += dt;
-    if (trafficElapsed >= TRAFFIC_PERIOD) {
-      let target = game.wanted >= 5 ? 8 : game.wanted >= 4 ? 12 : game.wanted >= 2 ? 20 : 28;
-      if (game.timeOfDay >= 22 || game.timeOfDay < 6) target = Math.round(target * 0.6);
-      systems.spawnTraffic(target);
-      trafficElapsed = 0;
-    }
+    ambientElapsed += dt;
     for (const vehicle of game.vehicles) {
       if (vehicle === player.inVehicle || (vehicle.destroyed && vehicle.expired)) continue;
       systems.updateVehicle(vehicle, dt, null);
@@ -154,7 +143,23 @@ export function createSimulation(game, systems) {
     if (game.mode === 'play') updateArrest(player, onStreet, dt);
   }
 
+  // Refill once per rendered frame, even when the fixed-step loop catches up.
+  function refillPopulation() {
+    if (game.mode !== 'play' || ambientElapsed < AMBIENT_PERIOD) return;
+    if (refillPeds) {
+      const target = game.wanted >= 5 ? 10 : game.wanted >= 4 ? 14 : game.wanted >= 2 ? 24 : 42;
+      systems.maintainPedDensity(target, AMBIENT_BATCH);
+    } else {
+      let target = game.wanted >= 5 ? 8 : game.wanted >= 4 ? 12 : game.wanted >= 2 ? 20 : 28;
+      if (game.timeOfDay >= 22 || game.timeOfDay < 6) target = Math.round(target * 0.6);
+      systems.spawnTraffic(target, AMBIENT_BATCH);
+    }
+    refillPeds = !refillPeds;
+    ambientElapsed = 0;
+  }
+
   return {
+    refillPopulation,
     syncDispatch(wanted) { lastDispatchWanted = wanted; },
     step(dt) {
       advance(dt);

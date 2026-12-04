@@ -2062,7 +2062,7 @@ function spawnDensityPed(p, preferNear) {
 }
 
 /** 在玩家周围补充行人到目标密度（近环 60% / 远环 40%，再补近场） */
-export function maintainPedDensity(target = 30) {
+export function maintainPedDensity(target = 30, spawnLimit = Infinity) {
   const p = G.player;
   if (!p) return;
   let near = 0;
@@ -2076,17 +2076,20 @@ export function maintainPedDensity(target = 30) {
     if (Math.hypot(ped.x - p.x, ped.z - p.z) < 90) near++;
   }
   let toSpawn = target - near;
+  let remaining = spawnLimit;
+  const maxAttempts = Math.min(12, spawnLimit * 3);
   let attempts = 0;
-  while (toSpawn > 0 && attempts++ < 12 && live < PED_HARD_CAP) {
+  while (toSpawn > 0 && remaining > 0 && attempts++ < maxAttempts && live < PED_HARD_CAP) {
     if (!spawnDensityPed(p, false)) continue;
     toSpawn--;
+    remaining--;
     live++;
   }
 
   /* 目标被星级压低时（42 → 24），多出来的人从 40 m 外最远处收掉，街区真的变空。
      近场不参与回收，避免和下一条的近场补位来回刷。 */
   if (near > target) {
-    let trim = Math.min(near - target, TRIM_PER_TICK);
+    let trim = Math.min(near - target, Number.isFinite(spawnLimit) ? 1 : TRIM_PER_TICK);
     while (trim-- > 0) {
       let far = null;
       let farD2 = TRIM_MIN_RADIUS * TRIM_MIN_RADIUS;
@@ -2105,13 +2108,13 @@ export function maintainPedDensity(target = 30) {
   }
 
   /* 近场补位：站在街上时 35 m 内至少 12 人。只补近环，不动远景总量。 */
-  if (p.inVehicle) return;
+  if (p.inVehicle || remaining <= 0) return;
   let nearField = 0;
   for (const ped of G.npcs) {
     if (ped.dead || ped.isGuard) continue;
     if (Math.hypot(ped.x - p.x, ped.z - p.z) < NEAR_FIELD_RADIUS) nearField++;
   }
-  let topUp = NEAR_FIELD_TOPUP;
+  let topUp = Math.min(remaining, NEAR_FIELD_TOPUP);
   while (nearField < NEAR_FIELD_TARGET && topUp-- > 0 && live < PED_HARD_CAP) {
     if (!spawnDensityPed(p, true)) break;
     nearField++;

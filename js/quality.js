@@ -108,6 +108,36 @@ export function stepTier(tier, dir) {
   return next === tier ? null : next;
 }
 
+export function createTierRecovery() {
+  const failed = new Map();
+  let trial = null;
+
+  return {
+    tryUpgrade(tier, frameMs, { x, z }) {
+      const last = failed.get(tier);
+      // FPS can reach the refresh-rate ceiling either side of a district boundary.
+      if (last && frameMs > last.frameMs * 0.95 && (x - last.x) ** 2 + (z - last.z) ** 2 < 900 ** 2) {
+        return false;
+      }
+      trial = { tier, frameMs };
+      return true;
+    },
+    downgraded(tier, { x, z }) {
+      if (trial?.tier === tier) failed.set(tier, { frameMs: trial.frameMs, x, z });
+      trial = null;
+    },
+    settled(tier) {
+      if (trial?.tier !== tier) return;
+      failed.delete(tier);
+      trial = null;
+    },
+    reset() {
+      failed.clear();
+      trial = null;
+    },
+  };
+}
+
 function clampInt(v, lo, hi) {
   return v < lo ? lo : (v > hi ? hi : v);
 }

@@ -272,8 +272,10 @@ function checkTrafficAndDispatch({ x, z }) {
   })) });
   G.player = { x, z, y: 0.02, angle: Math.PI / 2, inVehicle: null };
   const trafficCount = () => G.vehicles.filter((v) => v.driver === 'ai').length;
-  spawnTraffic(4);
-  spawnTraffic(4);
+  const before = G.vehicles.length;
+  spawnTraffic(4, 2);
+  assert.ok(trafficCount() > 0 && G.vehicles.length - before <= 2, 'traffic and parked cars share the refill limit');
+  for (let i = 0; i < 4; i++) spawnTraffic(4, 2);
   assert.equal(trafficCount(), 4, 'spawning tops up to the requested population');
   spawnTraffic(2);
   assert.equal(trafficCount(), 3, 'surplus traffic leaves gradually');

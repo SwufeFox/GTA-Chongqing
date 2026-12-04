@@ -43,7 +43,7 @@ import { releaseDriver, resetDriver } from './world/driver.js';
 import { setWeather, rainAmount } from './world/weather.js';
 import { storySites } from './world/storysites.js';
 import { createTransit } from './world/transit.js';
-import { AUTO_QUALITY_KEY, QUALITY_PRESETS, loadTier, saveTier, stepTier, fxPreset } from './quality.js';
+import { AUTO_QUALITY_KEY, QUALITY_PRESETS, loadTier, saveTier, stepTier, fxPreset, createTierRecovery } from './quality.js';
 import { createGradePass, applyGradePreset } from './render/grade-pass.js';
 import { createContactShadows } from './render/contact.js';
 import { cameraClearFraction } from './render/camera-obstruction.js';
@@ -109,6 +109,7 @@ composer.addPass(outputPass);
 composer.addPass(gradePass);
 
 let sceneDirty = true;
+const tierRecovery = createTierRecovery();
 
 function resize() {
   const w = Math.max(320, window.innerWidth || 1280);
@@ -118,6 +119,7 @@ function resize() {
   renderer.setSize(w, h, false);
   composer.setSize(w, h);
   bloomPass.resolution.set(w, h);
+  tierRecovery.reset();
   sceneDirty = true;
 }
 resize();
@@ -534,6 +536,7 @@ function setPreferredQuality(level) {
   if (typeof level !== 'string' || !Object.hasOwn(QUALITY_PRESETS, level)) return false;
   settings.quality = level;
   saveTier(level);
+  tierRecovery.reset();
   applyQualityTier(level);
   syncSettingsUI();
   return true;
@@ -565,6 +568,7 @@ function restoreSavedSettings() {
   if (quality !== settings.quality || autoQuality !== settings.autoQuality) {
     settings.quality = quality;
     settings.autoQuality = autoQuality;
+    tierRecovery.reset();
     applyQualityTier(quality);
   }
   if (Number.isFinite(s.sens)) settings.sens = clamp(s.sens, 0.5, 2.0);
@@ -1361,6 +1365,7 @@ function resetRun() {
   G.hasRopeRecords = false;
   G.waypoint = null;
   G.savedCheckpoint = null;
+  G.savedDebrief = null;
   G.pendingRetry = null;
   G.lastFailReason = '';
   G.time = 0;
@@ -1734,6 +1739,7 @@ function bindUI() {
   document.getElementById('set-auto-quality')?.addEventListener('change', (e) => {
     settings.autoQuality = e.target.checked;
     try { localStorage.setItem(AUTO_QUALITY_KEY, settings.autoQuality ? '1' : '0'); } catch { /* 忽略 */ }
+    tierRecovery.reset();
     applyQualityTier(settings.quality);
   });
 
@@ -2041,6 +2047,8 @@ function blendMotion(alpha) {
 let lastPlayerVisible = true;
 let sceneFrames = 0;
 let streamedMs = 0;
+let simulationMs = 0;
+let renderCpuMs = 0;
 let frameStatsSample = null;
 
 function drawScene(dtReal, alpha, frozen) {
@@ -2070,9 +2078,6 @@ function drawScene(dtReal, alpha, frozen) {
         player.obj.visible = false;
       }
       lastPlayerVisible = player.obj.visible;
-      const streamStart = frameStatsSample ? performance.now() : null;
-      city?.streamFrame?.(camera);
-      if (streamStart !== null) streamedMs = performance.now() - streamStart;
     }
     composer.render();
     sceneFrames++;
@@ -2136,77 +2141,104 @@ function render(dtReal, simSteps, alpha) {
   }
 }
 
-function loop() {
+function loop(now = performance.now()) {
   requestAnimationFrame(loop);
+  frameStatsSample?.record(now);
   const rawDt = clock.getDelta();
   const frameDt = Math.min(rawDt, MAX_FRAME_DELTA);
-  streamedMs = 0;
+  streamedMs = simulationMs = renderCpuMs = 0;
   /* 上下文丢失：世界冻结（不 step、不渲染），但继续排帧，好让 restored 事件能接上 */
   if (contextLost) return;
+  const frameStarted = performance.now();
+  const measuring = frameStatsSample !== null;
   // 真实帧时长 → 自适应渲染分辨率（后台节流帧在函数内部过滤）
   adaptResolution(rawDt * 1000);
 
+  const simulationStart = measuring ? performance.now() : 0;
   const steps = frame.advance(frameDt);
+  simulation.refillPopulation();
+  const simulationEnd = measuring ? performance.now() : 0;
+  if (measuring) simulationMs = simulationEnd - simulationStart;
 
   autoDegrade();
   render(frameDt, steps, frame.alpha);
+  const streamStart = performance.now();
+  if (measuring) renderCpuMs = simulationStart - frameStarted + streamStart - simulationEnd;
+  if (G.mode !== 'paused') {
+    // Submit the current frame before using its remaining CPU time for upcoming meshes.
+    city?.streamFrame?.(camera, frameStarted + FRAME_BUDGET_MS * 0.75);
+    if (measuring) streamedMs = performance.now() - streamStart;
+  }
 }
 
 function sampleFrames(frames) {
-  if (frameStatsSample) return frameStatsSample;
+  if (frameStatsSample) return frameStatsSample.promise;
   frames = Number.isFinite(frames) ? Math.max(1, Math.floor(frames)) : 60;
   const info = renderer.info;
   const autoReset = info.autoReset;
   const intervals = new Float64Array(frames), streaming = new Float64Array(frames);
-  let last, first, startSceneFrames;
+  const simulation = new Float64Array(frames), rendering = new Float64Array(frames);
+  let last, first, startSceneFrames, worstFrame;
   let n = 0, calls = 0, triangles = 0, longFrames = 0;
   const round = (value) => Math.round(value * 100) / 100;
   const percentile = (values, p) => round(values[Math.ceil(frames * p) - 1]);
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+
+  function record(now) {
+    // Called before this frame's work. The elapsed interval follows the work we just measured.
+    if (last === undefined) {
+      first = now;
+      startSceneFrames = sceneFrames;
+    } else {
+      const elapsed = now - last;
+      intervals[n] = elapsed;
+      streaming[n] = streamedMs;
+      simulation[n] = simulationMs;
+      rendering[n++] = renderCpuMs;
+      calls += info.render.calls;
+      triangles += info.render.triangles;
+      if (elapsed > 2 * FRAME_BUDGET_MS) longFrames++;
+      if (!worstFrame || elapsed > worstFrame.intervalMs) {
+        worstFrame = { intervalMs: elapsed, streamMs: streamedMs, simulationMs, renderCpuMs };
+      }
+    }
+    last = now;
+    info.reset();
+    if (n < frames) return;
+
+    info.autoReset = autoReset;
+    frameStatsSample = null;
+    const gl = renderer.getContext();
+    for (const times of [intervals, streaming, simulation, rendering]) times.sort();
+    for (const key of Object.keys(worstFrame)) worstFrame[key] = round(worstFrame[key]);
+    resolve({
+      fps: now > first ? Math.round((frames * 1000) / (now - first)) : 0,
+      calls: Math.round(calls / frames),
+      triangles: Math.round(triangles / frames),
+      pixelRatio: round(renderer.getPixelRatio()),
+      canvas: `${gl.drawingBufferWidth}x${gl.drawingBufferHeight}`,
+      css: `${window.innerWidth}x${window.innerHeight}`,
+      quality: activeQuality,
+      renderedFrames: sceneFrames - startSceneFrames,
+      p50Ms: percentile(intervals, 0.50),
+      p95Ms: percentile(intervals, 0.95),
+      p99Ms: percentile(intervals, 0.99),
+      maxMs: percentile(intervals, 1),
+      longFrames,
+      streamP95Ms: percentile(streaming, 0.95),
+      streamMaxMs: percentile(streaming, 1),
+      simulationP95Ms: percentile(simulation, 0.95),
+      simulationMaxMs: percentile(simulation, 1),
+      renderCpuP95Ms: percentile(rendering, 0.95),
+      renderCpuMaxMs: percentile(rendering, 1),
+      worstFrame,
+    });
+  }
 
   info.autoReset = false;
-  frameStatsSample = new Promise((resolve) => {
-    function tick(now) {
-      if (last === undefined) {
-        first = now;
-        startSceneFrames = sceneFrames;
-      } else {
-        const elapsed = now - last;
-        intervals[n] = elapsed;
-        streaming[n++] = streamedMs;
-        calls += info.render.calls;
-        triangles += info.render.triangles;
-        if (elapsed > 2 * FRAME_BUDGET_MS) longFrames++;
-      }
-      last = now;
-      info.reset();
-      if (n < frames) { requestAnimationFrame(tick); return; }
-
-      info.autoReset = autoReset;
-      frameStatsSample = null;
-      const gl = renderer.getContext();
-      intervals.sort();
-      streaming.sort();
-      resolve({
-        fps: now > first ? Math.round((frames * 1000) / (now - first)) : 0,
-        calls: Math.round(calls / frames),
-        triangles: Math.round(triangles / frames),
-        pixelRatio: round(renderer.getPixelRatio()),
-        canvas: `${gl.drawingBufferWidth}x${gl.drawingBufferHeight}`,
-        css: `${window.innerWidth}x${window.innerHeight}`,
-        quality: activeQuality,
-        renderedFrames: sceneFrames - startSceneFrames,
-        p50Ms: percentile(intervals, 0.50),
-        p95Ms: percentile(intervals, 0.95),
-        p99Ms: percentile(intervals, 0.99),
-        maxMs: percentile(intervals, 1),
-        longFrames,
-        streamP95Ms: percentile(streaming, 0.95),
-        streamMaxMs: percentile(streaming, 1),
-      });
-    }
-    requestAnimationFrame(tick);
-  });
-  return frameStatsSample;
+  frameStatsSample = { promise, record };
+  return promise;
 }
 
 /* ============================================================
@@ -2324,16 +2356,21 @@ function syncBloomTone() {
 /** 到达档位分辨率下限后仍持续掉帧，再降低特效档位。 */
 function autoDegrade() {
   if (!adaptEnabled || !settings.autoQuality || frameSampleCount < SCALE_SAMPLES) return;
-  const fps = 1000 * SCALE_SAMPLES / frameSampleTime;
+  const average = frameSampleTime / SCALE_SAMPLES;
+  const fps = 1000 / average;
   const minimum = QUALITY_PRESETS[activeQuality].scale.min;
   fpsLowRun = fps < 45 && renderScale <= minimum ? fpsLowRun + 1 : 0;
   fpsHighRun = fps > 55 && renderScale === 1 ? fpsHighRun + 1 : 0;
 
   if (fpsLowRun >= 90 && activeQuality !== 'low') {
+    tierRecovery.downgraded(activeQuality, player);
     applyQualityTier(stepTier(activeQuality, -1));
     showToast('自动降低画质', `当前 ${QUALITY_LABELS[activeQuality]}`);
-  } else if (fpsHighRun >= 600 && activeQuality !== settings.quality) {
-    applyQualityTier(stepTier(activeQuality, 1));
+  } else if (fpsHighRun >= 600) {
+    tierRecovery.settled(activeQuality);
+    if (activeQuality === settings.quality) return;
+    const higher = stepTier(activeQuality, 1);
+    if (tierRecovery.tryUpgrade(higher, average, player)) applyQualityTier(higher);
   }
 }
 

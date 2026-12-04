@@ -43,7 +43,7 @@ export function createCampaignView({ ui, audio, input, releasePointerLock, reque
       if (ui.briefReward) ui.briefReward.textContent = formatMoney(chapter.reward);
     },
     hideBrief() { ui.brief.classList.add('hidden'); },
-    briefCancelled(chapter) { showToast('暂不接活', `${chapter.title} · 黄圈还在街上`); },
+    briefCancelled(chapter) { showToast('暂不接活', `${chapter.title} · 离开黄圈后可重新接单`); },
     objectiveStarted(chapter, objective) {
       ui.objTitle.textContent = chapter.title;
       ui.objText.textContent = objective.label;

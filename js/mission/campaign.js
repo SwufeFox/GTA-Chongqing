@@ -20,6 +20,7 @@ export function createCampaign(game, services, view) {
     game.mission = null;
     game.currentObjective = null;
     game.pendingChapter = null;
+    game.pendingDebrief = null;
   }
 
   function start(index) {
@@ -57,7 +58,7 @@ export function createCampaign(game, services, view) {
     game.pendingChapter = null;
     game.mission = null;
     game.currentObjective = null;
-    game.markerLock = false;
+    game.markerLock = true;
     game.mode = 'play';
     const current = CHAPTERS[game.chapterIndex];
     if (current) services.setMissionMarker(current);
@@ -135,23 +136,32 @@ export function createCampaign(game, services, view) {
     game.currentObjective = null;
     services.clearCheckpoint();
 
-    // Persist the next chapter before displaying the reward so reloading cannot claim it twice.
-    const nextIndex = chapter.index === 0 ? FIRST_CHAPTER : chapter.index + 1;
-    const finished = nextIndex >= CHAPTERS.length;
-    game.chapterIndex = finished ? CHAPTERS.length : nextIndex;
-    game.mode = 'result';
+    // Persist the reward and the remaining debrief together, before showing the result.
+    game.chapterIndex = chapter.index === 0 ? FIRST_CHAPTER : chapter.index + 1;
+    game.pendingDebrief = 'result';
     services.saveGame();
+    showDebrief(chapter);
+  }
+
+  function chooseDebrief(chapter) {
+    choose(chapter.choiceAfter, () => {
+      game.pendingDebrief = null;
+      game.mission = null;
+      if (chapter.index === 0) game.tutorialDone = true;
+      if (game.chapterIndex >= CHAPTERS.length) finish();
+      else start(game.chapterIndex);
+    });
+  }
+
+  function showDebrief(chapter) {
+    game.mode = 'result';
     view.showSuccess(chapter, () => {
       services.playDialogue(chapter.dialogueOut, () => {
-        const proceed = () => {
-          game.mode = 'play';
-          game.mission = null;
-          if (chapter.index === 0) game.tutorialDone = true;
-          if (finished) finish();
-          else start(nextIndex);
-        };
-        if (chapter.choiceAfter) choose(chapter.choiceAfter, proceed);
-        else proceed();
+        if (chapter.choiceAfter) {
+          game.pendingDebrief = 'choice';
+          services.saveGame();
+        }
+        chooseDebrief(chapter);
       });
     });
   }
@@ -184,6 +194,15 @@ export function createCampaign(game, services, view) {
     const checkpoint = game.savedCheckpoint;
     game.savedCheckpoint = null;
     const chapter = CHAPTERS[game.chapterIndex];
+    const savedDebrief = game.savedDebrief;
+    game.savedDebrief = null;
+    if (savedDebrief) {
+      const completed = CHAPTERS[game.chapterIndex - 1];
+      game.pendingDebrief = savedDebrief;
+      if (savedDebrief === 'choice') chooseDebrief(completed);
+      else showDebrief(completed);
+      return;
+    }
     if (chapter && checkpoint?.chapter === game.chapterIndex) {
       game.mission = { chapter, index: chapter.index, step: checkpoint.step, timer: 0, done: false, checkpoint };
       services.clearMissionMarker();

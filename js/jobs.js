@@ -662,9 +662,10 @@ export function updateJobs(dt) {
   }
 
   // 主任务标记：开车进圈就接活
-  if (G.jobMarker && !G.markerLock) {
+  if (G.jobMarker) {
     const d = Math.hypot(p.x - G.jobMarker.x, p.z - G.jobMarker.z);
-    if (d < 4.5) {
+    if (d >= 4.5) G.markerLock = false;
+    else if (!G.markerLock) {
       const ch = G.jobMarker.chapter;
       G.markerLock = true;
       clearMissionMarker();

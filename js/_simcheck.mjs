@@ -405,5 +405,76 @@ delete oldGame.mission.checkpoint.search;
 check('旧货场存档保留任务步以便恢复时迁移位置', oldSave.saveGame() && newSave.loadGame()
   && newGame.savedCheckpoint?.layout === 0 && newGame.savedCheckpoint.step === 3);
 
+console.log('\n== (ix) 结算和剧情选择的断点续接 ==');
+const { createCampaign } = await import('./mission/campaign.js');
+function debriefCampaign(game, panels) {
+  const { saveGame } = createSaveStore(game, getStorage, catalog);
+  return createCampaign(game, {
+    saveGame,
+    stopActivity() {},
+    setMissionMarker() {},
+    clearMissionMarker() {},
+    clearObjective() {},
+    clearCheckpoint() { game.mission.checkpoint = null; },
+    updateObjective() { return 'done'; },
+    objectiveText() { return ''; },
+    playDialogue(_lines, done) { done(); },
+    raiseStars(stars) { game.wanted += stars; },
+  }, {
+    canShowChoice: true,
+    prepareChapter() {},
+    chapterStarted() {},
+    showObjective() {},
+    objectiveCompleted() {},
+    showSuccess(chapter, next) { panels.result = { chapter, next }; },
+    showChoice(spec, select) { panels.choice = { spec, select }; },
+    choiceMade() {},
+    requestGameLock() {},
+    prepareEnding() {},
+    showEnding(choices) { panels.ending = choices; },
+    storyFinished() {},
+  });
+}
+
+function reloadDebrief(panels) {
+  const game = { player: {} };
+  assert.ok(createSaveStore(game, getStorage, catalog).loadGame());
+  const campaign = debriefCampaign(game, panels);
+  campaign.reset();
+  campaign.resume();
+  return game;
+}
+
+for (const index of [5, 7]) {
+  const chapter = CHAPTERS[index];
+  const game = {
+    chapterIndex: index, mode: 'play', player: {}, money: 100, stats: { jobs: 0 },
+    mission: { chapter, step: chapter.objectives.length - 1 }, currentObjective: {},
+  };
+  debriefCampaign(game, {}).update(1 / 60);
+
+  const result = {};
+  const fromResult = reloadDebrief(result);
+  check(`第 ${index} 单结算时刷新会回到结算，奖励只发一次`,
+    fromResult.mode === 'result' && result.result?.chapter === chapter
+    && fromResult.money === 100 + chapter.reward && fromResult.stats.jobs === 1);
+  result.result?.next();
+
+  const choice = {};
+  const fromChoice = reloadDebrief(choice);
+  check(`第 ${index} 单选择时刷新会直接回到选择`,
+    fromChoice.mode === 'choice' && !choice.result && choice.choice?.spec === chapter.choiceAfter);
+  const option = chapter.choiceAfter.options[0];
+  choice.choice?.select(option);
+  const finished = {};
+  const finalSave = reloadDebrief(finished);
+  check(`第 ${index} 单选择写入存档并继续原剧情`,
+    finalSave.mode === 'play' && finalSave.chapterIndex === index + 1
+    && finalSave.choices[chapter.choiceAfter.key] === option.id && finalSave.choices.expose === option.effect.expose
+    && finalSave.money === 100 + chapter.reward && finalSave.stats.jobs === 1
+    && !finished.result && !finished.choice
+    && (index !== 7 || (fromChoice.mode === 'ending' && choice.ending?.[chapter.choiceAfter.key] === option.id)));
+}
+
 console.log(failures === 0 ? '\n全部通过\n' : `\n${failures} 项失败\n`);
 process.exit(failures === 0 ? 0 : 1);

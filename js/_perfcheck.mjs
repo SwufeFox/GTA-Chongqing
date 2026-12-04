@@ -124,17 +124,17 @@ function tick(record) {
     timed('updateAtmosphere', () => updateAtmosphere(DT, G.timeOfDay));
     timed('updatePeds', () => npc.updatePeds(DT));
     timed('despawnFarPeds', () => npc.despawnFarPeds());
-    timed('maintainPedDensity', () => npc.maintainPedDensity(40));
+    timed('maintainPedDensity', () => npc.maintainPedDensity(40, 2));
   } else {
     city.update(DT, G.timeOfDay);
     updateAtmosphere(DT, G.timeOfDay);
     npc.updatePeds(DT);
     npc.despawnFarPeds();
-    npc.maintainPedDensity(40);
+    npc.maintainPedDensity(40, 2);
   }
 
   if (record) {
-    timed('spawnTraffic', () => veh.spawnTraffic(28));
+    timed('spawnTraffic', () => veh.spawnTraffic(28, 2));
     timed('updateVehicle×N', () => {
       for (const v of G.vehicles) {
         if (v === G.player.inVehicle) continue;
@@ -148,7 +148,7 @@ function tick(record) {
     timed('updateWanted', () => updateWanted(DT));
     timed('updatePaint', () => updatePaint(DT));
   } else {
-    veh.spawnTraffic(28);
+    veh.spawnTraffic(28, 2);
     for (const v of G.vehicles) {
       if (v === G.player.inVehicle) continue;
       if (v.destroyed) continue;
@@ -179,10 +179,8 @@ for (let i = 0; i < STEPS; i++) {
   total.push(s);
 }
 
-/* 与 main.js 的低频维护周期对齐（60 Hz 下的调用间隔步数）：
-   氛围 0.1 s、行人密度 0.5 s、交通 0.25 s、喷漆 0.1 s；
-   其余函数每步都跑。*/
-const EVERY = { updateAtmosphere: 6, maintainPedDensity: 30, spawnTraffic: 15, updatePaint: 6 };
+/* 氛围与喷漆每 6 步一次，行人与车流各每 6 步分批补充。其余函数每步都跑。 */
+const EVERY = { updateAtmosphere: 6, maintainPedDensity: 6, spawnTraffic: 6, updatePaint: 6 };
 const amortized = names.map((n) => avg(samples[n]) / (EVERY[n] || 1));
 const amortizedTotal = amortized.reduce((s, v) => s + v, 0);
 

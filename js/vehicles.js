@@ -1783,8 +1783,7 @@ function spotOccupied(x, z) {
 
 /**
  * 维持玩家附近的路边停车数量（不占 spawnTraffic 的交通配额）。
- * 由 spawnTraffic 每帧调用；内部做了数量封顶 + 补车限频 + 远距回收，
- * 所以每帧成本只有一次 G.vehicles 扫描（停放车只有十几辆）。
+ * 由 spawnTraffic 定期调用，按数量封顶和补车间隔逐辆补齐。
  * @returns {object|null} 本次新停的车
  */
 export function maintainParkedCars(player = G.player, wantedCount = 12) {
@@ -1851,9 +1850,10 @@ export function maintainParkedCars(player = G.player, wantedCount = 12) {
   return null;
 }
 
-export function spawnTraffic(target = 10) {
+export function spawnTraffic(target = 10, spawnLimit = Infinity) {
+  if (spawnLimit <= 0) return;
   const p = G.player;
-  maintainParkedCars(p, PARKED_MAX);
+  const parked = maintainParkedCars(p, PARKED_MAX);
 
   const net = G.roadnet;
   if (!net?.lanes?.length) return;
@@ -1873,7 +1873,7 @@ export function spawnTraffic(target = 10) {
       break;
     }
   }
-  const room = limit - alive;
+  const room = Math.min(limit - alive, spawnLimit - Number(!!parked));
   if (room <= 0) return;
 
   // Use the geometry near the player, including the near end of a long lane.

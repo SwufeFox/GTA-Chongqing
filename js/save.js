@@ -171,6 +171,7 @@ function saveGame(game, getStorage, catalog) {
     assets: snapshotAssets(game.assets),
     tutorialDone: !!game.tutorialDone,
     checkpoint: sanitizeCheckpoint(game.mission?.checkpoint, catalog),
+    pendingDebrief: game.pendingDebrief ?? null,
     quality: st.quality,
     autoQuality: st.autoQuality,
     sens: st.sens,
@@ -235,6 +236,10 @@ function applySave(game, d, getStorage, catalog) {
   game.tutorialDone = !!data.tutorialDone;
   // 章节控制器会用这份检查点接续未完成的任务。
   game.savedCheckpoint = sanitizeCheckpoint(data.checkpoint, catalog);
+  const completed = catalog.chapters[game.chapterIndex - 1];
+  const debrief = data.pendingDebrief;
+  game.savedDebrief = completed && (debrief === 'result' || (debrief === 'choice' && completed.choiceAfter))
+    ? debrief : null;
   const wp = plainObject(data.waypoint);
   game.waypoint = Number.isFinite(num(wp.x, NaN)) && Number.isFinite(num(wp.z, NaN))
     ? { x: num(wp.x, 0), z: num(wp.z, 0) } : null;

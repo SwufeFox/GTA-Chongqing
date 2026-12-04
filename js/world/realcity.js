@@ -12,7 +12,7 @@
 import * as THREE from '../../vendor/three.module.js';
 import {
   MAP_W, MAP_H, CELL, CELL_WATER, CELL_LAND, WORLD_MIN_X, WORLD_MIN_Z, WORLD_W, WORLD_H, WALL_STEP,
-  DISTRICTS, LANDMARKS, START_WORLD,
+  DISTRICTS, LANDMARKS, START_WORLD, districtOf,
 } from '../mapdata.js';
 import { TERRAIN_SUBDIV, bridgeDeckHeightAt, hillsideStairsFor, riverEmbankmentsFor, riverShoreFor, surfaceHeightAt as sampleSurfaceHeight, terrainHeightAt as sampleTerrainHeight } from './terrain.js';
 import { LAND_COVER, landCoverForKind } from './land-cover.js';
@@ -26,6 +26,7 @@ import { addBuildingRoof, addRoofFascia, roofPitch } from './building-roof.js';
 import { createCityVegetation } from './city-vegetation.js';
 import { buildIndexBounds, createChunkCuller } from '../render/chunk-culling.js';
 import { createRailNetwork, sampleTrack } from './rail-network.js';
+import { pickArchetype, buildArchetypeShell } from '../art/chongqing-architecture.js';
 import { CHONGQING_BUILDINGS, addChongqingLandmark } from './chongqing-landmarks.js';
 import { ASPHALT_LIFT, WALK_LIFT } from './streets.js';
 import { texture } from '../assets.js';
@@ -2097,11 +2098,67 @@ export function buildRealCity(scene, map, opts = {}) {
     let hash = 2166136261;
     for (const ch of String(building.id)) hash = Math.imul(hash ^ ch.charCodeAt(0), 16777619) >>> 0;
     const style = buildingStyle(building, height, hash);
+    /* 重庆地域形态：地形、临江、轨道这些信号决定房子长什么样，
+       而不是所有楼都走同一套放样方盒子。 */
+    const context = buildingContext(building, bounds, groundBase, low, high, passage);
+    const archetype = landmark ? null : pickArchetype(building, context);
     buildRejects.ok++;
     const sector = Math.floor((z - WORLD_MIN_Z) / DETAIL_SECTOR_SIZE) * DETAIL_SECTOR_COLS
       + Math.floor((x - WORLD_MIN_X) / DETAIL_SECTOR_SIZE);
     return { building, ring, holes, rings, bounds, x, z, base, height, roofY, eaveY, roof, wallBottom,
-      levels, floorHeight, hash, style, concave, landmark, passage, sector, overhead: wallBottom > high + 5 };
+      levels, floorHeight, hash, style, concave, landmark, passage, sector, archetype, context,
+      overhead: wallBottom > high + 5 };
+  }
+
+  /* ------------------------------------------------------------
+     重庆地域上下文：坡度、离江远近、轨道距离、高差、所属区域
+     ------------------------------------------------------------
+     这些信号决定房子长成什么样：临崖的吊脚楼、顺坡的退台民居、
+     大跨低层的批发市场。坡度取楼四周的地形起伏（高差 / 跨度），
+     离江用岸线距离，轨道距离量到最近的轨道中心线。
+     */
+  function buildingContext(building, bounds, groundBase, low, high, passage) {
+    const cx = Math.floor((bounds.x0 + bounds.x1) * 0.5 - WORLD_MIN_X) / CELL;
+    const cy = Math.floor((bounds.z0 + bounds.z1) * 0.5 - WORLD_MIN_Z) / CELL;
+    const span = Math.max(1, Math.max(bounds.x1 - bounds.x0, bounds.z1 - bounds.z0));
+    const relief = Math.max(0, high - low);
+    const slope = Math.min(1, relief / span);
+    const waterDist = shore ? shore.distance((bounds.x0 + bounds.x1) * 0.5, (bounds.z0 + bounds.z1) * 0.5) : 9999;
+    const nearRiver = waterDist < 120;
+    const aboveRiver = Math.max(0, groundBase - WATER_SURFACE_LIFT);
+    const district = districtOf(map.dist, Math.floor(cx), Math.floor(cy));
+    return {
+      slope,
+      groundRelief: relief,
+      nearRiver,
+      distanceToRiver: waterDist,
+      heightAboveRiver: aboveRiver,
+      districtId: district?.id ?? '',
+      onSteepSlope: slope >= 0.32,
+      terrace: Math.max(0, high - groundBase),
+      distanceToRail: railDistance((bounds.x0 + bounds.x1) * 0.5, (bounds.z0 + bounds.z1) * 0.5),
+      crossesRail: !!passage,
+    };
+  }
+
+  /** 到最近轨道中心线的距离（米）。轨道只有 2 条线，直接线性扫。 */
+  function railDistance(x, z) {
+    let best = 9999;
+    for (const { tracks } of railNetwork) {
+      for (const { points } of tracks) {
+        for (let i = 1; i < points.length; i++) {
+          const a = points[i - 1], b = points[i];
+          const dx = b.x - a.x, dz = b.z - a.z;
+          const len2 = dx * dx + dz * dz;
+          if (len2 < 1e-6) continue;
+          let t = ((x - a.x) * dx + (z - a.z) * dz) / len2;
+          t = clamp(t, 0, 1);
+          const d = Math.hypot(x - (a.x + dx * t), z - (a.z + dz * t));
+          if (d < best) best = d;
+        }
+      }
+    }
+    return best;
   }
 
   function addBuildingCollider(x0, z0, x1, z1, baseY, h) {
@@ -2240,6 +2297,18 @@ export function buildRealCity(scene, map, opts = {}) {
       addBuildingRoof(builder, { ...record, roofY: passage.bottom, roof: null });
       addBuildingRoof(builder, record, passage.top);
     } else if (record.overhead) addBuildingRoof(builder, record, base);
+  }
+
+  /**
+   * 重庆原型的特征几何（架空柱、挑檐、外廊、锯齿顶…）。
+   *
+   * 放在近景细节层而不是主体层：这些特征是站在街上看的东西，
+   * 几百米外只是一层贴图立面。10674 栋楼每栋都生成一遍的话，
+   * 光原型几何就要多出上百万三角面，而远处根本看不见。
+   */
+  function addArchetypeFeatures(builder, record) {
+    if (!record.archetype) return 0;
+    return buildArchetypeShell(builder, record, record.archetype);
   }
 
   function footprintContains(x, z, ring, holes) {
@@ -2645,10 +2714,10 @@ export function buildRealCity(scene, map, opts = {}) {
     delete chunk.meshes[name];
   }
 
-  function installChunkMesh(chunk, name, geo, indexBounds, viewDistance) {
+  function installChunkMesh(chunk, name, geo, indexBounds, viewDistance, material) {
     if (name === 'ground') setTerrainCovered(chunkIndex(chunk.cx, chunk.cy), true);
     removeChunkMesh(chunk, name);
-    const mesh = new THREE.Mesh(geo, chunkMaterials[name]);
+    const mesh = new THREE.Mesh(geo, material || chunkMaterials[name]);
     mesh.name = `${name === 'building' ? 'Buildings' : name}#${chunk.cx},${chunk.cy}`;
     mesh.matrixAutoUpdate = false;
     mesh.castShadow = quality !== 'low' && castsChunkShadow(name);
@@ -2661,12 +2730,12 @@ export function buildRealCity(scene, map, opts = {}) {
     if (mesh.castShadow && nearShadow(chunk)) sun.shadow.needsUpdate = true;
   }
 
-  function* buildChunkMesh(chunk, name, builder) {
+  function* buildChunkMesh(chunk, name, builder, material) {
     const geometry = yield* builder.buildSteps();
     if (!geometry) return false;
     const viewDistance = name === 'details' ? DETAIL_VIEW_DISTANCE : 0;
     const bounds = yield* buildIndexBounds(geometry, viewDistance > 0);
-    installChunkMesh(chunk, name, geometry, bounds, viewDistance);
+    installChunkMesh(chunk, name, geometry, bounds, viewDistance, material);
     return true;
   }
 
@@ -2702,6 +2771,12 @@ export function buildRealCity(scene, map, opts = {}) {
   function* buildChunk(key) {
     const chunk = getOrCreateChunk(key);
     const { cx0, cy0, cx1, cy1 } = chunk;
+    /* 近景块：玩家身边一圈。原型的特征几何只在这里生成。
+       距离用块中心算，和流式加载的半径判定同一套尺度。 */
+    const nearDetail = Math.hypot(
+      WORLD_MIN_X + (chunk.cx + 0.5) * CHUNK_SIZE - playerPos.x,
+      WORLD_MIN_Z + (chunk.cy + 0.5) * CHUNK_SIZE - playerPos.z,
+    ) < CHUNK_SIZE * 1.5;
     const builders = {
       ground: yield* prepareGround(chunk),
       road: new GeoBuilder(true, 'road'), building: new GeoBuilder(true, 'building', true), prop: new GeoBuilder(false),
@@ -2795,6 +2870,11 @@ export function buildRealCity(scene, map, opts = {}) {
     }
     for (const record of buildingsByChunk.get(key) || []) {
       addBuildingShell(builders.building, record);
+      /* 原型的特征几何（架空柱、挑檐、外廊、锯齿顶…）只在近景生成：
+         这些是站在街上看的东西，几百米外只是一层贴图立面。
+         10674 栋楼每栋都生成一遍的话，光原型几何就要多出上百万
+         三角面，而远处根本看不见。 */
+      if (nearDetail) addArchetypeFeatures(builders.building, record);
       if (++work % 24 === 0) yield;
     }
     yield* collectLandcoverTrees(trees, key, WORLD_MIN_X + cx0 * CELL, WORLD_MIN_Z + cy0 * CELL,
@@ -2869,6 +2949,8 @@ export function buildRealCity(scene, map, opts = {}) {
         }
       }
     }
+    /* 细节层照旧用顶点色材质：门、窗、空调机这些小件有自己的颜色，
+       不能被立面贴图盖成窗格。 */
     const builder = new GeoBuilder(false);
     for (const record of buildings) {
       addBuildingDetails(builder, record, streetIndex);

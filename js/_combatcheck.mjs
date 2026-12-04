@@ -63,6 +63,7 @@ const playerApi = await import('./player.js');
 const npc = await import('./npc.js');
 const veh = await import('./vehicles.js');
 const { boardVehicle } = await import('./street.js');
+const { WEAPON_SPECS } = await import('./render/weapons-catalog.js');
 
 let fail = 0;
 const ok = (name, cond, extra = '') => {
@@ -173,8 +174,12 @@ G.npcs = [];
 G.vehicles = [];
 G.ammo.sniper = 20;
 playerApi.setWeapon(p, 'sniper');
-ok('买/装备后可见狙击枪模型', p.gunModels.sniper.visible === true && p.gunModels.smg.visible === false);
-ok('枪口闪光位置 0.52', p.muzzleFlash.position.z === 0.52, `${p.muzzleFlash.position.z}`);
+/* 枪现在按型号建：槽位决定数值，型号决定手里那把的具体外观 */
+ok('装备后挂上具体型号的枪', p.gun.visible === true && !!p.weaponModelId && !!p.weaponModel,
+  `${p.weaponModelId}`);
+ok('型号来自 120 款枪械库', WEAPON_SPECS.some((s) => s.id === p.weaponModelId));
+ok('枪口火光贴着枪口', p.muzzleFlash.position.z > 0.12 && p.muzzleFlash.position.z <= 1.4,
+  `${p.muzzleFlash.position.z}`);
 
 /* 150 米外的守卫（抬高到 400 米避免被地形挡住；不跑 updatePeds） */
 const guard = npc.spawnPed(OPEN.x + 150, OPEN.z, { role: 'guard' });

@@ -10,9 +10,10 @@ import { createFootGait } from './world/locomotion.js';
 import { cancelVehicleTransfer, releaseDriver } from './world/driver.js';
 import { canStepOnSurface, updateVehicleTransfer } from './world/vehicle-transfer.js';
 import { createPlayerModel } from './render/player-model.js';
+import { weaponsOfKind, pickByHash, findWeapon } from './asset-registry.js';
 import {
   posePlayerInVehicle, posePlayerOnFoot, resetPlayerPose,
-  setPlayerWeaponModel, updatePlayerMuzzleFlash,
+  setPlayerWeaponModel, setPlayerWeaponSpec, updatePlayerMuzzleFlash,
 } from './render/player-pose.js';
 
 export { cancelVehicleTransfer };
@@ -27,14 +28,19 @@ const _camRight = new THREE.Vector3();
 const _aimNdc = new THREE.Vector2();
 const _aimRay = new THREE.Raycaster();
 
-/** 武器定义 */
+/** 武器定义
+ *
+ *  slot 是玩法分类（数值、弹药、射速都按它算）；model 是具体型号，
+ *  决定手里那把枪长什么样。两者分开，玩法平衡不动，街上拿到的
+ *  却是 120 款库里的具体一把（M1911、AK-47、M24…）。
+ */
 export const WEAPONS = {
   fists:   { name: '拳头',     dmg: 8,  rate: 0.35, range: 2.6, spread: 0,   auto: false, ammo: null, sfx: 'shot_smg' },
-  pistol:  { name: '手枪',     dmg: 26, rate: 0.22, range: 60,  spread: 0.035, auto: false, ammo: 'pistol', sfx: 'shot' },
-  smg:     { name: '冲锋枪',   dmg: 16, rate: 0.075, range: 48, spread: 0.075, auto: true,  ammo: 'smg', sfx: 'shot_smg' },
-  shotgun: { name: '霰弹枪',   dmg: 12, rate: 0.85, range: 26,  spread: 0.16, auto: false, ammo: 'shotgun', sfx: 'shot_shotgun' },
-  rifle:   { name: '步枪',     dmg: 22, rate: 0.11, range: 70,  spread: 0.045, auto: true, ammo: 'rifle', sfx: 'shot_rifle' },
-  sniper:  { name: '狙击枪',   dmg: 85, rate: 1.2,  range: 200, spread: 0,     auto: false, ammo: 'sniper', sfx: 'shot_sniper' },
+  pistol:  { name: '手枪',     dmg: 26, rate: 0.22, range: 60,  spread: 0.035, auto: false, ammo: 'pistol', sfx: 'shot', models: 'pistol' },
+  smg:     { name: '冲锋枪',   dmg: 16, rate: 0.075, range: 48, spread: 0.075, auto: true,  ammo: 'smg', sfx: 'shot_smg', models: 'smg' },
+  shotgun: { name: '霰弹枪',   dmg: 12, rate: 0.85, range: 26,  spread: 0.16,  auto: false, ammo: 'shotgun', sfx: 'shot_shotgun', models: 'shotgun' },
+  rifle:   { name: '步枪',     dmg: 22, rate: 0.11, range: 70,  spread: 0.045, auto: true, ammo: 'rifle', sfx: 'shot_rifle', models: 'rifle' },
+  sniper:  { name: '狙击枪',   dmg: 85, rate: 1.2,  range: 200, spread: 0,     auto: false, ammo: 'sniper', sfx: 'shot_sniper', models: 'sniper' },
 };
 
 /* ---------- 翻滚（Ctrl）：4 米闪避，前 0.25 秒走 80% ---------- */
@@ -538,7 +544,28 @@ export function setWeapon(p, name) {
     return;
   }
   p.weapon = name;
+  /* 手里那把枪的具体型号：同一槽位每换一个就是另一把真枪
+     （M1911 → 沙漠之鹰 → 格洛克…），数值仍按槽位算。
+     weaponModelId 是型号标识，weaponModel 是建出来的网格。 */
+  p.weaponModelId = assignWeaponModel(p, name);
   setPlayerWeaponModel(p, name);
+  setPlayerWeaponSpec(p, p.weaponModelId ? findWeapon(p.weaponModelId) : null);
+}
+
+/**
+ * 给槽位分配一款具体型号。
+ *
+ * 用玩家位置做种子：同一个拾取点、同一个路口，拿到的永远是同一把，
+ * 存档回放才对得上；换个街区再拿，就是另一把。
+ */
+function assignWeaponModel(p, name) {
+  const def = WEAPONS[name];
+  const kind = def?.models;
+  if (!kind) return null;
+  const list = weaponsOfKind(kind);
+  if (!list.length) return null;
+  const seed = Math.round((p.x || 0) * 7.3 + (p.z || 0) * 3.1);
+  return pickByHash(list, seed, 5)?.id ?? null;
 }
 
 /** 开火：生成子弹或近战判定 */

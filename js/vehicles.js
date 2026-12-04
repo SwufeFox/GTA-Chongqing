@@ -22,6 +22,7 @@ import { G, worldToCell, isDrivableAt, isRoad, isInViewFrustum, surfaceHeightAt 
 import { clamp, lerp, normAngle, angleDiff, makeRng, randRange, randInt, pick, Input, TAU, damp } from './core.js';
 import { isStoryBridgeSurface } from './world/terrain.js';
 import { spawnPed, spawnPedCar } from './npc.js';
+import { vehiclesOfClass, pickByHash } from './asset-registry.js';
 import {
   createVehicleModel, createVehicleModelMotion, applyVehicleDoorPose, applyVehicleModelLOD, tickVehicleModelLOD,
   updateVehicleModel, updateVehicleModelAccessories, turnOffVehicleModelLights,
@@ -342,19 +343,52 @@ function emitSparks(x, y, z, nx, nz, impact) {
    创建 / 网格
    ============================================================ */
 
+/* 玩法类型 → 型号库类别：街上跑的车从库里挑具体一款。
+   玩法数值（极速 / 转向 / 质量）仍按 kind 走，型号只决定外观与尺寸比例，
+   所以加 160 款车不会动到平衡。 */
+const KIND_TO_CLASS = {
+  sedan: 'sedan', sports: 'sports', muscle: 'sedan', suv: 'suv',
+  van: 'van', taxi: 'sedan', truck: 'truck', police: 'police',
+  moto: 'moto', ambulance: 'ambulance',
+};
+
+/* 玩法类型 → 库尺寸的缩放：库里的尺寸是按真实车型给的，
+   玩法那套是「手感尺寸」，两者按比例对齐，碰撞盒才不会跟外形错位。 */
+const KIND_SIZE_SCALE = {
+  sedan: 1.0, sports: 0.96, muscle: 1.05, suv: 1.0,
+  van: 1.0, taxi: 1.04, truck: 1.0, police: 1.0,
+  moto: 1.0, ambulance: 1.0,
+};
+
+/** 给一辆车挑一款具体型号（按位置散列，街上同一段路是同一批车） */
+function pickVehicleSpec(type, x, z) {
+  const cls = KIND_TO_CLASS[type];
+  if (!cls) return null;
+  const list = vehiclesOfClass(cls);
+  if (!list.length) return null;
+  const seed = Math.round((x || 0) * 3.7 + (z || 0) * 5.9);
+  return pickByHash(list, seed, 13) || null;
+}
+
 export function createVehicle(type, x, z, angle = 0, opts = {}) {
   const spec = VEHICLE_TYPES[type] || VEHICLE_TYPES.sedan;
   const maxHp = opts.maxHp || Math.round(70 + spec.mass * 40);
+  const modelSpec = opts.spec || pickVehicleSpec(type, x, z);
 
   const v = {
     type: VEHICLE_TYPES[type] ? type : 'sedan',
     spec,
+    modelSpec,
     x, z, y: opts.y ?? surfaceHeightAt(x, z), angle,
     speed: opts.speed || 0,          // 带符号的前向速度 (m/s)
     vx: 0, vz: 0,
     steer: 0, throttle: 0, brake: 0, handbrake: false,
-    radius: spec.len * 0.42,          // 撞墙判定半径
-    len: spec.len, wid: spec.wid,
+    /* 车身尺寸跟型号走：库里每款的实际尺寸都不同（轿车 4.2 m、
+       面包 5.1 m、卡车 7.4 m），碰撞盒必须跟着外形走，
+       否则会出现「车看着很大、撞上去像小车」。 */
+    radius: (modelSpec ? modelSpec.lengthM : spec.len) * 0.42,
+    len: modelSpec ? modelSpec.lengthM : spec.len,
+    wid: modelSpec ? modelSpec.widthM : spec.wid,
     color: opts.color != null ? opts.color : jitterColor(spec.color),
     roof: opts.roof != null ? opts.roof : spec.roof,
     /* 两色车身的饰条色：下裙/跑车车顶用它，警车统一深色 */
@@ -406,8 +440,8 @@ export function vehicleMesh(v) {
   const g = createVehicleModel({
     kind: v.type, length: v.spec.len, width: v.spec.wid,
     color: v.color, roof: v.roof, trimColor: v.trim,
-    isPolice: !!v.isPolice, isSurveillance: !!v.isSurveillance, headlights: !!v.headlights,
-    plateRng: rng, motion: v.modelMotion,
+    isPolice: !!v.isPolice, isSurveillance: !!v.isSurveillance, headlights: v.headlights,
+    plateRng: rng, motion: v.modelMotion, spec: v.modelSpec,
   });
   v.mesh = g;
   g.position.set(v.x, v.y, v.z);
@@ -1510,7 +1544,12 @@ function aiControl(v, dt, ctx, brakeForce, roadGrip) {
      弧线的出口：连接段是路口里的圆弧，旧写法直接瞄准出口车道的起点，
      掉头时那个点在车身正后方，方向盘会在离路口 9 m 处就打死（实测甩到
      6~14 m 外）。先顺着车道开到弧的入口，上了弧再跟着弧走。 */
-  const look = clamp(6 + Math.abs(v.speed) * 0.55, 7, 18);
+  /* 前视点：越短越早转向，车头贴住车道中线。
+     车越长要越早转 —— 原来固定 6 m 起、18 m 封顶，是按 4.4 m 轿车调的；
+     换成 4.9 m 的长车后同样 18 m 的前视点在弯里已经转不过来，
+     车尾扫出车道 4 m 以上。前视点按车长收一收即可，
+     不用改转向增益（那会连累直线段的稳定性）。 */
+  const look = clamp(6 + Math.abs(v.speed) * 0.55, 7, 18) * clamp(4.6 / Math.max(4.0, v.len), 0.62, 1.05);
   const remain = Math.max(0, laneLen - along);
   const nextRaw = v.trip && v.trip.idx < v.trip.route.length ? v.trip.route[v.trip.idx] : null;
   let nextLane = nextRaw?.isLink ? nextRaw.next : nextRaw;

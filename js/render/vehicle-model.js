@@ -1,5 +1,6 @@
 import * as THREE from '../../vendor/three.module.js';
 import { loftX } from '../shapes.js';
+import { buildVehicleBody } from './vehicle-catalog.js';
 
 const TAU = Math.PI * 2;
 const IMPACT_SHAKE_TIME = 0.36;
@@ -613,12 +614,155 @@ export function createVehicleModelMotion() {
   return { lodAt: -1, lodTier: 2, wheelRoll: 0, impactTime: 0, impactShake: 0 };
 }
 
-/** Build an unparented model from dimensions, colors and equipment. */
+/**
+ * 型号库路径的车辆装配。
+ *
+ * 库负责「这辆车长什么样」：外壳放样、玻璃、灯组、车轮、货斗。
+ * 本模块负责「这辆车在玩法上是什么」：车牌涂装、警灯、顶灯、贴花、门铰链。
+ * 两边分开，库可以自由增加型号而不动玩法代码，玩法也不必为每个车型改几何。
+ */
+function createCatalogVehicleModel({ spec, kind, isPolice, isSurveillance, headlights, plateRng, motion }) {
+  const g = new THREE.Group();
+  const built = buildVehicleBody(spec, { lod: 0 });
+  const parts = built.parts;
+  const L = spec.lengthM, W = spec.widthM;
+  const ud = {
+    glass: parts.glass || null, lights: parts.lights || null, plate: null,
+    wheels: parts.wheels || null, wheelSlots: parts.wheelSlots || null,
+    glowBar: null, siren: null, sirenGroup: null, taxiSign: null, radarDish: null,
+    decals: [], extras: [], motion, doors: null, doorLayers: [], doorsActive: false,
+    trackZ: 0, wheelTube: spec.wheelR * 0.21, wheelR: spec.wheelR,
+    axleBodyHalf: parts.bodyHalfWidth ?? W * 0.42,
+    lampMats: parts.lampMats || null,
+  };
+  /* 朝向换算：库的车头朝 +Z（实测包围盒 Z 长、X 宽），
+     本模块约定车头朝 +X。
+     几何整体转 90°，轮位数据换算一次 —— 两者必须一起做：
+     轮的 InstancedMesh 在几何里（跟着旋转），
+     而轮位数据是纯数值（要手动换），只做一半轮子就会对不上。 */
+  if (parts.wheelSlots?.length) {
+    ud.wheelSlots = parts.wheelSlots.map((slot) => ({
+      x: slot.z, y: slot.y, z: slot.x, front: slot.front, mirror: slot.mirror,
+    }));
+  }
+  built.group.rotation.y = Math.PI / 2;
+  /* 库已经把外壳、玻璃、灯组、车轮装进自己的 group。
+     直接把整个 group 挂进来（不要把 children 一个个搬出来）：
+     搬运会丢掉 group 上的旋转与层级，trim / lights 这些
+     按 +Z 摆的部件就会横过来，车身看起来是侧躺的。 */
+  g.add(built.group);
+
+  /* 车门铰链：库提供门板与前门玻璃，铰链原点落在门缝前缘。
+     applyVehicleDoorPose 只管转 rotation.y。铰链已经挂在库的 group 里，
+     这里只要把它登记进 ud.doors，不要再往 g 里加（会脱离库的坐标系）。 */
+  if (parts.doors?.length === 2) {
+    ud.doors = parts.doors.map((hinge, index) => {
+      const bounds = parts.doorBounds?.[index] || null;
+      if (bounds) {
+        /* 门把手按门板实际范围摆，不靠手写偏移 */
+        const handle = new THREE.Vector3(
+          (bounds.xMin + bounds.xMax) * 0.5,
+          bounds.yMin + (bounds.yMax - bounds.yMin) * 0.45,
+          bounds.zMax,
+        );
+        hinge.userData.handle = handle.sub(hinge.position);
+      }
+      return hinge;
+    });
+  }
+
+  const roofTop = spec.heightM;
+
+  /* --- 前后车牌：按规格尺寸摆 --- */
+  const plateMat = plateMaterial(kind, plateRng);
+  const plateParts = [
+    { geo: new THREE.PlaneGeometry(0.48, 0.15), x: -L * 0.49 - 0.085, y: spec.clearanceM + 0.42, rotY: -Math.PI / 2 },
+    { geo: new THREE.PlaneGeometry(0.46, 0.13), x: L * 0.49 + 0.085, y: spec.clearanceM + 0.34, rotY: Math.PI / 2 },
+  ];
+  const plate = new THREE.Mesh(mergeParts(plateParts), plateMat);
+  plate.userData.noShadow = true;
+  g.add(plate);
+  ud.plate = plate;
+
+  /* --- 警灯 / 顶灯 / 贴花：玩法信息，跟具体车型无关 --- */
+  const addSideDecals = (texKey, lenRatio = 0.48, h = 0.38, yPos = 0.64) => {
+    let mat = decalMatCache[texKey];
+    if (!mat) {
+      mat = new THREE.MeshBasicMaterial({ map: getLiveryTexture(texKey), transparent: true, depthWrite: false });
+      mat.userData.shared = true;
+      decalMatCache[texKey] = mat;
+    }
+    const zOff = W * 0.49 + 0.014;
+    const xPos = -L * 0.02;
+    const w = L * lenRatio;
+    const parts2 = [];
+    for (const sign of [-1, 1]) {
+      const geo = new THREE.PlaneGeometry(w, h);
+      parts2.push({ geo, x: xPos, y: yPos, z: sign * zOff, rotY: sign > 0 ? 0 : Math.PI });
+    }
+    const decal = new THREE.Mesh(mergeParts(parts2), mat);
+    decal.userData.noShadow = true;
+    g.add(decal);
+    ud.decals.push(decal);
+    ud.extras.push(decal);
+  };
+
+  if (spec.hasTaxiSign) {
+    const sign = new THREE.Mesh(
+      new THREE.BoxGeometry(0.42, 0.24, 0.96),
+      new THREE.MeshStandardMaterial({ map: getLiveryTexture('taxiSign'), roughness: 0.45, emissive: 0x604008, emissiveIntensity: 0.75 })
+    );
+    sign.position.set(-L * 0.04, roofTop + 0.13, 0);
+    g.add(sign);
+    ud.taxiSign = sign;
+    ud.extras.push(sign);
+  }
+
+  if (spec.hasLightBar || spec.hasSiren || isPolice) {
+    const redMat = new THREE.MeshStandardMaterial({ color: 0x5a0d0d, emissive: 0xff2020, emissiveIntensity: 0 });
+    const blueMat = new THREE.MeshStandardMaterial({ color: 0x0d0d5a, emissive: 0x2060ff, emissiveIntensity: 0 });
+    const bar = new THREE.Group();
+    const midBridge = new THREE.Mesh(new THREE.BoxGeometry(0.30, 0.12, 0.26), trimMat);
+    const r1 = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.16, 0.42), redMat);
+    const b1 = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.16, 0.42), blueMat);
+    r1.position.set(0, 0, 0.26);
+    b1.position.set(0, 0, -0.26);
+    bar.add(midBridge, r1, b1);
+    bar.position.set(-L * 0.04, roofTop + 0.12, 0);
+    g.add(bar);
+    ud.siren = [redMat, blueMat];
+    ud.sirenGroup = bar;
+    if (isPolice) addSideDecals('police', 0.48, 0.34, spec.heightM * 0.42);
+  }
+
+  if (spec.hasRoofRack) {
+    const rack = new THREE.Mesh(
+      new THREE.BoxGeometry(L * 0.34, 0.05, W * 0.72),
+      new THREE.MeshStandardMaterial({ color: 0x23262b, roughness: 0.5, metalness: 0.5 })
+    );
+    rack.position.set(-L * 0.06, roofTop + 0.05, 0);
+    rack.userData.noShadow = false;
+    g.add(rack);
+    ud.extras.push(rack);
+  }
+
+  g.traverse((o) => { if (o.isMesh) { o.castShadow = !o.userData.noShadow; o.receiveShadow = false; } });
+  g.userData.vparts = ud;
+  return g;
+}
+
+/** Build an unparented model from dimensions, colors and equipment.
+ *
+ * 传 spec 时走「型号库」路径：外壳、玻璃、灯组、车轮由 160 款车型库生成，
+ * 玩法挂点（车门铰链、警灯、顶灯、贴花、牌照）仍由本模块负责。
+ * 不传 spec 就是原来的按 kind 手工建模，两条路并存互不影响。
+ */
 export function createVehicleModel({
   kind, length: L, width: W, color, roof, trimColor,
   isPolice = kind === 'police', isSurveillance = false, headlights = true,
-  plateRng = Math.random, motion = createVehicleModelMotion(),
+  plateRng = Math.random, motion = createVehicleModelMotion(), spec = null,
 }) {
+  if (spec) return createCatalogVehicleModel({ spec, kind, isPolice, isSurveillance, headlights, plateRng, motion });
   const g = new THREE.Group();
   const wR = WHEEL_R_BY_KIND[kind] ?? WHEEL_R;
 
@@ -1483,12 +1627,19 @@ export function applyVehicleDoorPose(mesh, side, open) {
   const active = swing > 0;
   if (active !== ud.doorsActive) {
     ud.doorsActive = active;
-    for (const door of ud.doors) {
-      door.visible = active;
-      if (!active) door.rotation.y = 0;
-    }
-    for (const { mesh: layer, fixedCount } of ud.doorLayers) {
-      layer.geometry.setDrawRange(0, active ? fixedCount : Infinity);
+    /* 门板常态可见（它就是车身的一部分，关着时也要显示）。
+       旧的手工建模把门板合批进车身，所以要靠可见性切换；
+       型号库路径的门板是独立网格，隐藏会让车门凭空消失。 */
+    if (ud.doorLayers.length) {
+      for (const door of ud.doors) {
+        door.visible = active;
+        if (!active) door.rotation.y = 0;
+      }
+      for (const { mesh: layer, fixedCount } of ud.doorLayers) {
+        layer.geometry.setDrawRange(0, active ? fixedCount : Infinity);
+      }
+    } else if (!active) {
+      for (const door of ud.doors) door.rotation.y = 0;
     }
   }
   if (active) {
@@ -1589,7 +1740,10 @@ export function updateVehicleModel(mesh, dt, speed, steerAngle, headlights, brak
     const lampState = brakeLight ? 2 : (effHead ? 1 : 0);
     if (ud.lampState !== lampState) {
       ud.lampState = lampState;
-      ud.lights.material = lampState === 2 ? lampBrakeMat : lampState === 1 ? lampMat : lampOffMat;
+      /* 灯组材质按路径不同：手工建模用本模块的共享材质，
+         型号库路径用库里随车带来的那套（同样是共享材质）。 */
+      const mats = ud.lampMats || { on: lampMat, brake: lampBrakeMat, off: lampOffMat };
+      ud.lights.material = lampState === 2 ? mats.brake : lampState === 1 ? mats.on : mats.off;
     }
   }
   return true;
@@ -1598,7 +1752,8 @@ export function updateVehicleModel(mesh, dt, speed, steerAngle, headlights, brak
 export function turnOffVehicleModelLights(mesh) {
   const ud = mesh.userData.vparts;
   if (!ud?.lights) return;
-  ud.lights.material = lampOffMat;
+  const mats = ud.lampMats || { on: lampMat, brake: lampBrakeMat, off: lampOffMat };
+  ud.lights.material = mats.off;
   ud.lampState = 0;
 }
 

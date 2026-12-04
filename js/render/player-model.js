@@ -446,122 +446,12 @@ export function createPlayerModel() {
 
   /* --- 三把独立 3D 枪械模型（局部 +Z 为枪口前方） --- */
   const gun = new THREE.Group();
-  const matGunDark = new THREE.MeshStandardMaterial({ color: 0x1c1f26, roughness: 0.36, metalness: 0.72, emissive: 0x06080b });
-  const matGunGrip = new THREE.MeshStandardMaterial({ color: 0x16171d, roughness: 0.85, metalness: 0.06, emissive: 0x050507 });
-  const matGunSteel = new THREE.MeshStandardMaterial({ color: 0x5c6475, roughness: 0.26, metalness: 0.82 });
-  const matWood = new THREE.MeshStandardMaterial({ color: 0x4f301e, roughness: 0.72, metalness: 0.05 });
-  const matOptic = new THREE.MeshBasicMaterial({ color: 0x3df0ff, toneMapped: false });
-
-  const pistolModel = new THREE.Group();
-  {
-    const slide = new THREE.Mesh(new THREE.BoxGeometry(0.046, 0.042, 0.24), matGunSteel);
-    slide.position.set(0, 0.024, 0.04);
-    const frame = new THREE.Mesh(new THREE.BoxGeometry(0.042, 0.030, 0.21), matGunDark);
-    frame.position.set(0, -0.006, 0.025);
-    const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.011, 0.011, 0.04, 8), matGunDark);
-    barrel.rotation.x = Math.PI / 2;
-    barrel.position.set(0, 0.022, 0.17);
-    const grip = new THREE.Mesh(new THREE.BoxGeometry(0.038, 0.115, 0.052), matGunGrip);
-    grip.position.set(0, -0.068, -0.045);
-    grip.rotation.x = 0.22;
-    const guard = new THREE.Mesh(new THREE.BoxGeometry(0.016, 0.028, 0.048), matGunDark);
-    guard.position.set(0, -0.030, 0.018);
-    const sight = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.012, 0.014), matOptic);
-    sight.position.set(0, 0.049, 0.14);
-    pistolModel.add(slide, frame, barrel, grip, guard, sight);
-  }
-
-  const smgModel = new THREE.Group();
-  {
-    const rec = new THREE.Mesh(new THREE.BoxGeometry(0.058, 0.072, 0.28), matGunDark);
-    rec.position.set(0, 0.022, 0.03);
-    const shroud = new THREE.Mesh(new THREE.CylinderGeometry(0.026, 0.028, 0.14, 10), matGunSteel);
-    shroud.rotation.x = Math.PI / 2;
-    shroud.position.set(0, 0.026, 0.23);
-    const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.06, 8), matGunDark);
-    barrel.rotation.x = Math.PI / 2;
-    barrel.position.set(0, 0.026, 0.32);
-    const mag = new THREE.Mesh(new THREE.BoxGeometry(0.034, 0.155, 0.046), matGunDark);
-    mag.position.set(0, -0.085, 0.11);
-    mag.rotation.x = -0.18;
-    const grip = new THREE.Mesh(new THREE.BoxGeometry(0.040, 0.115, 0.050), matGunGrip);
-    grip.position.set(0, -0.065, -0.06);
-    grip.rotation.x = 0.20;
-    const foregrip = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.075, 0.034), matGunGrip);
-    foregrip.position.set(0, -0.048, 0.20);
-    const opticFrame = new THREE.Mesh(new THREE.BoxGeometry(0.034, 0.026, 0.052), matGunSteel);
-    opticFrame.position.set(0, 0.070, 0.03);
-    const opticDot = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.012, 0.054), matOptic);
-    opticDot.position.set(0, 0.072, 0.03);
-    const stock = new THREE.Mesh(new THREE.BoxGeometry(0.026, 0.065, 0.13), matGunSteel);
-    stock.position.set(0, 0.015, -0.16);
-    smgModel.add(rec, shroud, barrel, mag, grip, foregrip, opticFrame, opticDot, stock);
-    smgModel.visible = false;
-  }
-
-  const shotgunModel = new THREE.Group();
-  {
-    const rec = new THREE.Mesh(new THREE.BoxGeometry(0.060, 0.076, 0.24), matGunDark);
-    rec.position.set(0, 0.018, 0.02);
-    const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.017, 0.42, 10), matGunSteel);
-    barrel.rotation.x = Math.PI / 2;
-    barrel.position.set(0, 0.034, 0.34);
-    const tube = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.014, 0.36, 10), matGunDark);
-    tube.rotation.x = Math.PI / 2;
-    tube.position.set(0, 0.002, 0.31);
-    const pump = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.028, 0.17, 10), matWood);
-    pump.rotation.x = Math.PI / 2;
-    pump.position.set(0, 0.002, 0.26);
-    const stock = new THREE.Mesh(new THREE.BoxGeometry(0.048, 0.095, 0.24), matWood);
-    stock.position.set(0, -0.015, -0.20);
-    stock.rotation.x = 0.14;
-    const grip = new THREE.Mesh(new THREE.BoxGeometry(0.042, 0.10, 0.048), matGunGrip);
-    grip.position.set(0, -0.058, -0.05);
-    grip.rotation.x = 0.24;
-    const bead = new THREE.Mesh(new THREE.BoxGeometry(0.010, 0.012, 0.014), matOptic);
-    bead.position.set(0, 0.052, 0.54);
-    const pad = new THREE.Mesh(new THREE.BoxGeometry(0.050, 0.100, 0.022), matGunGrip);
-    pad.position.set(0, -0.032, -0.32);
-    pad.rotation.x = 0.14;
-    const shield = new THREE.Mesh(new THREE.BoxGeometry(0.038, 0.020, 0.24), matGunDark);
-    shield.position.set(0, 0.048, 0.28);
-    shotgunModel.add(rec, barrel, tube, pump, stock, grip, bead, pad, shield);
-    shotgunModel.visible = false;
-  }
-
-  // 步枪：直接复用冲锋枪网格（不加几何），只拉长枪身
-  const rifleModel = smgModel.clone();
-  rifleModel.scale.set(1, 1, 1.35);
-  rifleModel.visible = false;
-
-  // 狙击枪：更长的枪身 + 一个简易瞄准镜（共享冲锋枪几何，不加新材质）
-  const sniperModel = smgModel.clone();
-  sniperModel.scale.set(1, 1, 1.6);
-  {
-    const scope = new THREE.Mesh(new THREE.CylinderGeometry(0.020, 0.024, 0.14, 10), matGunDark);
-    scope.rotation.x = Math.PI / 2;
-    scope.position.set(0, 0.086, 0.04);
-    const lens = new THREE.Mesh(new THREE.BoxGeometry(0.020, 0.020, 0.012), matOptic);
-    lens.position.set(0, 0.086, 0.115);
-    const mountA = new THREE.Mesh(new THREE.BoxGeometry(0.018, 0.030, 0.020), matGunSteel);
-    mountA.position.set(0, 0.058, -0.01);
-    const mountB = new THREE.Mesh(new THREE.BoxGeometry(0.018, 0.030, 0.020), matGunSteel);
-    mountB.position.set(0, 0.058, 0.09);
-    const hood = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.022, 0.045, 10), matGunDark);
-    hood.rotation.x = Math.PI / 2;
-    hood.position.set(0, 0.086, 0.125);
-    const bipodL = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.014, 0.14), matGunSteel);
-    bipodL.position.set(-0.022, -0.022, 0.22);
-    const bipodR = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.014, 0.14), matGunSteel);
-    bipodR.position.set(0.022, -0.022, 0.22);
-    sniperModel.add(scope, lens, mountA, mountB, hood, bipodL, bipodR);
-  }
-  sniperModel.visible = false;
-
-  gun.add(pistolModel, smgModel, shotgunModel, rifleModel, sniperModel);
-  gun.position.set(0, -0.30, 0.05);
-  gun.rotation.x = Math.PI / 2;
-  gun.visible = false;
+  /* 枪挂点：具体型号的枪由 setPlayerWeaponSpec 动态挂进来，
+     这里只留一个空节点和枪口火光。 */
+  const gunSlot = new THREE.Group();
+  gunSlot.position.set(0, -0.30, 0.05);
+  gunSlot.rotation.x = Math.PI / 2;
+  gunSlot.visible = false;
 
   // 枪口多片星芒火光（开枪瞬间闪烁 45ms）
   const muzzleFlash = new THREE.Group();
@@ -575,10 +465,10 @@ export function createPlayerModel() {
   muzzleFlash.add(mfCore, mfA, mfB, mfC);
   muzzleFlash.position.set(0, 0.024, 0.19);
   muzzleFlash.visible = false;
-  gun.add(muzzleFlash);
+  gunSlot.add(muzzleFlash);
 
   // 挂到右手（肘组下面的手掌位置），跟着前臂一起动
-  arms[1].userData.elbow.add(gun);
+  arms[1].userData.elbow.add(gunSlot);
 
   group.traverse((o) => {
     if (o.isMesh) { o.castShadow = true; o.receiveShadow = false; }
@@ -610,8 +500,9 @@ export function createPlayerModel() {
       ...arms.flatMap((arm) => [arm, arm.userData.elbow])],
     torso: staticMesh(mJacket), head: staticMesh(mSkin),
     hair: staticMesh(mHair), hairBack: staticMesh(mHair),
-    arms, legs, gun,
-    gunModels: { pistol: pistolModel, smg: smgModel, shotgun: shotgunModel, rifle: rifleModel, sniper: sniperModel },
+    arms, legs, gun: gunSlot,
+    gunSlot,
+    gunModels: {},
     muzzleFlash, ring,
   };
 }

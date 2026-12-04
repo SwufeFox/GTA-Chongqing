@@ -1,6 +1,7 @@
 import { Quaternion, Vector3 } from '../../vendor/three.module.js';
 import { angleDiff, clamp, damp, lerp } from '../core.js';
 import { HIP_HEIGHT, poseGroundedFeet, poseTransferFoot, poseTwoLink, releaseFootContacts } from '../world/locomotion.js';
+import { buildWeapon } from './weapons-catalog.js';
 
 const riderHeading = new Quaternion().setFromAxisAngle(new Vector3(0, 1, 0), Math.PI * 0.5);
 const handTarget = new Vector3();
@@ -43,16 +44,34 @@ export function updatePlayerMuzzleFlash(p, dt) {
 }
 
 export function setPlayerWeaponModel(p, name) {
+  /* 枪挂点只有一个（gunSlot），具体型号的枪在它下面。
+     槽位决定数值，型号决定外观 —— 这里只管整把枪的显隐。 */
   p.gun.visible = name !== 'fists';
   p.gun.scale.set(1, 1, 1);
-  if (p.gunModels) {
-    for (const [k, m] of Object.entries(p.gunModels)) m.visible = (k === name);
+}
+
+/**
+ * 换上具体型号的枪：手里那把是 120 款库里的一把真枪（M1911、AK-47…）。
+ *
+ * 型号没变（同一槽位同一位置）就不重建几何；换了才换网格。
+ * 枪口火光的位置按型号的实际长度摆，否则短管的枪火光会飘到枪管前面。
+ */
+export function setPlayerWeaponSpec(p, spec) {
+  if (!p.gunSlot) return;
+  if (p.weaponSpecId === spec?.id) return;
+  p.weaponSpecId = spec?.id ?? null;
+  /* 先摘掉旧的：型号枪自己带材质与网格，留在场景里只会白占 draw call */
+  for (const child of [...p.gunSlot.children]) {
+    if (child === p.muzzleFlash) continue;
+    p.gunSlot.remove(child);
   }
-  if (p.muzzleFlash) {
-    p.muzzleFlash.position.z = name === 'shotgun' ? 0.56
-      : name === 'rifle' ? 0.42
-      : name === 'sniper' ? 0.52
-      : name === 'smg' ? 0.34 : 0.19;
+  if (!spec) return;
+  const model = buildWeapon(spec, { lod: 0 });
+  model.visible = true;
+  p.gunSlot.add(model);
+  p.weaponModel = model;
+  if (p.muzzleFlash && spec.lengthM) {
+    p.muzzleFlash.position.z = Math.max(0.12, spec.lengthM * 0.92);
   }
 }
 

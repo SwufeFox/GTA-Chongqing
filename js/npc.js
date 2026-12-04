@@ -13,6 +13,8 @@ import { getLastKnownPos, hasClearSight, policeCanSeePlayer } from './wanted.js'
 import { spawnBullet } from './combat.js';
 import { ASPHALT_HALF } from './world/streets.js';
 import { MAP_W } from './mapdata.js';
+import { PED_SPECS, buildPed } from './render/ped-catalog.js';
+import { hashUnit } from './asset-registry.js';
 
 const rng = makeRng(5150077);
 
@@ -820,13 +822,33 @@ export function pedMesh(ped) {
   if (!ped) return null;
   if (!ped.mesh) {
     const role = ped.role || (ped.isCop ? 'cop' : ped.isGuard ? 'guard' : 'civilian');
-    const mesh = makePedMesh(ped.tint, role);
+    /* 平民走 200 人型号库：街上的人各有各的样子，不再是同一张脸换颜色。
+       警员与守卫是玩法角色，保留原有的阵营剪影（制服、警帽、枪）。 */
+    const mesh = role === 'civilian'
+      ? catalogPedMesh(ped)
+      : makePedMesh(ped.tint, role);
     mesh.position.set(ped.x, ped.y ?? 0, ped.z);
     mesh.rotation.y = ped.angle;
     ped.mesh = mesh;
     if (G.scene) G.scene.add(mesh);
   }
   return ped.mesh;
+}
+
+/** 按行人的 id 稳定挑一款型号：同一个人刷新出来还是同一张脸 */
+function specOfPed(pedId) {
+  if (!PED_SPECS.length) return null;
+  const seed = (pedId || 1) * 2654435761;
+  return PED_SPECS[Math.floor(hashUnit(seed, 29) * PED_SPECS.length) % PED_SPECS.length];
+}
+
+/** 按行人的 id 稳定挑一款型号：同一个人刷新出来还是同一张脸 */
+function catalogPedMesh(ped) {
+  const spec = ped.modelSpec || specOfPed(ped.id);
+  ped.modelSpec = spec;
+  const model = spec ? buildPed(spec, { lod: 0 }) : null;
+  if (model) return model;
+  return makePedMesh(ped.tint, 'civilian');
 }
 
 /* ---------------- 生成 ---------------- */
@@ -861,19 +883,22 @@ export function spawnPed(x, z, opts = {}) {
   }
 
   const y = surfaceHeightAt(x, z, opts.nearY);
-  const mesh = makePedMesh(opts.tint, role);
+  const pedId = nextPedId++;
+  const modelSpec = role === 'civilian' ? specOfPed(pedId) : null;
+  /* 平民用 200 人型号库：街上的人各有各的样子，不再是同一张脸换颜色。
+     警员与守卫是玩法角色，保留原有的阵营剪影（制服、警帽、枪）。 */
+  const mesh = modelSpec ? buildPed(modelSpec, { lod: 0 }) : makePedMesh(opts.tint, role);
   mesh.position.set(x, y, z);
   G.scene.add(mesh);
 
   /* 性格：抽烟的、以及另外约两成人愿意在街上闲站，其余慢慢走 */
   const loiter = role === 'civilian' && (!!mesh.userData.smoke || rng() < 0.22);
 
-  const pedId = nextPedId++;
-
   const ped = {
     mesh,
     id: pedId,
     role,
+    modelSpec,
     x, y, z,
     angle: rng() * Math.PI * 2,
     speed: 0,

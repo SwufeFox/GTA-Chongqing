@@ -2,3 +2,4 @@ node_modules/
 .locks/
 .headless-profile/
 dist/
+.tmp/

@@ -1,5 +1,9 @@
 import * as THREE from '../../vendor/three.module.js';
 import { loftY, roundedBox, mergeGeos } from '../shapes.js';
+import {
+  loftProfile, paramSurface, buildHead, buildHairCap, jointBall, skullPoint,
+  SKULL_PROFILE, FACE,
+} from './ped-form.js';
 import { HIP_HEIGHT, THIGH_LENGTH, SHIN_LENGTH } from '../world/locomotion.js';
 
 export function createPlayerModel() {
@@ -91,53 +95,55 @@ export function createPlayerModel() {
 
   /* --- 躯干：腰窄胸宽，肩头分两折收成斜面（正面看是溜肩而不是平顶） --- */
   put(mJacket, loftY([
-    { y: 0.845, hw: 0.178, hd: 0.113 },
-    { y: 0.940, hw: 0.160, hd: 0.103 },  // 收腰：比肩窄 30%
-    { y: 1.020, hw: 0.162, hd: 0.105 },
-    { y: 1.130, hw: 0.184, hd: 0.121 },
-    { y: 1.250, hw: 0.206, hd: 0.136 },
-    { y: 1.335, hw: 0.220, hd: 0.142 },  // 胸
-    { y: 1.395, hw: 0.228, hd: 0.134 },  // 肩线最宽
-    { y: 1.432, hw: 0.204, hd: 0.120 },  // 斜肩第一折
-    { y: 1.462, hw: 0.152, hd: 0.104 },  // 斜肩第二折
-    { y: 1.494, hw: 0.112, hd: 0.090 },  // 立领根部
+    { y: 0.845, hw: 0.168, hd: 0.110 },  // 夹克下摆
+    { y: 0.930, hw: 0.163, hd: 0.106 },
+    { y: 1.010, hw: 0.150, hd: 0.099 },  // 收腰：明显比肩窄
+    { y: 1.090, hw: 0.156, hd: 0.105 },
+    { y: 1.180, hw: 0.168, hd: 0.115 },
+    { y: 1.270, hw: 0.180, hd: 0.129 },
+    { y: 1.340, hw: 0.186, hd: 0.135 },  // 胸腔最厚
+    { y: 1.392, hw: 0.182, hd: 0.127 },
+    { y: 1.418, hw: 0.166, hd: 0.115 },  // 肩峰
+    { y: 1.440, hw: 0.118, hd: 0.104 },  // 斜肩第一折：颈根 → 肩峰
+    { y: 1.468, hw: 0.072, hd: 0.088 },  // 斜肩第二折
+    { y: 1.494, hw: 0.058, hd: 0.062 },  // 立领根部
   ], 20));
 
   /* 夹克下摆与双肩拼接片 */
   put(mLeather, loftY([
-    { y: 0.842, hw: 0.182, hd: 0.117 },
-    { y: 0.876, hw: 0.180, hd: 0.116 },
+    { y: 0.842, hw: 0.172, hd: 0.114 },
+    { y: 0.876, hw: 0.170, hd: 0.113 },
   ], 20));
   for (const side of [-1, 1]) {
-    put(mLeather, roundedBox(0.115, 0.036, 0.145, 0.014, 2), {
-      x: side * 0.165, y: 1.425, z: -0.005, rz: -side * 0.22,
+    put(mLeather, roundedBox(0.105, 0.036, 0.140, 0.014, 2), {
+      x: side * 0.150, y: 1.412, z: -0.005, rz: -side * 0.22,
     });
   }
 
   /* 内搭高领 + 赛博高立领 + 青色滚边。
      立领顶只到 1.500，上面留出 5 cm 脖子，下巴和领口之间不再糊成一块。 */
   put(mInner, loftY([
-    { y: 1.380, hw: 0.090, hd: 0.075 },
-    { y: 1.478, hw: 0.078, hd: 0.070 },
+    { y: 1.330, hw: 0.062, hd: 0.056 },
+    { y: 1.452, hw: 0.058, hd: 0.053 },
   ], 14));
   put(mJacket, loftY([
-    { y: 1.436, hw: 0.108, hd: 0.092 },
-    { y: 1.474, hw: 0.106, hd: 0.091 },
-    { y: 1.500, hw: 0.112, hd: 0.096 },   // 立领口沿略外翻
+    { y: 1.398, hw: 0.072, hd: 0.062 },
+    { y: 1.436, hw: 0.070, hd: 0.060 },
+    { y: 1.462, hw: 0.074, hd: 0.064 },   // 立领口沿略外翻
   ], 14));
   put(mStripe, loftY([
-    { y: 1.494, hw: 0.114, hd: 0.098 },
-    { y: 1.504, hw: 0.114, hd: 0.098 },
+    { y: 1.456, hw: 0.076, hd: 0.066 },
+    { y: 1.466, hw: 0.076, hd: 0.066 },
   ], 14));
 
   /* 战术腰带 + 金属扣 + 左右工具腰包 */
   put(mLeather, loftY([
-    { y: 0.935, hw: 0.178, hd: 0.118 },
-    { y: 0.990, hw: 0.176, hd: 0.118 },
+    { y: 0.935, hw: 0.166, hd: 0.112 },
+    { y: 0.990, hw: 0.164, hd: 0.112 },
   ], 20));
-  put(mMetal, roundedBox(0.064, 0.048, 0.022, 0.006, 2), { y: 0.962, z: 0.122 });
-  put(mLeather, roundedBox(0.062, 0.110, 0.068, 0.012, 2), { x: -0.188, y: 0.935, z: 0.01 });
-  put(mLeather, roundedBox(0.056, 0.095, 0.062, 0.012, 2), { x: 0.186, y: 0.940, z: -0.02 });
+  put(mMetal, roundedBox(0.064, 0.048, 0.022, 0.006, 2), { y: 0.962, z: 0.118 });
+  put(mLeather, roundedBox(0.062, 0.110, 0.068, 0.012, 2), { x: -0.176, y: 0.935, z: 0.01 });
+  put(mLeather, roundedBox(0.056, 0.095, 0.062, 0.012, 2), { x: 0.174, y: 0.940, z: -0.02 });
 
   /* 骨盆 */
   put(mPants, loftY([
@@ -149,13 +155,13 @@ export function createPlayerModel() {
 
   /* 机能马甲 + 背部赛博标线 + 斜挎短波电台 */
   put(mVest, loftY([
-    { y: 1.005, hw: 0.181, hd: 0.121 },
-    { y: 1.120, hw: 0.197, hd: 0.133 },
-    { y: 1.240, hw: 0.214, hd: 0.145 },
-    { y: 1.350, hw: 0.228, hd: 0.148 },
+    { y: 1.005, hw: 0.160, hd: 0.112 },
+    { y: 1.120, hw: 0.168, hd: 0.121 },
+    { y: 1.240, hw: 0.176, hd: 0.130 },
+    { y: 1.350, hw: 0.180, hd: 0.132 },
   ], 20));
-  put(mStripe, roundedBox(0.018, 0.24, 0.014, 0.004, 1), { x: 0, y: 1.22, z: -0.148 });
-  put(mStripe, roundedBox(0.14, 0.016, 0.014, 0.004, 1), { x: 0, y: 1.33, z: -0.148 });
+  put(mStripe, roundedBox(0.018, 0.24, 0.014, 0.004, 1), { x: 0, y: 1.22, z: -0.138 });
+  put(mStripe, roundedBox(0.14, 0.016, 0.014, 0.004, 1), { x: 0, y: 1.33, z: -0.138 });
   put(mLeather, roundedBox(0.044, 0.48, 0.295, 0.012, 2), { x: 0.01, y: 1.19, z: 0.0, rz: -0.62 });
   put(mMetal, roundedBox(0.056, 0.115, 0.036, 0.008, 2), { x: -0.088, y: 1.255, z: 0.152, rz: 0.18 });
   put(mMetal, new THREE.CylinderGeometry(0.005, 0.006, 0.11, 6), { x: -0.108, y: 1.345, z: 0.152, rz: 0.18 });
@@ -209,137 +215,117 @@ export function createPlayerModel() {
   put(mLeather, roundedBox(0.080, 0.024, 0.070, 0.008, 2), { x: 0.180, y: 0.906, z: -0.022 });
   put(mMetal, roundedBox(0.020, 0.014, 0.010, 0.004, 1), { x: 0.180, y: 0.892, z: -0.056 });
 
-  /* 脖子：从立领里伸出来，顶到下巴（1.548）里 1.8 cm */
-  put(mSkin, new THREE.CylinderGeometry(0.052, 0.060, 0.104, 12), { y: 1.514 });
+  /* 脖子：从立领里伸出来，顶到下巴里 */
+  put(mSkin, new THREE.CylinderGeometry(0.046, 0.054, 0.110, 12), { y: 1.478 });
 
-  /* 头：颅骨 + 下颌的连续放样。下巴 1.548、眼线 1.664、颅顶 1.798
-     （头顶到下巴 0.25 m ≈ 身高 1/7.2，正面不显大头） */
-  put(mSkin, loftY([
-    { y: 1.548, hw: 0.050, hd: 0.056 },
-    { y: 1.572, hw: 0.074, hd: 0.082 },   // 下颌
-    { y: 1.598, hw: 0.085, hd: 0.094 },   // 脸颊
-    { y: 1.630, hw: 0.093, hd: 0.100 },
-    { y: 1.664, hw: 0.097, hd: 0.103 },   // 眼线
-    { y: 1.702, hw: 0.095, hd: 0.101 },
-    { y: 1.744, hw: 0.086, hd: 0.092 },
-    { y: 1.782, hw: 0.062, hd: 0.066 },
-    { y: 1.798, hw: 0.030, hd: 0.034 },   // 颅顶收口
-  ], 20));
+  /* --- 头：与 NPC 共用同一套颅骨原语（js/render/ped-form.js）---
+     身高 1.80：下巴 1.562、眼线 1.690、颅顶 1.792。
+     颅骨是倒卵形（颅顶收进去、后脑饱满、颧骨最宽、下颌收窄），
+     五官是长在颅面上的体积，不是贴片。 */
+  const PH = 1.80;
+  const P_CHIN = 0.845 * PH;
+  const P_CROWN = PH - 0.008;
+  const head = buildHead({ chinY: P_CHIN, crownY: P_CROWN, H: PH, segs: 20, rings: 14 });
+  put(mSkin, head.geo);
 
-  /* 鼻子：上窄下宽的小楔子，稍微朝下 */
-  put(mSkin, roundedBox(0.030, 0.048, 0.036, 0.012, 2), { y: 1.636, z: 0.096, rx: 0.12 });
-
-  /* 眉骨：一条横向凸起，眼窝就落在它下面 */
-  put(mSkin, roundedBox(0.112, 0.020, 0.028, 0.009, 2), { y: 1.686, z: 0.086 });
-
-  /* 耳朵 */
+  /* 眼窝 + 眼白 + 瞳孔：陷进眼窝的球，略突出窝沿 */
+  const eyeR = 0.0106 * PH;
+  const pupilR = 0.0058 * PH;
   for (const side of [-1, 1]) {
-    put(mSkin, new THREE.SphereGeometry(0.023, 8, 6), {
-      x: side * 0.094, y: 1.646, z: -0.004, sx: 0.55, sy: 1, sz: 0.9,
+    const sm = head.sample(side * FACE.eyeX * PH, FACE.eyeY * PH);
+    if (!sm) continue;
+    const off = (FACE.socketDepth + 0.0016) * PH - eyeR;
+    const ex = sm.x + sm.nx * off;
+    const ey = sm.y + sm.ny * off;
+    const ez = sm.z + sm.nz * off;
+    put(mSocket, new THREE.SphereGeometry(0.0128 * PH, 10, 8), { x: ex, y: ey, z: ez, sy: 0.82, sz: 0.5 });
+    put(mWhite, new THREE.SphereGeometry(eyeR, 10, 8), { x: ex, y: ey, z: ez });
+    put(mEye, new THREE.SphereGeometry(pupilR, 10, 8), {
+      x: ex + sm.nx * (eyeR - pupilR * 0.55),
+      y: ey + sm.ny * (eyeR - pupilR * 0.55),
+      z: ez + sm.nz * (eyeR - pupilR * 0.55),
+      sz: 0.7,
     });
-    /* 耳甲：深一档的皮肤色，侧脸不再是光板 */
-    put(mSocket, new THREE.SphereGeometry(0.011, 6, 4), {
-      x: side * 0.103, y: 1.646, z: -0.002, sx: 0.4, sy: 0.8, sz: 0.8,
+    /* 眉：贴在眉弓上的短条 */
+    const br = head.sample(side * FACE.eyeX * PH * 0.95, (FACE.eyeY + FACE.browDY) * PH);
+    if (br) {
+      put(mHair, roundedBox(0.032 * PH, 0.0068 * PH, 0.011 * PH, 0.003 * PH, 2), {
+        x: br.x, y: br.y, z: br.z - 0.002 * PH,
+        rx: -Math.asin(Math.max(-1, Math.min(1, br.ny))) * 0.7,
+        rz: Math.atan2(br.nx, br.nz) * 0.6 + side * 0.1,
+      });
+    }
+  }
+
+  /* 嘴：一条微凸的弧线 */
+  const mo = head.sample(0, FACE.mouthY * PH);
+  if (mo) {
+    put(mEye, roundedBox(0.032 * PH, 0.007 * PH, 0.013 * PH, 0.003 * PH, 2), {
+      x: mo.x, y: mo.y, z: mo.z - 0.0012 * PH,
+      rx: -Math.asin(Math.max(-1, Math.min(1, mo.ny))),
     });
   }
 
-  /* 颧骨 / 下颌线 / 鼻翼：近景下让脸有明暗结构 */
+  /* 耳朵：贴头侧、后倾、带角度；耳甲深一档，侧脸不再是光板 */
   for (const side of [-1, 1]) {
-    put(mSkin, new THREE.SphereGeometry(0.019, 6, 4), {
-      x: side * 0.058, y: 1.642, z: 0.076, sy: 0.62, sz: 0.72,
+    const ep = skullPoint(SKULL_PROFILE, P_CHIN, P_CROWN, side * Math.PI / 2, 0.50, PH);
+    put(mSkin, new THREE.SphereGeometry(1, 8, 6), {
+      x: ep.x * 0.95, y: ep.y, z: ep.z - 0.005 * PH,
+      sx: 0.0058 * PH, sy: 0.0279 * PH, sz: 0.0171 * PH,
+      rx: 0.20, rz: -side * 0.14,
     });
-    put(mSkin, roundedBox(0.016, 0.032, 0.020, 0.006, 1), {
-      x: side * 0.061, y: 1.596, z: 0.060, rz: -side * 0.22,
-    });
-    put(mSocket, roundedBox(0.009, 0.008, 0.008, 0.003, 1), { x: side * 0.015, y: 1.628, z: 0.097 });
-  }
-  put(mSkin, roundedBox(0.052, 0.020, 0.020, 0.007, 1), { y: 1.566, z: 0.073 });
-
-  /* 下唇：只做很小一块，大了会像胡子 */
-  put(mSkin, roundedBox(0.036, 0.010, 0.016, 0.004, 2), { y: 1.588, z: 0.090 });
-
-  /* 眼窝 + 眼白 + 瞳孔 + 左耳赛博通讯耳麦 */
-  for (const side of [-1, 1]) {
-    put(mSocket, new THREE.SphereGeometry(0.027, 10, 8), {
-      x: side * 0.040, y: 1.667, z: 0.084, sy: 0.72, sz: 0.45,
-    });
-    put(mWhite, new THREE.SphereGeometry(0.019, 10, 8), {
-      x: side * 0.040, y: 1.667, z: 0.087, sx: 1.1, sy: 0.78, sz: 0.55,
-    });
-    put(mEye, new THREE.SphereGeometry(0.012, 10, 8), {
-      x: side * 0.040, y: 1.667, z: 0.092, sz: 0.65,
+    put(mSocket, new THREE.SphereGeometry(1, 6, 4), {
+      x: ep.x * 1.0, y: ep.y, z: ep.z - 0.004 * PH,
+      sx: 0.0030 * PH, sy: 0.0180 * PH, sz: 0.0120 * PH,
     });
   }
-  put(mMetal, roundedBox(0.018, 0.044, 0.036, 0.008, 2), { x: -0.104, y: 1.648, z: 0.006 });
-  put(mStripe, new THREE.BoxGeometry(0.008, 0.014, 0.014), { x: -0.112, y: 1.648, z: 0.012 });
+  put(mMetal, roundedBox(0.018, 0.044, 0.036, 0.008, 2), { x: -0.086, y: 1.648, z: 0.002 });
+  put(mStripe, new THREE.BoxGeometry(0.008, 0.014, 0.014), { x: -0.094, y: 1.648, z: 0.008 });
 
-  /* 嘴线 */
-  put(mEye, roundedBox(0.040, 0.007, 0.014, 0.003, 2), { y: 1.600, z: 0.094 });
-
-  /* 头发：后脑罩 + 束发扣 + 短马尾。
-     颅顶压到 1.800（不再像一顶头盔），耳高处的发壳比耳廓窄 1.7 cm，耳朵露出来。 */
+  /* 头发：贴合颅形的发壳（与 NPC 共用原语）+ 束发扣 + 短马尾。
+     发际线前高后低，颅顶是圆的，不是扣上去的一顶头盔。 */
+  put(mHair, buildHairCap({
+    chinY: P_CHIN, crownY: P_CROWN, H: PH,
+    thickness: 0.012, segs: 16, rings: 6,
+    front: 0.84, side: 0.76, back: 0.62,
+  }), { z: -0.004 });
+  put(mStripe, new THREE.CylinderGeometry(0.022, 0.022, 0.020, 10), { y: 1.640, z: -0.088, rx: Math.PI / 2 - 0.35 });
+  /* 马尾：坐标以发扣为原点，绕发扣向后下方垂。 */
   put(mHair, loftY([
-    { y: 1.552, hw: 0.066, hd: 0.052 },
-    { y: 1.600, hw: 0.086, hd: 0.072 },
-    { y: 1.648, hw: 0.090, hd: 0.088 },   // 耳朵高度：让位给耳廓
-    { y: 1.700, hw: 0.100, hd: 0.096 },
-    { y: 1.748, hw: 0.101, hd: 0.098 },
-    { y: 1.788, hw: 0.090, hd: 0.084 },
-    { y: 1.800, hw: 0.058, hd: 0.052 },
-  ], 16), { z: -0.030 });
-  put(mStripe, new THREE.CylinderGeometry(0.024, 0.024, 0.022, 10), { y: 1.635, z: -0.108, rx: Math.PI / 2 - 0.35 });
-  /* 马尾：坐标以发扣（1.638 / -0.100）为原点，绕发扣向后下方垂。
-     之前整束绕模型原点转 0.28 rad，被甩到脸前 0.22 m，成了浮空黑块。 */
-  put(mHair, loftY([
-    { y: 0.000, hw: 0.018, hd: 0.016 },
-    { y: -0.055, hw: 0.034, hd: 0.026 },
-    { y: -0.130, hw: 0.033, hd: 0.026 },
-    { y: -0.210, hw: 0.016, hd: 0.014 },
-  ], 10), { y: 1.638, z: -0.100, rx: 0.06 });
-
-  /* 头顶盖：底边抬到 1.740，额头露出 5 cm */
-  put(mHair, loftY([
-    { y: 1.740, hw: 0.100, hd: 0.099 },
-    { y: 1.770, hw: 0.096, hd: 0.095 },
-    { y: 1.792, hw: 0.074, hd: 0.074 },
-    { y: 1.802, hw: 0.042, hd: 0.044 },
-  ], 16), { z: -0.004 });
+    { y: 0.000, hw: 0.017, hd: 0.015 },
+    { y: -0.055, hw: 0.032, hd: 0.024 },
+    { y: -0.130, hw: 0.031, hd: 0.024 },
+    { y: -0.205, hw: 0.015, hd: 0.013 },
+  ], 10), { y: 1.642, z: -0.082, rx: 0.06 });
 
   /* 刘海：六撮长度不齐的头发，做出不规则的额头线 */
   const fringe = [
-    [-0.076, 1.748, 0.038, 0.055, 0.18],
-    [-0.046, 1.755, 0.074, 0.066, -0.10],
-    [-0.015, 1.746, 0.089, 0.048, 0.14],
-    [0.017, 1.754, 0.089, 0.060, -0.16],
-    [0.046, 1.746, 0.074, 0.046, 0.08],
-    [0.077, 1.740, 0.038, 0.056, -0.20],
+    [-0.062, 1.748, 0.026, 0.050, 0.18],
+    [-0.038, 1.754, 0.050, 0.060, -0.10],
+    [-0.012, 1.746, 0.058, 0.044, 0.14],
+    [0.014, 1.753, 0.058, 0.055, -0.16],
+    [0.038, 1.746, 0.050, 0.042, 0.08],
+    [0.063, 1.740, 0.024, 0.050, -0.20],
   ];
   for (const [x, y, z, h, rz] of fringe) {
-    put(mHair, roundedBox(0.034, h, 0.030, 0.010, 2), { x, y, z, rz });
+    put(mHair, roundedBox(0.028, h, 0.026, 0.009, 2), { x, y, z, rz });
   }
 
   /* 碎发：四缕贴着颅顶收细的发绺（底粗顶细），不再是两根直板 */
   const locks = [
-    [-0.082, 1.746, 0.050, 0.090, 0.42, 0.55],
-    [-0.030, 1.764, 0.070, 0.088, -0.30, 0.28],
-    [0.034, 1.768, 0.064, 0.090, 0.22, -0.26],
-    [0.083, 1.742, 0.042, 0.086, -0.46, -0.50],
+    [-0.040, 1.752, 0.038, 0.080, 0.42, 0.55],
+    [-0.014, 1.766, 0.050, 0.078, -0.30, 0.28],
+    [0.016, 1.768, 0.046, 0.080, 0.22, -0.26],
+    [0.041, 1.748, 0.030, 0.076, -0.46, -0.50],
   ];
   for (const [x, y, z, len, rz, rx] of locks) {
-    put(mHair, new THREE.CylinderGeometry(0.004, 0.013, len, 5), { x, y, z, rz, rx });
+    put(mHair, new THREE.CylinderGeometry(0.004, 0.012, len, 5), { x, y, z, rz, rx });
   }
 
   /* 鬓角：往后挪，别再盖住耳朵 */
   for (const side of [-1, 1]) {
-    put(mHair, roundedBox(0.016, 0.050, 0.040, 0.007, 2), {
-      x: side * 0.088, y: 1.694, z: 0.004, rz: side * 0.08,
-    });
-  }
-
-  /* 眉毛：距离一拉开，就靠这两道深色横线读表情 */
-  for (const side of [-1, 1]) {
-    put(mHair, roundedBox(0.054, 0.015, 0.018, 0.005, 2), {
-      x: side * 0.041, y: 1.690, z: 0.088, rz: -side * 0.10,
+    put(mHair, roundedBox(0.014, 0.046, 0.036, 0.006, 2), {
+      x: side * 0.072, y: 1.690, z: -0.004, rz: side * 0.08,
     });
   }
 
@@ -353,12 +339,19 @@ export function createPlayerModel() {
   const legs = [];
   for (const side of [-1, 1]) {
     const leg = new THREE.Group();
-    leg.position.set(side * 0.088, HIP_HEIGHT, 0);
+    /* 髋关节间距按解剖基准 0.052H → 0.094 m，两腿之间留出可见间隙 */
+    leg.position.set(side * 0.094, HIP_HEIGHT, 0);
     rig.add(leg);
 
-    /* 髋部 + 大腿 + 侧袋/大腿枪套 */
-    put(mPants, new THREE.SphereGeometry(0.082, 10, 8), { sy: 1.05, sz: 0.95 });
-    put(mPants, new THREE.CylinderGeometry(0.082, 0.070, THIGH_LENGTH, 12), { y: -THIGH_LENGTH * 0.5 });
+    /* 髋部 + 大腿（股四头肌，近髋粗、到膝收窄）+ 侧袋/大腿枪套 */
+    put(mPants, jointBall(0.082, 0.078, 0.084, 10), { y: -0.020 });
+    put(mPants, loftProfile([
+      { y: -0.030, hw: 0.080, hd: 0.082 },
+      { y: -0.110, hw: 0.082, hd: 0.084 },
+      { y: -0.220, hw: 0.073, hd: 0.076 },
+      { y: -0.330, hw: 0.063, hd: 0.065 },
+      { y: -0.392, hw: 0.058, hd: 0.059 },
+    ], 12));
     put(mTrim, roundedBox(0.026, 0.14, 0.11, 0.008, 2), { x: side * 0.076, y: -0.20, z: 0 });
     if (side > 0) {
       put(mLeather, new THREE.CylinderGeometry(0.079, 0.076, 0.035, 12), { y: -0.18 });
@@ -370,9 +363,15 @@ export function createPlayerModel() {
     knee.position.y = -THIGH_LENGTH;
     leg.add(knee);
 
-    /* 膝球 + 小腿 + 护膝 + 脚踝 */
-    put(mPants, new THREE.SphereGeometry(0.068, 10, 8));
-    put(mPants, new THREE.CylinderGeometry(0.068, 0.052, SHIN_LENGTH, 12), { y: -SHIN_LENGTH * 0.5 });
+    /* 膝球 + 小腿（膝下鼓一下的腓肠肌）+ 护膝 + 脚踝 */
+    put(mPants, jointBall(0.060, 0.058, 0.062, 10), { z: 0.008 });
+    put(mPants, loftProfile([
+      { y: -0.012, hw: 0.058, hd: 0.062 },
+      { y: -0.060, hw: 0.062, hd: 0.068 },
+      { y: -0.140, hw: 0.055, hd: 0.060 },
+      { y: -0.240, hw: 0.043, hd: 0.046 },
+      { y: -0.330, hw: 0.035, hd: 0.037 },
+    ], 12));
     put(mLeather, roundedBox(0.095, 0.095, 0.038, 0.016, 2), { y: -0.01, z: 0.062 });
     flush(knee);
 
@@ -380,15 +379,48 @@ export function createPlayerModel() {
     const ankle = new THREE.Group();
     ankle.position.y = -SHIN_LENGTH;
     knee.add(ankle);
-    put(mShoe, roundedBox(0.142, 0.125, 0.16, 0.032, 2), { y: 0.010, z: 0.008 });
-    put(mLeather, new THREE.BoxGeometry(0.148, 0.030, 0.168), { y: 0.048, z: 0.010 });
-    put(mStripe, new THREE.BoxGeometry(0.056, 0.012, 0.014), { y: 0.048, z: 0.092 });
-    put(mShoe, roundedBox(0.152, 0.095, 0.285, 0.038, 3), { y: -0.072, z: 0.052 });
-    put(mLeather, roundedBox(0.158, 0.032, 0.294, 0.012, 2), { y: -0.110, z: 0.052 });
-    put(mStripe, roundedBox(0.158, 0.010, 0.04, 0.003, 1), { y: -0.095, z: -0.088 });
-    put(mShoe, new THREE.BoxGeometry(0.150, 0.012, 0.062), { y: -0.128, z: 0.132 });
-    put(mShoe, new THREE.BoxGeometry(0.150, 0.012, 0.052), { y: -0.128, z: 0.024 });
-    put(mShoe, new THREE.BoxGeometry(0.124, 0.020, 0.064), { y: -0.132, z: -0.062 });
+    /* 靴筒 */
+    put(mShoe, loftProfile([
+      { y: -0.100, hw: 0.046, hd: 0.050 },
+      { y: -0.040, hw: 0.048, hd: 0.052 },
+      { y: 0.020, hw: 0.050, hd: 0.054 },
+    ], 12));
+    put(mLeather, new THREE.BoxGeometry(0.098, 0.030, 0.104), { y: 0.048, z: 0.004 });
+    put(mStripe, new THREE.BoxGeometry(0.056, 0.012, 0.014), { y: 0.048, z: 0.048 });
+    /* 脚掌：脚跟 / 脚掌 / 脚趾的方向（不是斜切方筒） */
+    const boot = [
+      { z: -0.058, hw: 0.036, yb: -0.140, yt: -0.086 },
+      { z: -0.020, hw: 0.047, yb: -0.140, yt: -0.072 },
+      { z: 0.030, hw: 0.052, yb: -0.140, yt: -0.064 },
+      { z: 0.082, hw: 0.050, yb: -0.138, yt: -0.080 },
+      { z: 0.122, hw: 0.041, yb: -0.132, yt: -0.100 },
+      { z: 0.148, hw: 0.026, yb: -0.124, yt: -0.112 },
+    ];
+    put(mShoe, paramSurface(boot.length, 10, (u, v) => {
+      const t = u * (boot.length - 1);
+      const i = Math.min(boot.length - 2, Math.floor(t));
+      const f = t - i;
+      const a = boot[i], b = boot[i + 1];
+      const hw = a.hw + (b.hw - a.hw) * f;
+      const yb = a.yb + (b.yb - a.yb) * f;
+      const yt = a.yt + (b.yt - a.yt) * f;
+      const z = a.z + (b.z - a.z) * f;
+      const cy = (yb + yt) / 2;
+      const hh = (yt - yb) / 2;
+      const ang = v * Math.PI * 2;
+      const c = Math.cos(ang), s = Math.sin(ang);
+      const k = 2 / 3.4;
+      return [
+        hw * Math.sign(c) * Math.pow(Math.abs(c), k),
+        cy + hh * Math.sign(s) * Math.pow(Math.abs(s), k),
+        z,
+      ];
+    }, { capStart: true, capEnd: true }));
+    /* 鞋底 + 前掌纹路 */
+    put(mLeather, roundedBox(0.106, 0.030, 0.212, 0.010, 2), { y: -0.124, z: 0.042 });
+    put(mStripe, roundedBox(0.104, 0.010, 0.036, 0.003, 1), { y: -0.118, z: -0.052 });
+    put(mShoe, new THREE.BoxGeometry(0.086, 0.012, 0.040), { y: -0.134, z: 0.118 });
+    put(mShoe, new THREE.BoxGeometry(0.078, 0.012, 0.034), { y: -0.134, z: 0.062 });
     flush(ankle);
 
     legs.push(leg);
@@ -396,47 +428,63 @@ export function createPlayerModel() {
     leg.userData.ankle = ankle;
   }
 
-  /* --- 手臂：肩 / 肘两段；手是压扁的楔形 + 拇指 --- */
+  /* --- 手臂：肩 / 肘两段；三角肌 + 收放的上臂 + 球关节肘 --- */
   const arms = [];
   for (const side of [-1, 1]) {
     const arm = new THREE.Group();
-    arm.position.set(side * 0.218, 1.40 - HIP_HEIGHT, 0);
+    /* 肩关节与 NPC 同一套比例（0.080H ≈ 0.144 m，肩峰 0.111H → 肩宽 22% 身高） */
+    arm.position.set(side * 0.150, 1.372 - HIP_HEIGHT, 0);
     upper.add(arm);
 
-    /* 肩球压扁一点藏进斜肩里，肩线交给躯干；上臂加粗到从正面能看见 */
-    put(mJacket, new THREE.SphereGeometry(0.072, 10, 8), { y: -0.020, sy: 0.75 });
-    put(mJacket, new THREE.CylinderGeometry(0.064, 0.052, 0.235, 12), { y: -0.128 });
+    /* 三角肌：肩峰处的隆起，向外下方斜落 */
+    put(mJacket, new THREE.SphereGeometry(1, 10, 8), {
+      y: -0.020, sx: 0.054, sy: 0.052, sz: 0.062, rz: side * 0.16,
+    });
+    /* 上臂：近肩粗、到肘收窄 */
+    put(mJacket, loftProfile([
+      { y: -0.040, hw: 0.052, hd: 0.052 },
+      { y: -0.110, hw: 0.053, hd: 0.053 },
+      { y: -0.200, hw: 0.048, hd: 0.048 },
+      { y: -0.282, hw: 0.045, hd: 0.045 },
+    ], 12));
     flush(arm);
 
     const elbow = new THREE.Group();
-    elbow.position.y = -0.28;
+    elbow.position.y = -0.292;
     arm.add(elbow);
 
+    /* 肘球 + 前臂：比上臂细，肘下有一点小臂肚子，到腕再收一次 */
+    put(mJacket, new THREE.SphereGeometry(0.046, 10, 8), { y: 0 });
+    put(mJacket, loftProfile([
+      { y: -0.014, hw: 0.045, hd: 0.045 },
+      { y: -0.080, hw: 0.048, hd: 0.049 },
+      { y: -0.170, hw: 0.040, hd: 0.042 },
+      { y: -0.238, hw: 0.031, hd: 0.033 },
+    ], 12));
     /* 腕口与左腕赛博终端表带 */
-    put(mJacket, new THREE.SphereGeometry(0.054, 10, 8), { y: 0.0 });
-    put(mJacket, new THREE.CylinderGeometry(0.054, 0.048, 0.175, 12), { y: -0.095 });
-    put(mTrim, new THREE.CylinderGeometry(0.054, 0.050, 0.036, 12), { y: -0.195 });
+    put(mJacket, new THREE.SphereGeometry(0.030, 8, 6), { y: -0.250 });
+    put(mTrim, new THREE.CylinderGeometry(0.032, 0.030, 0.036, 12), { y: -0.238 });
     if (side < 0) {
-      put(mMetal, new THREE.CylinderGeometry(0.047, 0.046, 0.036, 10), { y: -0.228 });
-      put(mMetal, new THREE.BoxGeometry(0.022, 0.095, 0.056), { x: -0.046, y: -0.145, z: 0 });
-      put(mStripe, new THREE.BoxGeometry(0.022, 0.022, 0.012), { x: -0.044, y: -0.228, z: 0.012 });
-      put(mStripe, new THREE.BoxGeometry(0.010, 0.064, 0.018), { x: -0.056, y: -0.145, z: 0.010 });
+      put(mMetal, new THREE.CylinderGeometry(0.030, 0.029, 0.036, 10), { y: -0.272 });
+      put(mMetal, new THREE.BoxGeometry(0.022, 0.095, 0.056), { x: -0.046, y: -0.170, z: 0 });
+      put(mStripe, new THREE.BoxGeometry(0.022, 0.022, 0.012), { x: -0.044, y: -0.272, z: 0.012 });
+      put(mStripe, new THREE.BoxGeometry(0.010, 0.064, 0.018), { x: -0.056, y: -0.170, z: 0.010 });
     }
     flush(elbow);
 
     /* 露指手套 + 皮肤手掌 */
     put(mLeather, loftY([
-      { y: -0.214, hw: 0.039, hd: 0.027 },
-      { y: -0.244, hw: 0.052, hd: 0.034 },
-      { y: -0.292, hw: 0.051, hd: 0.033 },
+      { y: -0.256, hw: 0.039, hd: 0.027 },
+      { y: -0.286, hw: 0.052, hd: 0.034 },
+      { y: -0.334, hw: 0.051, hd: 0.033 },
     ], 10));
     put(mSkin, loftY([
-      { y: -0.290, hw: 0.048, hd: 0.030 },
-      { y: -0.338, hw: 0.040, hd: 0.025 },
-      { y: -0.354, hw: 0.026, hd: 0.019 },
+      { y: -0.332, hw: 0.048, hd: 0.030 },
+      { y: -0.380, hw: 0.040, hd: 0.025 },
+      { y: -0.396, hw: 0.026, hd: 0.019 },
     ], 10));
     put(mSkin, roundedBox(0.028, 0.062, 0.030, 0.009, 2), {
-      x: -side * 0.050, y: -0.270, z: 0.006, rz: side * 0.42,
+      x: -side * 0.050, y: -0.312, z: 0.006, rz: side * 0.42,
     });
     flush(elbow);
 

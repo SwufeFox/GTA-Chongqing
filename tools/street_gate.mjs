@@ -39,10 +39,18 @@ const steps = [
   { file: 'js/_terraincheck.mjs', label: '既有地形自检', required: true },
   { file: 'js/_terraincraftcheck.mjs', label: '地形工艺模块自检', required: false },
   { file: 'js/_nodetest.mjs', label: '节点测试（含网格预算）', required: true },
+  // NPC 行为自检：基线上就有一项失败（_streetAICheck 的「foot officer uses a
+  // sidewalk route around the occluder」，街道 AI 绕障，与人物几何无关），
+  // 所以不作为门禁必需项，但仍然跑，失败会显示出来。
+  { file: 'js/_npccheck.mjs', label: 'NPC 行为自检', required: false },
   { file: 'tools/junction_geom.mjs', label: '路口连接面几何校验', required: true },
   { file: 'tools/street_scene_check.mjs', label: '街道观感分级检查', required: true },
   { file: 'tools/road_quality.mjs', label: '路面构建质量诊断', required: false },
   { file: 'tools/terrain_profile.mjs', label: '地形剖面核对', required: false },
+  { file: 'tools/ped_gait_check.mjs', label: '人物接地与朝向检查', required: true },
+  // 人物形体门禁（tools/ped_gate.mjs）已经内含上面几项 + 前后对比 + 网格预算，
+  // 所以这里只挂一次，不再重复列出 ped_form_check / ped_silhouette / ped_report。
+  { file: 'tools/ped_gate.mjs', label: '人物形体门禁', required: true },
 ];
 
 const results = [];

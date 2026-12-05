@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>人物影棚 · 形体对照</title>
+<style>
+  html,body{margin:0;height:100%;background:#20242a;color:#d8dce2;font:13px/1.5 system-ui,sans-serif}
+  #wrap{position:relative;width:100%;height:100%}
+  canvas{display:block}
+  #hud{position:absolute;left:10px;top:8px;z-index:2;text-shadow:0 1px 2px #000}
+  #hud b{color:#ffd479}
+  #row{display:flex;flex-wrap:wrap;gap:2px;padding:6px}
+  .cell{text-align:center}
+  .cell canvas{background:#2b3038;border:1px solid #3a4049}
+  .cell div{font-size:11px;color:#9aa4b2;padding-top:2px}
+</style>
+</head>
+<body>
+<div id="row"></div>
+<div id="hud"></div>
+<script type="module">
+/* 人物影棚：把 ped-catalog 的模型摆到固定机位渲染三视图，
+   用来对照形体改动前后的差异。不依赖游戏运行时。 */
+const params = new URLSearchParams(location.search);
+/* 产物清单在浏览器里读不到真实哈希（会被脱敏），所以默认直接用源码路径；
+   需要对着产物看时用 ?dist=1 从清单里找。 */
+async function modulePath(prefix) {
+  const given = params.get(prefix);
+  if (given) return given;
+  if (params.get('dist') === '1') {
+    const MANIFEST = await (await fetch('/build-manifest.json')).json();
+    const files = MANIFEST.files || MANIFEST;
+    return Object.keys(files).find((k) => k.startsWith(prefix));
+  }
+  return prefix.replace(/\.$/, '.js');
+}
+const THREE = await import('/' + (await modulePath('vendor/three.module.')));
+const pedMod = await import('/' + (await modulePath('js/render/ped-catalog.')));
+/* 对照模式：?before=.tmp/old/ped-catalog.js 时，左列渲染旧模型、右列渲染新模型 */
+const beforePath = params.get('before');
+const beforeMod = beforePath ? await import('/' + beforePath) : null;
+/* 玩家模型：?player=1 时渲染玩家（它有 rig/upper 层级，不是 ped-catalog 的结构） */
+const playerPath = params.get('player');
+const playerMod = playerPath ? await import('/' + playerPath) : null;
+
+const row = document.getElementById('row');
+const views = [
+  { key: 'front', label: '正面', yaw: 0 },
+  { key: 'side', label: '侧面', yaw: Math.PI / 2 },
+  { key: 'back', label: '背面', yaw: Math.PI },
+  { key: 'threeQuarter', label: '3/4 侧', yaw: Math.PI * 0.32 },
+];
+const ids = (params.get('ids') || 'ped_office_a01,ped_worker_a01,ped_student_b02,ped_housewife_a03').split(',');
+const W = 300, H = 420;
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x2b3038);
+const camera = new THREE.PerspectiveCamera(28, W / H, 0.1, 50);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(W, H);
+renderer.setPixelRatio(2);
+const key1 = new THREE.DirectionalLight(0xffffff, 2.6);
+key1.position.set(2.5, 4, 3);
+scene.add(key1);
+const key2 = new THREE.DirectionalLight(0x8899bb, 0.8);
+key2.position.set(-3, 2, -2);
+scene.add(key2);
+scene.add(new THREE.HemisphereLight(0xbfd4e8, 0x403a30, 1.1));
+
+const holder = new THREE.Group();
+scene.add(holder);
+
+function shootObject(view, obj, heightHint) {
+  obj.position.set(0, 0, 0);
+  holder.clear();
+  holder.add(obj);
+  const box = new THREE.Box3().setFromObject(obj);
+  const size = box.getSize(new THREE.Vector3());
+  const center = box.getCenter(new THREE.Vector3());
+  obj.position.x -= center.x;
+  obj.position.z -= center.z;
+  const h = heightHint || size.y;
+  const dist = (h * 0.5) / Math.tan((camera.fov * Math.PI) / 360) * 1.18;
+  camera.position.set(Math.sin(view.yaw) * dist, h * 0.56, Math.cos(view.yaw) * dist);
+  camera.lookAt(0, h * 0.5, 0);
+  renderer.render(scene, camera);
+  return renderer.domElement.toDataURL('image/png');
+}
+
+function shoot(view, spec, mod) {
+  const ped = mod.buildPed(spec, { lod: 0 });
+  if (!ped) return null;
+  return shootObject(view, ped.group ?? ped);
+}
+
+function addCell(url, caption) {
+  const cell = document.createElement('div');
+  cell.className = 'cell';
+  const img = new Image();
+  img.src = url;
+  img.width = W; img.height = H;
+  cell.appendChild(img);
+  const cap = document.createElement('div');
+  cap.textContent = caption;
+  cell.appendChild(cap);
+  row.appendChild(cell);
+}
+
+try {
+  if (playerMod) {
+    const p = playerMod.createPlayerModel();
+    const obj = p.obj ?? p;
+    for (const v of views) {
+      const url = shootObject(v, obj);
+      if (url) addCell(url, `玩家 · ${v.label}`);
+    }
+  }
+  for (const id of ids) {
+    const spec = pedMod.PED_SPECS.find((s) => s.id === id);
+    if (!spec) continue;
+    const oldSpec = beforeMod ? beforeMod.PED_SPECS.find((s) => s.id === id) : null;
+    for (const v of views) {
+      if (oldSpec) {
+        const beforeUrl = shoot(v, oldSpec, beforeMod);
+        if (beforeUrl) addCell(beforeUrl, `${id} · ${v.label} · 改动前`);
+      }
+      const url = shoot(v, spec, pedMod);
+      if (url) addCell(url, `${id} · ${v.label}${oldSpec ? ' · 改动后' : ''}`);
+    }
+  }
+  document.getElementById('hud').innerHTML =
+    `<b>人物影棚</b> · ${ids.length} 个型号 × ${views.length} 个视角`
+    + (playerMod ? ' · 含玩家' : '')
+    + (beforeMod ? ' · 左=改动前 右=改动后' : '');
+  window.__studioReady = true;
+} catch (err) {
+  document.getElementById('hud').textContent = '影棚失败: ' + (err && err.stack ? err.stack.slice(0, 500) : err);
+  window.__studioError = String(err);
+}
+</script>
+</body>
+</html>

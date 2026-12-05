@@ -248,3 +248,10 @@ console.log('✓ 重庆长江大桥的双向行驶面连续跨过水域格');
   assert.deepEqual(resultB, [second]);
   console.log('✓ 碰撞索引各自复用查询结果');
 }
+
+// 地形立体表达（挡墙 / 台地 / 梯坎 / 岩层分色 / 岸壁 / 建成区铺装）。
+// 独立的 _terraincraftcheck.mjs 也可以单独跑。
+{
+  const { runTerrainCraftChecks } = await import('./_terraincraftcheck.mjs');
+  await runTerrainCraftChecks();
+}

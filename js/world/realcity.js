@@ -29,9 +29,17 @@ import { createRailNetwork, sampleTrack } from './rail-network.js';
 import { pickArchetype, buildArchetypeShell } from '../art/chongqing-architecture.js';
 import { CHONGQING_BUILDINGS, addChongqingLandmark } from './chongqing-landmarks.js';
 import { ASPHALT_LIFT, WALK_LIFT } from './streets.js';
+import {
+  ROAD_TYPE_BY_ID, classifyRoad, cornerRadius,
+  emitAwning, emitBusStop, emitCurb, emitGreenStrip, emitGuardRail, emitHandrail,
+  emitJunctionFace, emitLightMast, emitMedian, emitPathEdge, emitPortalFrame,
+  emitRetainingWall, emitSteps, findJunctions, markingStyle,
+  medianPlan, roadContext, roadWidthFor, roundCenterline, surfaceTone,
+} from './road-craft.js';
 import { texture } from '../assets.js';
 import { authoredSites, storySites, storyStairs, storyTreadHeight } from './storysites.js';
 import { isStoryBridgeRoad, storyBridgeHeightAt } from './storybridge.js';
+import { createTerrainCraft } from './terrain-craft.js';
 
 const CHUNK_CELLS = 30;
 const CHUNK_SIZE = CHUNK_CELLS * CELL;
@@ -59,12 +67,8 @@ const MOTOR_WITH_WALK = new Set([
   'residential', 'living_street',
 ]);
 /** 画黄色中线的道路等级（主干及以上） */
-const CENTER_LINE_ROADS = new Set([
-  'motorway', 'motorway_link', 'trunk', 'trunk_link', 'primary', 'primary_link',
-  'secondary', 'secondary_link', 'tertiary', 'tertiary_link',
-]);
-const LAMP_ROADS = new Set(['primary', 'secondary', 'tertiary', 'trunk', 'motorway', 'residential']);
-const TRAIL_SURFACES = new Set(['steps', 'footway', 'path', 'track', 'cycleway']);
+/** 铺装类道路类型：路面进 ground builder（与地形同一材质），不画标线 */
+const TRAIL_TYPES = new Set(['urban_sidewalk', 'hill_path', 'riverside_path', 'cycleway', 'stepped_street']);
 const FRONTAGE_ROADS = new Set([
   'primary', 'primary_link', 'secondary', 'secondary_link', 'tertiary', 'tertiary_link',
   'residential', 'living_street', 'unclassified', 'service',
@@ -78,10 +82,6 @@ const UNTAGGED_FACADES = [FACADE.plaster, FACADE.apartment, FACADE.brick, FACADE
 const LIZIBA_BUILDING = 'way/481835399';
 const HONGYA_DONG = 'way/939578294';
 const GLASS_TINTS = ['#a2b8c4', '#a7b8c1', '#b7c8ce', '#acbac0', '#a6bbbd', '#b1c5d4'];
-
-function roadWidth(road) {
-  return Math.max(2.2, road.widthMeters || 4);
-}
 
 function sidewalkWidth(road, width) {
   return MOTOR_WITH_WALK.has(road.highway) && width >= 7 && !road.tunnel ? SIDEWALK_WIDTH : 0;
@@ -133,6 +133,9 @@ class GeoBuilder {
     this.surface = surface === 'ground' ? new Uint8Array(0) : null;
     this.paint = surface === 'road' ? new Uint16Array(0) : null;
     this.facade = surface === 'building' ? new Uint8Array(0) : null;
+    // 铺装分组的边界：建成区的面排在前面，用另一套铺装贴图。
+    // -1 = 不分组（远景地形只有一种材质）。
+    this.pavedEnd = -1;
     this.col = new Uint16Array(0);
     this.idx = new Uint16Array(0);
     this.indexCount = 0;
@@ -237,6 +240,11 @@ class GeoBuilder {
     if (this.paint) geo.setAttribute('roadMarking', new THREE.BufferAttribute(this.paint.subarray(0, this.count * 3), 3));
     if (this.facade) geo.setAttribute('facadeStyle', new THREE.BufferAttribute(this.facade.subarray(0, this.count), 1));
     geo.setIndex(new THREE.BufferAttribute(this.idx.subarray(0, this.indexCount), 1));
+    if (this.pavedEnd >= 0) {
+      // 两套贴图：建成区铺装 + 原生地形。不新增网格，只多一个分组。
+      geo.addGroup(0, this.pavedEnd, 0);
+      geo.addGroup(this.pavedEnd, this.indexCount - this.pavedEnd, 1);
+    }
     geo.boundingBox = new THREE.Box3(new THREE.Vector3(minX, minY, minZ), new THREE.Vector3(maxX, maxY, maxZ));
     geo.boundingSphere = geo.boundingBox.getBoundingSphere(new THREE.Sphere());
     return geo;
@@ -439,9 +447,68 @@ export function buildRealCity(scene, map, opts = {}) {
   const bridgeHeightAt = (x, z) => bridgeDeckHeightAt(map, x, z) ?? terrainHeightAtRaw(x, z);
   const shore = riverShoreFor(map);
   const embankments = riverEmbankmentsFor(map);
+  // 地形立体表达：挡墙 / 台地 / 梯坎 / 岸壁 / 岩层分色。
+  const craft = createTerrainCraft(map, { shore });
   const hillsideStairs = hillsideStairsFor(map);
   const lizibaOutline = map.buildings.find((building) => building.id === LIZIBA_BUILDING)?.outline;
   const railNetwork = createRailNetwork(map.transit || [], terrainHeightAtRaw, lizibaOutline);
+
+  /* 轨道线段的空间索引。网格边长 120 m：轨道采样间距 15 m，
+     所以每格最多几十段，邻格 5×5 的查询足够覆盖任何最近距离。
+     索引在第一次查询时才建 —— buildRealCity 早于它的定义位置，
+     用 const 提前初始化会撞上 TDZ。 */
+  const RAIL_GRID = 120;
+  let railGrid = null;
+  const railKey = (gx, gz) => gx * 100000 + gz;
+
+  function buildRailGrid() {
+    const grid = new Map();
+    for (const { tracks } of railNetwork) {
+      for (const { points } of tracks) {
+        for (let i = 1; i < points.length; i++) {
+          const a = points[i - 1], b = points[i];
+          const dx = b.x - a.x, dz = b.z - a.z;
+          const len2 = dx * dx + dz * dz;
+          if (len2 < 1e-6) continue;
+          const seg = { ax: a.x, az: a.z, dx, dz, len2 };
+          const gx0 = Math.floor((Math.min(a.x, b.x) - 60) / RAIL_GRID);
+          const gx1 = Math.floor((Math.max(a.x, b.x) + 60) / RAIL_GRID);
+          const gz0 = Math.floor((Math.min(a.z, b.z) - 60) / RAIL_GRID);
+          const gz1 = Math.floor((Math.max(a.z, b.z) + 60) / RAIL_GRID);
+          for (let gz = gz0; gz <= gz1; gz++) {
+            for (let gx = gx0; gx <= gx1; gx++) {
+              const k = railKey(gx, gz);
+              let list = grid.get(k);
+              if (!list) grid.set(k, list = []);
+              list.push(seg);
+            }
+          }
+        }
+      }
+    }
+    railGrid = grid;
+  }
+
+  /** 查询点附近的轨道线段。
+   *
+   * 线段被注册进它覆盖的格子，每格边长 120 m。判据用的最大阈值是 120 m
+   * （见 js/art/chongqing-architecture.js 的 rail_worker_slab 判据），
+   * 取 5×5 格能覆盖到 300 m 半径，远超阈值，因此与逐段线性扫结果等价。 */
+  function railSegmentsNear(x, z) {
+    if (!railGrid) buildRailGrid();
+    const gx = Math.floor(x / RAIL_GRID), gz = Math.floor(z / RAIL_GRID);
+    let found = null;
+    for (let dz = -2; dz <= 2; dz++) {
+      for (let dx = -2; dx <= 2; dx++) {
+        const list = railGrid.get(railKey(gx + dx, gz + dz));
+        if (!list) continue;
+        if (!found) found = [];
+        for (const seg of list) found.push(seg);
+      }
+    }
+    return found || [];
+  }
+
   const shoreCellsByChunk = new Map();
   const fineShoreCounts = new Uint16Array(CHUNK_COLS * CHUNK_ROWS);
   for (const [cell, heights] of shore?.heightTiles ?? []) {
@@ -503,8 +570,13 @@ export function buildRealCity(scene, map, opts = {}) {
   };
   const texAsphalt = ownTexture(assetTexture('asphalt') || canvasTexture('asphalt'), 4);
   const texGround = ownTexture(canvasTexture('ground'), 9);
+  // 建成区的地面铺水泥板：同一张地面贴图铺满全城，正是「整片黄绿色」的来源。
+  // 这里给建成区单独一套人行道铺装贴图，靠几何分组切换，不新增网格。
+  const texPaving = ownTexture(assetTexture('sidewalk') || canvasTexture('ground'), 9);
+  if (texPaving) texPaving.repeat.set(3, 3);
 
   const matGround = createTerrainMaterial(texGround);
+  const matPaving = createTerrainMaterial(texPaving);
   const matRoad = new THREE.MeshStandardMaterial({
     map: texAsphalt, vertexColors: true, roughness: 0.85, metalness: 0.14,
     envMapIntensity: 0.4,
@@ -519,7 +591,7 @@ export function buildRealCity(scene, map, opts = {}) {
     vertexColors: true, roughness: 0.8, metalness: 0.05,
   });
   // 沥青标线由路面材质绘制，斑马线与停车线合并进同一个网格。
-  ownedMaterials.push(matGround, matRoad, matBuilding, facadeMaterial.lowMaterial, matProp);
+  ownedMaterials.push(matGround, matPaving, matRoad, matBuilding, facadeMaterial.lowMaterial, matProp);
 
   /* ---------------- 天空 / 光照 ---------------- */
   const skyGeo = new THREE.SphereGeometry(4200, 24, 12);
@@ -662,22 +734,146 @@ export function buildRealCity(scene, map, opts = {}) {
   }
   for (const buildings of buildingsByChunk.values()) buildings.sort((a, b) => a.sector - b.sector);
 
+  /* ---------------- 高架轻轨走廊 ----------------
+     轻轨高架从路面上方穿过时，路面是「低净空」的路：灯要矮、不能有候车亭。
+     把高架轻轨的点打进粗网格，路网索引时就能判断一条路是否从下面穿过。 */
+  const railCorridorGrid = new Map();
+  const RAIL_CELL = 40;
+  {
+    for (const line of railNetwork) {
+      for (const track of line.tracks || []) {
+        for (const p of track.points || []) {
+          const rise = (p.y ?? 0) - (p.ground ?? 0);
+          if (p.mode !== 'bridge' && !(rise > 4)) continue;
+          const cx = Math.floor(p.x / RAIL_CELL), cz = Math.floor(p.z / RAIL_CELL);
+          const key = cx * 100003 + cz;
+          let list = railCorridorGrid.get(key);
+          if (!list) railCorridorGrid.set(key, list = []);
+          list.push(p);
+        }
+      }
+    }
+  }
+  function nearElevatedRail(x, z) {
+    const cx = Math.floor(x / RAIL_CELL), cz = Math.floor(z / RAIL_CELL);
+    for (let i = -1; i <= 1; i++) {
+      for (let j = -1; j <= 1; j++) {
+        const list = railCorridorGrid.get((cx + i) * 100003 + (cz + j));
+        if (!list) continue;
+        for (const p of list) {
+          if (Math.abs(p.x - x) < 26 && Math.abs(p.z - z) < 26) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /* ---------------- 道路语境 ----------------
+     道路类型不只看 highway 标签：坡度、离江距离、是否在城区、
+     是否从高架轻轨下穿过，决定了这条路的类型。 */
+  const urbanAt = (x, z) => {
+    const k = cellIndexAtWorld(x, z);
+    return k >= 0 && map.dist[k] >= 0;
+  };
+  const riverAt = (x, z) => shore?.distance(x, z) ?? RIVER_DISTANCE_SPAN;
+  const roadSample = { heightAt: terrainHeightAtRaw, riverAt, urbanAt, nearRail: nearElevatedRail };
+
+  /* ---------------- 道路类型 ----------------
+     类型判定要地形语境（坡度、离江、是否城区、是否从高架轻轨下穿过），
+     先整批算一遍：路口索引与渲染都要用到。 */
+  const roadTypes = new Map();
+  for (const road of map.roads) {
+    if (road.highway === 'construction' || road.highway === 'proposed'
+      || road.highway === 'platform' || road.highway === 'corridor'
+      || road.highway === 'elevator' || road.highway === 'ladder') continue;
+    roadTypes.set(road.id, classifyRoad(road, roadContext(road, roadSample)));
+  }
+
+  /* ---------------- 路口索引 ----------------
+     OSM 把路口拆成多条 way，各自挤出自己的条带，在路口中心留下一堆压盖与空洞。
+     findJunctions 找出共享节点构成的岔口，算出路口连接面，
+     并给出每条进口道应当被裁到的端点（裁完之后条带不再压盖路口中心）。 */
+  const junctionByChunk = new Map();
+  const junctionClips = new Map();     // road.id → [{ index, x, z }]
+  for (const j of findJunctions(map.roads)) {
+    const key = chunkKeyAtWorld(j.x, j.z);
+    let list = junctionByChunk.get(key);
+    if (!list) junctionByChunk.set(key, list = []);
+    // 路口面的材质取最宽那条进口道的路面色
+    let tone = surfaceTone(j.legs[0]?.road);
+    let widest = 0;
+    for (const leg of j.legs) {
+      if (leg.width <= widest) continue;
+      widest = leg.width;
+      const recipe = ROAD_TYPE_BY_ID.get(roadTypes.get(leg.road.id));
+      if (recipe?.tone) tone = recipe.tone;
+    }
+    list.push({ x: j.x, z: j.z, legs: j.legs, face: j.face, tone });
+    for (const clip of j.clips) {
+      let clips = junctionClips.get(clip.roadId);
+      if (!clips) junctionClips.set(clip.roadId, clips = []);
+      clips.push({ index: clip.index, x: clip.x, z: clip.z });
+    }
+  }
+
+  /* ---------------- 道路索引 ----------------
+     渲染几何用「圆角后的中心线」：OSM 原始折线在拐点处直接折断，
+     路面在拐角内侧留缺口、外侧出尖刺。按等级倒圆角后才像真实街道。 */
   const roadsByChunk = new Map();
-  function indexRoad(road, a, b, along, embankment, stair) {
+  function indexRoad(road, a, b, along, embankment, stair, type) {
     const key = chunkKeyAtWorld((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5);
     let list = roadsByChunk.get(key);
     if (!list) roadsByChunk.set(key, list = []);
-    list.push({ road, a, b, along, embankment, stair });
+    list.push({ road, a, b, along, embankment, stair, type });
+  }
+
+  /** 把原始折线切成渲染段：连续段倒圆角，踏步段保持原样，剧情桥再细分 */
+  function renderSegments(pts, flights, radius, pieceSize) {
+    const out = [];
+    const flightAt = new Map();
+    if (flights) flights.forEach((f, i) => { if (f) flightAt.set(i, f); });
+    let i = 0;
+    while (i < pts.length - 1) {
+      if (flightAt.has(i)) {
+        out.push({ a: pts[i], b: pts[i + 1], flight: flightAt.get(i) });
+        i++;
+        continue;
+      }
+      let j = i;
+      while (j < pts.length - 1 && !flightAt.has(j)) j++;
+      const run = pts.slice(i, j + 1);
+      const rounded = roundCenterline(run, radius);
+      for (let k = 1; k < rounded.points.length; k++) {
+        const a = rounded.points[k - 1], b = rounded.points[k];
+        const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+        if (len < 0.05) continue;
+        if (pieceSize && len > pieceSize) {
+          const count = Math.ceil(len / pieceSize);
+          for (let m = 1; m <= count; m++) {
+            const t0 = (m - 1) / count, t1 = m / count;
+            out.push({
+              a: [lerp(a[0], b[0], t0), lerp(a[1], b[1], t0)],
+              b: [lerp(a[0], b[0], t1), lerp(a[1], b[1], t1)],
+            });
+          }
+        } else {
+          out.push({ a, b });
+        }
+      }
+      i = j;
+    }
+    return out;
   }
 
   for (const road of map.roads) {
     if (road.highway === 'construction' || road.highway === 'proposed'
       || road.highway === 'platform' || road.highway === 'corridor'
       || road.highway === 'elevator' || road.highway === 'ladder') continue;
+    const type = roadTypes.get(road.id);
     const deck = embankments?.byRoad.get(road.id);
     if (deck) {
       for (const piece of deck) {
-        indexRoad(road, piece.a.p, piece.b.p, piece.along, piece.raised ? piece : undefined);
+        indexRoad(road, piece.a.p, piece.b.p, piece.along, piece.raised ? piece : undefined, undefined, type);
         for (const rail of piece.rails || []) {
           const { x0, z0, x1, z1, length } = rail;
           const count = Math.ceil(length / 0.7);
@@ -695,74 +891,30 @@ export function buildRealCity(scene, map, opts = {}) {
     const pts = road.centerline;
     const pieceSize = isStoryBridgeRoad(road) ? (road.bridge ? 18 : 4) : 0;
     const flights = hillsideStairs?.flights.get(road.id);
+    const segments = renderSegments(pts, flights, cornerRadius(road.highway), pieceSize);
+    // 路口裁切：进口道端点外推到路口边界，条带不再压盖路口中心
+    const clips = junctionClips.get(road.id);
+    if (clips && segments.length) {
+      for (const clip of clips) {
+        if (clip.index === 0) {
+          if (segments[0].flight) continue;
+          segments[0].a = [clip.x, clip.z];
+        } else {
+          const last = segments[segments.length - 1];
+          if (last.flight) continue;
+          last.b = [clip.x, clip.z];
+        }
+      }
+    }
     let along = 0;
-    for (let i = 1; i < pts.length; i++) {
-      const a = pts[i - 1], b = pts[i];
-      if (flights?.[i - 1]) {
-        indexRoad(road, a, b, along, undefined, flights[i - 1]);
-        along += flights[i - 1].length;
+    for (const seg of segments) {
+      if (seg.flight) {
+        indexRoad(road, seg.a, seg.b, along, undefined, seg.flight, type);
+        along += seg.flight.length;
         continue;
       }
-      const pieces = pieceSize ? Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / pieceSize)) : 1;
-      let start = a;
-      for (let j = 1; j <= pieces; j++) {
-        const end = j === pieces ? b : [lerp(a[0], b[0], j / pieces), lerp(a[1], b[1], j / pieces)];
-        indexRoad(road, start, end, along);
-        along += Math.hypot(end[0] - start[0], end[1] - start[1]);
-        start = end;
-      }
-    }
-  }
-
-  /* ---------------- 路口索引 ----------------
-     斑马线必须画在真实岔口上。OSM 把路口两侧的 way 拆开，共享节点即路口；
-     一个 2.5 m 量化格里出现 ≥3 条不同 way，说明这里确实是个岔口。
-     每条 way 在该格里记录「远离路口」的方向，用来把斑马线推到各自的进口道上。 */
-  const junctionByChunk = new Map();
-  {
-    const QUANT = 2.5;
-    const buckets = new Map();
-    for (const road of map.roads) {
-      if (road.tunnel || road.bridge) continue;
-      const hw = road.highway;
-      if (hw === 'footway' || hw === 'steps' || hw === 'path' || hw === 'cycleway'
-        || hw === 'track' || hw === 'corridor' || hw === 'elevator') continue;
-      const pts = road.centerline;
-      if (!pts || pts.length < 2) continue;
-      const width = Math.max(2.2, road.widthMeters || 4);
-      for (let i = 0; i < pts.length; i++) {
-        const x = pts[i][0], z = pts[i][1];
-        const key = Math.round(x / QUANT) * 300007 + Math.round(z / QUANT);
-        let b = buckets.get(key);
-        if (!b) buckets.set(key, b = { sx: 0, sz: 0, n: 0, ways: new Map() });
-        b.sx += x; b.sz += z; b.n++;
-        if (!b.ways.has(road.id)) b.ways.set(road.id, { pts, i, width, hw });
-      }
-    }
-    for (const b of buckets.values()) {
-      if (b.ways.size < 3 || b.n < 3) continue;
-      const jx = b.sx / b.n, jz = b.sz / b.n;
-      const legs = [];
-      for (const w of b.ways.values()) {
-        if (legs.length >= 4) break;
-        const pts = w.pts, i = w.i;
-        // 取离路口中心更远的那个相邻点，得到「从路口往外」的方向
-        let best = null, bestD = -1;
-        for (const k of [i - 1, i + 1]) {
-          const q = pts[k];
-          if (!q) continue;
-          const d = Math.hypot(q[0] - jx, q[1] - jz);
-          if (d > bestD) { bestD = d; best = q; }
-        }
-        if (!best || bestD < 0.5) continue;
-        const dx = (best[0] - jx) / bestD, dz = (best[1] - jz) / bestD;
-        legs.push({ dx, dz, width: w.width });
-      }
-      if (legs.length < 2) continue;
-      const key = chunkKeyAtWorld(jx, jz);
-      let list = junctionByChunk.get(key);
-      if (!list) junctionByChunk.set(key, list = []);
-      list.push({ x: jx, z: jz, legs });
+      indexRoad(road, seg.a, seg.b, along, undefined, undefined, type);
+      along += Math.hypot(seg.b[0] - seg.a[0], seg.b[1] - seg.a[1]);
     }
   }
 
@@ -772,12 +924,12 @@ export function buildRealCity(scene, map, opts = {}) {
      一组杆子、在中缝处断线。 */
   const polesByChunk = new Map();
   {
-    const POLE_ROADS = new Set(['residential', 'service', 'tertiary', 'tertiary_link',
-      'unclassified', 'living_street', 'secondary', 'secondary_link']);
     for (const road of map.roads) {
       if (road.tunnel || road.bridge) continue;
-      if (!POLE_ROADS.has(road.highway)) continue;
-      const width = Math.max(2.2, road.widthMeters || 4);
+      // 电线杆只出现在次要道及以下：由道路类型决定，不看 highway 标签
+      const recipe = ROAD_TYPE_BY_ID.get(roadTypes.get(road.id));
+      if (!recipe?.pole) continue;
+      const width = roadWidthFor(road);
       if (width > 16) continue;
       const pts = road.centerline;
       if (!pts || pts.length < 2) continue;
@@ -825,12 +977,13 @@ export function buildRealCity(scene, map, opts = {}) {
      这里按 way 连续布点，落在人行道外沿 1.8 m 处。 */
   const streetTreesByChunk = new Map();
   {
-    const TREE_ROADS = new Set(['residential', 'tertiary', 'tertiary_link', 'secondary',
-      'secondary_link', 'primary', 'primary_link', 'unclassified', 'living_street']);
+    // 有行道树的道路类型：城市街道类才有，梯坎街、后巷、货运道没有
+    const TREE_TYPES = new Set(['arterial', 'mountain_arterial', 'plain_residential',
+      'market_street', 'old_town_ramp', 'light_rail_corridor', 'urban_sidewalk']);
     for (const road of map.roads) {
       if (road.tunnel || road.bridge || road.layer || road.highway === 'steps') continue;
-      if (!TREE_ROADS.has(road.highway)) continue;
-      const width = Math.max(2.2, road.widthMeters || 4);
+      if (!TREE_TYPES.has(roadTypes.get(road.id))) continue;
+      const width = roadWidthFor(road);
       if (width < 4.5) continue;
       const pts = road.centerline;
       if (!pts || pts.length < 2) continue;
@@ -866,6 +1019,49 @@ export function buildRealCity(scene, map, opts = {}) {
           d += 28;
         }
         carry = d - segLen;
+      }
+    }
+  }
+
+  /* ---------------- 候车亭 ----------------
+     主干道上每隔一段就有一座候车亭：只有「有名字」的路才算公交线路，
+     没名字的支路不摆亭子。位置在路缘外侧的人行道边。 */
+  const busStopsByChunk = new Map();
+  {
+    const SPACING = 320;
+    for (const road of map.roads) {
+      if (road.tunnel || road.bridge) continue;
+      const recipe = ROAD_TYPE_BY_ID.get(roadTypes.get(road.id));
+      if (!recipe?.busStop) continue;
+      if (!road.name) continue;
+      const pts = road.centerline;
+      if (!pts || pts.length < 2) continue;
+      const width = roadWidthFor(road);
+      let idHash = 2166136261;
+      for (const ch of String(road.id)) idHash = Math.imul(idHash ^ ch.charCodeAt(0), 16777619) >>> 0;
+      const side = (idHash & 1) ? 1 : -1;
+      let along = 0;
+      let next = 60 + (idHash % 40);
+      for (let i = 1; i < pts.length; i++) {
+        const ax = pts[i - 1][0], az = pts[i - 1][1];
+        const bx = pts[i][0], bz = pts[i][1];
+        const segLen = Math.hypot(bx - ax, bz - az);
+        if (segLen < 0.5) continue;
+        const ux = (bx - ax) / segLen, uz = (bz - az) / segLen;
+        while (next <= along + segLen) {
+          const t = (next - along) / segLen;
+          const off = width / 2 + 1.1;
+          const px = ax + (bx - ax) * t - uz * off * side;
+          const pz = az + (bz - az) * t + ux * off * side;
+          if (!occHits(px, pz, px, pz, 0.6)) {
+            const key = chunkKeyAtWorld(px, pz);
+            let list = busStopsByChunk.get(key);
+            if (!list) busStopsByChunk.set(key, list = []);
+            list.push({ px, pz, ux, uz, side });
+          }
+          next += SPACING;
+        }
+        along += segLen;
       }
     }
   }
@@ -1020,19 +1216,11 @@ export function buildRealCity(scene, map, opts = {}) {
   }
 
   /* ---------------- 块几何 ---------------- */
-  const chunkMaterials = { ground: matGround, road: matRoad,
+  const chunkMaterials = { ground: [matPaving, matGround], road: matRoad,
     building: quality === 'low' ? facadeMaterial.lowMaterial : matBuilding, prop: matProp, details: matProp };
 
-  const groundColors = [];
-  groundColors[LAND_COVER.unknown] = hexToLinear('#7c8165');
-  groundColors[LAND_COVER.developed] = hexToLinear('#787873');
-  groundColors[LAND_COVER.fields] = hexToLinear('#8b8a5c');
-  groundColors[LAND_COVER.grass] = hexToLinear('#72844f');
-  groundColors[LAND_COVER.forest] = hexToLinear('#4c6647');
-  const vegetationByCover = [0.49, 0.04, 0.56, 0.84, 1];
-  const rockColor = hexToLinear('#968377');
-  const siltColor = hexToLinear('#a19376');
-  const riverBedLinear = hexToLinear('#67695c');
+  // 地表配色（按 land cover 混合、按坡度露岩、按高程分层）搬到
+  // terrain-craft.js：那里同时负责挡墙 / 台地 / 梯坎，配色与几何同源。
 
   function prepareSiteSolids(blocks) {
     const solids = [];
@@ -1198,28 +1386,28 @@ export function buildRealCity(scene, map, opts = {}) {
 
   const coverAt = (k) => map.cover[k] || (map.road[k] ? LAND_COVER.developed : LAND_COVER.unknown);
 
+  /* terrain-craft 产出的装饰几何（挡墙 / 台地 / 岸壁）统一并进地面网格。
+     plant 传 undefined、rock 传满，交给地形材质的「砌石」分支画墙面。 */
+  function appendCraftQuads(builder, quads) {
+    for (const q of quads) {
+      const first = builder.count;
+      for (let i = 0; i < 4; i++) {
+        const p = q.p[i];
+        const uv = q.uv ? q.uv[i] : [p[0] / 9, p[2] / 9];
+        builder.vertex(p[0], p[1], p[2], q.n[0], q.n[1], q.n[2], uv[0], uv[1], q.color, undefined, 255);
+      }
+      builder.quad(first, first + 1, first + 2, first + 3);
+    }
+  }
+
   function addGroundVertex(builder, x, h, z, nx, nz, color) {
     const normalY = 1 / Math.sqrt(1 + nx * nx + nz * nz);
-    const fx = clamp((x - WORLD_MIN_X) / CELL - 0.5, 0, MAP_W - 1);
-    const fz = clamp((z - WORLD_MIN_Z) / CELL - 0.5, 0, MAP_H - 1);
-    const cx = Math.min(MAP_W - 2, Math.floor(fx)), cz = Math.min(MAP_H - 2, Math.floor(fz));
-    const u = fx - cx, v = fz - cz, i = cz * MAP_W + cx;
-    const ca = coverAt(i), cb = coverAt(i + 1), cc = coverAt(i + MAP_W), cd = coverAt(i + MAP_W + 1);
-    const a = groundColors[ca], b = groundColors[cb], c = groundColors[cc], d = groundColors[cd];
-    const vegetation = lerp(lerp(vegetationByCover[ca], vegetationByCover[cb], u),
-      lerp(vegetationByCover[cc], vegetationByCover[cd], u), v);
-    const bank = shore?.distance(x, z) ?? RIVER_DISTANCE_SPAN;
-    const silt = clamp(1 - bank / 24, 0, 1) * clamp(1 - (h - WATER_SURFACE_LIFT) / 12, 0, 1);
-    const exposed = clamp((0.91 - normalY) / 0.30, 0, 1) * (1 - silt * 0.55);
-    const k = cellIndexAtWorld(x, z);
-    const submerged = map.cells[k] !== CELL_LAND && bank > 10 && h <= map.height[k] + 0.15;
-    for (let channel = 0; channel < 3; channel++) {
-      const cover = lerp(lerp(a[channel], b[channel], u), lerp(c[channel], d[channel], u), v);
-      color[channel] = submerged ? riverBedLinear[channel]
-        : lerp(lerp(cover, rockColor[channel], exposed * 0.82), siltColor[channel], silt * 0.82);
-    }
+    // 岩层分层在 terrain-craft 里：坡度越大露岩越多，岩色按高程在
+    // 红砂岩与灰岩之间过渡，坡脚保留土色过渡带。三个 flag 语义不变。
+    const shade = craft.surfaceShade(x, z, nx, nz, h);
+    color[0] = shade.color[0]; color[1] = shade.color[1]; color[2] = shade.color[2];
     return builder.vertex(x, h, z, nx * normalY, normalY, nz * normalY, x / 9, z / 9, color,
-      Math.round(vegetation * (1 - exposed * 0.82) * (1 - silt) * 255), Math.round(exposed * 255), Math.round(silt * 255));
+      Math.round(shade.vegetation * 255), Math.round(shade.rock * 255), Math.round(shade.silt * 255));
   }
 
   function addBankCell(builder, cx, cz, heights, color) {
@@ -1360,35 +1548,66 @@ export function buildRealCity(scene, map, opts = {}) {
     }
 
     let fineCells = 0;
+    /* 一格的地形面。抽出来是为了把建成区排在前面：
+       建成区用铺装贴图，郊野用原来的地面贴图，靠索引分组切换，
+       不新增网格也不新增三角面。 */
+    const emitCell = (cx, cz, i, j) => {
+      const cell = cz * MAP_W + cx;
+      const bank = shore?.heightTiles.get(cell);
+      if (bank?.length === (BANK_SUBDIV + 1) ** 2) {
+        addBankCell(builder, cx, cz, bank, vertexColor);
+        fineCells++;
+        return;
+      }
+      if (shore && !bank && map.cells[cell] === CELL_WATER) {
+        const x = originX + (i + TERRAIN_SUBDIV * 0.5) * step;
+        const z = originZ + (j + TERRAIN_SUBDIV * 0.5) * step;
+        let submerged = shore.distance(x, z) > CELL * Math.SQRT1_2 && shore.containsWater(x, z);
+        for (let dz = 0; submerged && dz <= TERRAIN_SUBDIV; dz++) {
+          const row = (j + dz) * nx + i;
+          for (let dx = 0; dx <= TERRAIN_SUBDIV; dx++) submerged &&= heights[row + dx] < WATER_SURFACE_LIFT;
+        }
+        // The opaque river covers the entire cell at every viewing angle above the surface.
+        if (submerged) return;
+      }
+      for (let dz = 0; dz < TERRAIN_SUBDIV; dz++) {
+        for (let dx = 0; dx < TERRAIN_SUBDIV; dx++) {
+          const a = firstVertex + (j + dz) * nx + i + dx, b = a + 1, c = a + nx;
+          // The b–c diagonal is shared with the height query.
+          builder.triangle(a, c, b);
+          builder.triangle(b, c, c + 1);
+        }
+      }
+    };
+    if (detailed && craft.masks) {
+      // 第一遍：建成区（路网 + 建筑外扩一格）。
+      for (let cz = cy0; cz <= cy1; cz++) {
+        const j = (cz - cy0) * TERRAIN_SUBDIV;
+        for (let cx = cx0; cx <= cx1; cx++) {
+          const cell = cz * MAP_W + cx;
+          if (!craft.masks.developed[cell]) continue;
+          if (shore?.heightTiles.get(cell)?.length === (BANK_SUBDIV + 1) ** 2) continue;
+          emitCell(cx, cz, (cx - cx0) * TERRAIN_SUBDIV, j);
+        }
+        if ((j & 7) === 8 - TERRAIN_SUBDIV) yield;
+      }
+      builder.pavedEnd = builder.indexCount;
+      // 第二遍：其余地形。
+      for (let cz = cy0; cz <= cy1; cz++) {
+        const j = (cz - cy0) * TERRAIN_SUBDIV;
+        for (let cx = cx0; cx <= cx1; cx++) {
+          const cell = cz * MAP_W + cx;
+          if (craft.masks.developed[cell] && shore?.heightTiles.get(cell)?.length !== (BANK_SUBDIV + 1) ** 2) continue;
+          emitCell(cx, cz, (cx - cx0) * TERRAIN_SUBDIV, j);
+        }
+        if ((j & 7) === 8 - TERRAIN_SUBDIV) yield;
+      }
+      return;
+    }
     for (let cz = cy0; cz <= cy1; cz++) {
       const j = (cz - cy0) * TERRAIN_SUBDIV;
       for (let cx = cx0; cx <= cx1; cx++) {
-        const i = (cx - cx0) * TERRAIN_SUBDIV, cell = cz * MAP_W + cx;
-        const bank = shore?.heightTiles.get(cell);
-        if (bank?.length === (BANK_SUBDIV + 1) ** 2) {
-          addBankCell(builder, cx, cz, bank, vertexColor);
-          if ((++fineCells & 3) === 0) yield;
-          continue;
-        }
-        if (shore && !bank && map.cells[cell] === CELL_WATER) {
-          const x = originX + (i + TERRAIN_SUBDIV * 0.5) * step;
-          const z = originZ + (j + TERRAIN_SUBDIV * 0.5) * step;
-          let submerged = shore.distance(x, z) > CELL * Math.SQRT1_2 && shore.containsWater(x, z);
-          for (let dz = 0; submerged && dz <= TERRAIN_SUBDIV; dz++) {
-            const row = (j + dz) * nx + i;
-            for (let dx = 0; dx <= TERRAIN_SUBDIV; dx++) submerged &&= heights[row + dx] < WATER_SURFACE_LIFT;
-          }
-          // The opaque river covers the entire cell at every viewing angle above the surface.
-          if (submerged) continue;
-        }
-        for (let dz = 0; dz < TERRAIN_SUBDIV; dz++) {
-          for (let dx = 0; dx < TERRAIN_SUBDIV; dx++) {
-            const a = firstVertex + (j + dz) * nx + i + dx, b = a + 1, c = a + nx;
-            // The b–c diagonal is shared with the height query.
-            builder.triangle(a, c, b);
-            builder.triangle(b, c, c + 1);
-          }
-        }
+        emitCell(cx, cz, (cx - cx0) * TERRAIN_SUBDIV, j);
       }
       if ((j & 7) === 8 - TERRAIN_SUBDIV) yield;
     }
@@ -1559,12 +1778,12 @@ export function buildRealCity(scene, map, opts = {}) {
     }
   }
 
-  function addSidewalkRibbons(builder, a, b, roadWidth, walkWidth, colorHex) {
+  function addSidewalkRibbons(builder, a, b, roadWidth, walkWidth, colorHex, innerOffset = 0) {
     const dx = b[0] - a[0], dz = b[1] - a[1];
     const len = Math.hypot(dx, dz);
     if (len < 0.5) return;
     const nx = -dz / len, nz = dx / len;
-    const inner = roadWidth / 2, outer = inner + walkWidth;
+    const inner = roadWidth / 2 + innerOffset, outer = inner + walkWidth;
     const color = hexToLinear(colorHex);
     for (const side of [1, -1]) {
       const ax = a[0] + nx * inner * side, az = a[1] + nz * inner * side;
@@ -1594,10 +1813,9 @@ export function buildRealCity(scene, map, opts = {}) {
   function markAsphalt(builder, base, road, width) {
     if (!builder.paint || !road.highway || road.tunnel) return;
     const profiled = isStoryBridgeRoad(road);
-    const major = CENTER_LINE_ROADS.has(road.highway);
+    const style = profiled ? 4 : markingStyle(road, width);
+    if (style === null) return;
     const lanes = clamp(Math.round(Number(road.lanes) || 2), 1, 8);
-    if (width < 7 || (!major && lanes <= 2)) return;
-    const style = profiled ? 4 : road.oneway ? 3 : major ? 2 : 1;
     const decimeters = Math.round(width * 10);
     for (let i = base * 3; i < builder.count * 3; i += 3) {
       builder.paint[i] = decimeters;
@@ -1767,8 +1985,41 @@ export function buildRealCity(scene, map, opts = {}) {
   }
 
   /**
+   * 每一小段的地形语境：上坡侧在哪一边、江在哪一边、这段本身够不够陡。
+   * 只在需要这些信息的道路类型上计算，别给全城每段都算一遍岸线距离。
+   */
+  function pieceFlags(pa, pb, type) {
+    const flags = { uphillSide: 1, riverSide: 1, steep: false };
+    const needsSide = type === 'mountain_arterial' || type === 'old_town_ramp'
+      || type === 'riverside_highway' || type === 'tunnel_approach';
+    const needsRiver = type === 'riverside_highway' || type === 'riverside_path'
+      || type === 'cargo_quay';
+    const needsSteep = type === 'old_town_ramp' || type === 'stepped_street' || type === 'hill_path';
+    if (!needsSide && !needsRiver && !needsSteep) return flags;
+    const dx = pb[0] - pa[0], dz = pb[1] - pa[1];
+    const len = Math.hypot(dx, dz) || 1;
+    const nx = -dz / len, nz = dx / len;
+    const mx = (pa[0] + pb[0]) * 0.5, mz = (pa[1] + pb[1]) * 0.5;
+    if (needsSide) {
+      const hL = terrainHeightAtRaw(mx + nx * 6, mz + nz * 6);
+      const hR = terrainHeightAtRaw(mx - nx * 6, mz - nz * 6);
+      flags.uphillSide = hL >= hR ? 1 : -1;
+    }
+    if (needsRiver) {
+      const dL = shore?.distance(mx + nx * 9, mz + nz * 9) ?? RIVER_DISTANCE_SPAN;
+      const dR = shore?.distance(mx - nx * 9, mz - nz * 9) ?? RIVER_DISTANCE_SPAN;
+      flags.riverSide = dL <= dR ? 1 : -1;
+    }
+    if (needsSteep) {
+      const rise = Math.abs(terrainHeightAtRaw(pa[0], pa[1]) - terrainHeightAtRaw(pb[0], pb[1]));
+      flags.steep = rise / len > 0.12;
+    }
+    return flags;
+  }
+
+  /**
    * 斑马线 + 停止线。
-   * 每条进口道各画一幅，位置在路口外沿 width/2 + 2 m 处，
+   * 每条进口道各画一幅，位置在路口边界之外（leg.r 是进口道被裁到的距离），
    * 条形垂直于行进方向。这是「这里是路口」最省三角形也最有效的信号。
    */
   function addCrosswalks(builder, j) {
@@ -1782,7 +2033,8 @@ export function buildRealCity(scene, map, opts = {}) {
       const bars = Math.max(3, Math.min(11, Math.floor(span / 1.25)));
       const gapM = span / bars;
       const across = 2.6;                      // 沿行进方向的条带总宽
-      const dist = Math.max(4.2, leg.width * 0.5 + 2.0);
+      // 进口道被裁到路口边界（leg.r），斑马线必须落在裁切线之外，否则会浮在空地上
+      const dist = Math.max(4.2, (leg.r ?? (leg.width * 0.5 + 2)) + 1.3);
       const cx = j.x + dx * dist, cz = j.z + dz * dist;
       const bw = Math.min(0.55, gapM * 0.46);
       for (let k = 0; k < bars; k++) {
@@ -2221,22 +2473,21 @@ export function buildRealCity(scene, map, opts = {}) {
     };
   }
 
-  /** 到最近轨道中心线的距离（米）。轨道只有 2 条线，直接线性扫。 */
+  /** 到最近轨道中心线的距离（米）。
+   *
+   * 轨道点有一万多条，而每栋楼都要问一次 —— 逐段线性扫是 O(楼数 × 点数)，
+   * 实测占掉整城构建的 16% CPU。这里把线段按 120 m 的网格散列，
+   * 查询只看查询点周围三格，代价降到常数级。
+   */
   function railDistance(x, z) {
     let best = 9999;
-    for (const { tracks } of railNetwork) {
-      for (const { points } of tracks) {
-        for (let i = 1; i < points.length; i++) {
-          const a = points[i - 1], b = points[i];
-          const dx = b.x - a.x, dz = b.z - a.z;
-          const len2 = dx * dx + dz * dz;
-          if (len2 < 1e-6) continue;
-          let t = ((x - a.x) * dx + (z - a.z) * dz) / len2;
-          t = clamp(t, 0, 1);
-          const d = Math.hypot(x - (a.x + dx * t), z - (a.z + dz * t));
-          if (d < best) best = d;
-        }
-      }
+    for (const seg of railSegmentsNear(x, z)) {
+      const dx = seg.dx, dz = seg.dz;
+      const ox = x - seg.ax, oz = z - seg.az;
+      const t = clamp((ox * dx + oz * dz) / seg.len2, 0, 1);
+      const d = Math.hypot(ox - dx * t, oz - dz * t);
+      if (d < best) best = d;
+      if (best <= 0.5) return best;
     }
     return best;
   }
@@ -2865,8 +3116,10 @@ export function buildRealCity(scene, map, opts = {}) {
     if (site) yield* buildSite(site, builders);
     let work = 0;
     const roads = roadsByChunk.get(key) || [];
-    for (const { road, a, b, along, embankment, stair } of roads) {
+    for (const { road, a, b, along, embankment, stair, type } of roads) {
       if (stair) {
+        /* OSM 标了 steps 的真实梯坎由 hillside-stairs 系统负责（它按地形高差反推踏步）。
+           这一段直接跳过，道路类型配方不会再叠一层踏步，两套系统空间上互斥。 */
         addHillsideFlight(builders.ground, stair);
         addTrailShoulders(builders.prop, stair);
         if (++work % 24 === 0) yield;
@@ -2877,18 +3130,23 @@ export function buildRealCity(scene, map, opts = {}) {
         if (++work % 24 === 0) yield;
         continue;
       }
-      const width = roadWidth(road);
+      const recipe = ROAD_TYPE_BY_ID.get(type) || ROAD_TYPE_BY_ID.get('service_alley');
+      const width = roadWidthFor(road);
       const profiled = isStoryBridgeRoad(road);
       const heightAt = profiled
         ? (x, z) => storyBridgeHeightAt(map, x, z, sampleTerrainHeight, road.id) ?? terrainHeightAtRaw(x, z)
         : road.bridge ? bridgeHeightAt : terrainHeightAtRaw;
       const walk = profiled || road.bridge ? 0 : sidewalkWidth(road, width);
+      const trail = TRAIL_TYPES.has(type);
       // 一条 OSM 线段可能长过几百米：按 24 m 折点切开，路面/人行道才能贴住分级后的地形，
-      // 否则单块四边形会用两端高程插值，在坡上翘成浮板。
+      // 否则单块四边形会用两端高程插值，在坡上翘成浮板。梯坎街按 3 m 一段，才能起出真实踏步。
       const segLen = Math.hypot(b[0] - a[0], b[1] - a[1]);
-      const naturalPath = !road.bridge && !road.tunnel && TRAIL_SURFACES.has(road.highway);
+      const naturalPath = !road.bridge && !road.tunnel && trail;
       const byWater = naturalPath && (shore?.distance((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5) ?? RIVER_DISTANCE_SPAN) < 45;
-      const steps = road.bridge || road.tunnel ? 1 : Math.max(1, Math.ceil(segLen / (byWater ? 6 : 24)));
+      const pieceLen = type === 'stepped_street' || type === 'hill_path' ? 3 : 24;
+      const steps = road.bridge || road.tunnel ? 1 : Math.max(1, Math.ceil(segLen / (byWater ? 6 : pieceLen)));
+      const surfaceAt = (x, z) => heightAt(x, z) + ROAD_LIFT;
+      const groundAt = (x, z) => terrainHeightAtRaw(x, z);
       for (let k = 0; k < steps; k++) {
         const t0 = k / steps, t1 = (k + 1) / steps;
         const pa = [a[0] + (b[0] - a[0]) * t0, a[1] + (b[1] - a[1]) * t0];
@@ -2897,26 +3155,105 @@ export function buildRealCity(scene, map, opts = {}) {
           const x = (pa[0] + pb[0]) * 0.5, z = (pa[1] + pb[1]) * 0.5;
           const cell = cellIndexAtWorld(x, z);
           if (shore && (map.cells[cell] !== CELL_LAND || shore.fineCells.has(cell)) && shore.containsWater(x, z)) continue;
-          addRoadRibbon(builders.ground, pa, pb, road.widthMeters,
-            road.highway === 'track' || road.highway === 'path' ? '#85806e' : '#908b7c', 0.055, road, heightAt);
-          if (++work % 8 === 0) yield;
-          continue;
         }
-        // 人行道进 ground builder：地形贴图是细颗粒、无网格线的中性灰，
-        // 配浅混凝土顶点色就与粗糙的沥青分开；放进 road builder 会和车行道同材质。
-        if (walk) addSidewalkRibbons(builders.ground, pa, pb, width, walk, '#7c7f82');
-        /* 顶点色是沥青贴图的乘数：贴图本身已是中灰（≈#8f），
-           再乘 #efeee9 等于把路面拉到接近纯白（线性 0.86）——阳光下就是一片白楔子。
-           沥青用 0.52 的中灰压暗，桥面混凝土略亮一点。 */
-        addRoadRibbon(builders.road, pa, pb, width, road.bridge ? '#c2c5cb' : '#a19e96', ROAD_LIFT, road, heightAt, along + segLen * t0);
+        const flags = pieceFlags(pa, pb, type);
+        const ctx = {
+          road, type, width, walkWidth: walk, flags, builders,
+          a: pa, b: pb,
+          along: along + segLen * t0,
+          pieceLength: segLen / steps,
+          pavement(from, to, opts) {
+            const w = opts.width ?? width;
+            if (trail) {
+              addRoadRibbon(builders.ground, from, to, w, opts.tone, 0.055, road, heightAt);
+            } else {
+              addRoadRibbon(builders.road, from, to, w, opts.tone, ROAD_LIFT, road, heightAt, ctx.along);
+            }
+          },
+          sidewalk(from, to, opts) {
+            if (!opts.walk) return;
+            addSidewalkRibbons(builders.ground, from, to, opts.width, opts.walk, '#7c7f82', opts.offset || 0);
+          },
+          greenStrip(from, to, w) {
+            const c = { builder: builders.ground, surfaceAt, groundAt };
+            emitGreenStrip(c, from, to, w, 1);
+            emitGreenStrip(c, from, to, w, -1);
+          },
+          pathEdge(from, to, w) {
+            const c = { builder: builders.ground, surfaceAt, groundAt };
+            emitPathEdge(c, from, to, w, 1);
+            emitPathEdge(c, from, to, w, -1);
+          },
+          awning(from, to) {
+            /* 雨棚每 16 m 一座：位置由里程决定，同一条路每次生成都一样 */
+            const start = Math.floor(ctx.along / 16) * 16;
+            if (start < ctx.along - 1e-6 || start >= ctx.along + ctx.pieceLength) return;
+            const dx = to[0] - from[0], dz = to[1] - from[1];
+            const len = Math.hypot(dx, dz) || 1;
+            const ux = dx / len, uz = dz / len;
+            const off = width / 2 + 1.4;
+            emitAwning({ builder: builders.prop, surfaceAt },
+              from[0] - uz * off, from[1] + ux * off, ux, uz);
+          },
+          autoMedian(from, to) {
+            const plan = medianPlan(road, width);
+            if (!plan) return;
+            emitMedian({ builder: builders.road, surfaceAt }, from, to, plan);
+          },
+          curb(from, to, w) {
+            const c = { builder: builders.ground, surfaceAt, groundAt, walkRise: WALK_LIFT_LOCAL - ROAD_LIFT };
+            emitCurb(c, from, to, w, 1);
+            emitCurb(c, from, to, w, -1);
+          },
+          median(from, to, plan) {
+            emitMedian({ builder: builders.road, surfaceAt }, from, to, plan);
+          },
+          guardRail(from, to, offset, side) {
+            emitGuardRail({ builder: builders.prop, surfaceAt }, from, to, offset, side);
+          },
+          retainingWall(from, to, w, side) {
+            emitRetainingWall({ builder: builders.ground, surfaceAt, groundAt }, from, to, w, side);
+          },
+          steps(from, to, halfWidth) {
+            emitSteps({ builder: builders.ground, surfaceAt, groundAt }, from, to, halfWidth);
+          },
+          handrail(from, to, offset, height) {
+            emitHandrail({ builder: builders.prop, surfaceAt }, from, to, offset, height);
+          },
+          portalFrame(from, to, w, h) {
+            emitPortalFrame({ builder: builders.ground, surfaceAt }, from, to, w, h);
+          },
+          busStop(x, z, dx, dz) {
+            emitBusStop({ builder: builders.prop, surfaceAt }, x, z, dx, dz);
+          },
+          lightMast(from, to) {
+            /* 高杆灯每 45 m 一根：位置由里程决定，同一条路每次生成都一样 */
+            const start = Math.floor(ctx.along / 45) * 45;
+            if (start < ctx.along - 1e-6 || start >= ctx.along + ctx.pieceLength) return;
+            const dx = to[0] - from[0], dz = to[1] - from[1];
+            const len = Math.hypot(dx, dz) || 1;
+            const ux = dx / len, uz = dz / len;
+            const off = width / 2 + 1.4;
+            emitLightMast({ builder: builders.prop, surfaceAt },
+              from[0] - uz * off, from[1] + ux * off, ux, uz);
+          },
+        };
+        recipe.build(ctx);
         if (profiled) addStoryBridgeDetails(builders.prop, road, pa, pb, width, heightAt);
-        else addRetainingWall(builders.ground, pa, pb, width, walk, road);
+        else if (!trail) addRetainingWall(builders.ground, pa, pb, width, walk, road);
         if (++work % 8 === 0) yield;
       }
     }
-    // 路口：斑马线 + 停止线（画在真实岔口上，不是按固定周期撒）
+    // 路口：斑马线 + 停止线 + 路口连接面（进口道裁到路口边界后，中心补一块整体铺装）
     for (const j of junctionByChunk.get(key) || []) {
       addCrosswalks(builders.road, j);
+      if (j.face) {
+        emitJunctionFace({
+          builder: builders.road,
+          surfaceAt: (x, z) => terrainHeightAtRaw(x, z) + ROAD_LIFT,
+          tone: j.tone,
+        }, j.face);
+      }
       if (++work % 24 === 0) yield;
     }
     const trees = [];
@@ -2927,6 +3264,12 @@ export function buildRealCity(scene, map, opts = {}) {
     // 架空线：电线杆 + 两根带垂度的导线
     for (const p of polesByChunk.get(key) || []) {
       addPole(builders.prop, p);
+      if (++work % 24 === 0) yield;
+    }
+    // 候车亭：只在主干道上、且只在该路有名字（= 公交线路）时出现
+    for (const stop of busStopsByChunk.get(key) || []) {
+      emitBusStop({ builder: builders.prop, surfaceAt: (x, z) => terrainHeightAtRaw(x, z) + ROAD_LIFT },
+        stop.px, stop.pz, stop.ux, stop.uz);
       if (++work % 24 === 0) yield;
     }
     // 铁路：地面线铺道砟 + 钢轨，高架线出箱梁 + 支柱
@@ -2957,20 +3300,36 @@ export function buildRealCity(scene, map, opts = {}) {
       if (nearDetail) addArchetypeFeatures(builders.building, record);
       if (++work % 24 === 0) yield;
     }
+    /* 地形立体表达：挡墙 / 梯坎 / 台地 / 岸壁。
+       全部是叠在既有高度场之上的装饰几何，terrainHeightAt 的语义不变。 */
+    const craftOut = craft.chunkCraft(cx0, cy0, cx1, cy1, buildingsByChunk.get(key) || []);
+    for (const wall of craftOut.walls) appendCraftQuads(builders.ground, wall.quads);
+    for (const terrace of craftOut.terraces) appendCraftQuads(builders.ground, terrace.quads);
+    for (const bank of craftOut.banks) appendCraftQuads(builders.ground, bank.quads);
+    for (const flight of craftOut.stairs) {
+      addHillsideFlight(builders.ground, flight);
+      addTrailShoulders(builders.prop, flight);
+    }
     yield* collectLandcoverTrees(trees, key, WORLD_MIN_X + cx0 * CELL, WORLD_MIN_Z + cy0 * CELL,
       WORLD_MIN_X + (cx1 + 1) * CELL, WORLD_MIN_Z + (cy1 + 1) * CELL);
     yield* addBankDetails(builders.prop, key);
-    // 路灯：沿主干道每 70 m 一盏，只在当前块内
+// 路灯：按道路类型配置间距与高度，只在当前块内
     const lamps = [];
-    for (const { road, a, b } of roads) {
+    for (const { road, a, b, type, along } of roads) {
       if (++work % 48 === 0) yield;
-      if (road.tunnel || road.bridge || road.layer || !LAMP_ROADS.has(road.highway)) continue;
+      if (road.tunnel || road.bridge || road.layer) continue;
+      const recipe = ROAD_TYPE_BY_ID.get(type);
+      if (!recipe?.lamp) continue;
+      const spacing = recipe.lampSpacing || 70;
       const dx = b[0] - a[0], dz = b[1] - a[1];
       const len = Math.hypot(dx, dz);
-      if (len < 35) continue;
+      if (len < spacing * 0.5) continue;
       const nx = -dz / len, nz = dx / len;
-      for (let d = 20; d < len; d += 70) {
-        const setback = roadWidth(road) / 2 + 1.2;
+      /* 灯按「沿路里程」排布：圆角之后一条路被切成很多短段，
+         每段各自从头起算会在每个段头都立一盏灯。 */
+      const first = Math.ceil((along + spacing * 0.3) / spacing) * spacing - along;
+      for (let d = first; d < len; d += spacing) {
+        const setback = roadWidthFor(road) / 2 + 1.2;
         const x = a[0] + dx * (d / len) + nx * setback;
         const z = a[1] + dz * (d / len) + nz * setback;
         if (occHits(x, z, x, z, 0.3)) continue;
@@ -3015,7 +3374,7 @@ export function buildRealCity(scene, map, opts = {}) {
           const dx = b[0] - a[0], dz = b[1] - a[1];
           const len = Math.hypot(dx, dz);
           if (len < 1.2) continue;
-          const width = roadWidth(road);
+          const width = roadWidthFor(road);
           const segment = { a, ux: dx / len, uz: dz / len, len, halfWidth: width / 2, walk: sidewalkWidth(road, width) };
           const r = occRange(Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[0], b[0]), Math.max(a[1], b[1]));
           for (let ix = r.ix0; ix <= r.ix1; ix++) {
@@ -3434,5 +3793,6 @@ export function buildRealCity(scene, map, opts = {}) {
     streetDetail: { facade: {}, roof: 0, furniture: {} },
     traffic: { density: 0.6, spawnInterval: 2.4 },
     source: 'osm',
+    craftStats: { craft: craft.stats },
   };
 }

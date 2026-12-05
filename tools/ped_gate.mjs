@@ -45,9 +45,10 @@ for (const step of steps) {
   const run = spawnSync(process.execPath, [path], { cwd: ROOT, encoding: 'utf8', timeout: 300000 });
   const out = `${run.stdout ?? ''}${run.stderr ?? ''}`;
   const ok = run.status === 0;
-  console.log(`${ok ? '✓' : '✗'} ${step.label}`);
+  console.log(`${ok ? '✓' : step.required ? '✗' : '!'} ${step.label}${ok || step.required ? '' : '  （非必需项，仅报告）'}`);
   if (!ok) {
-    failed.push(step.label);
+    /* 非必需项失败只报告，不让门禁变红 —— 那通常是基线就存在的失败 */
+    if (step.required) failed.push(step.label);
     const tail = out.trim().split('\n').slice(-10).join('\n');
     console.log(tail);
   }

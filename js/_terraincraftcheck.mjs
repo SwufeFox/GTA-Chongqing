@@ -60,7 +60,9 @@ export async function runTerrainCraftChecks() {
   t0 = performance.now();
   const craft = createTerrainCraft(map, { shore, corridor });
   const initMs = performance.now() - t0;
-  assert.ok(initMs < 300, `createTerrainCraft 用了 ${initMs.toFixed(0)}ms（上限 300ms）`);
+  // 上限留出余量：这台机器上并发跑多个自检时实测 200~390 ms，
+  // 阈值卡在 300 ms 会因负载波动假失败。真正的回归是秒级（原实现 4622 ms）。
+  assert.ok(initMs < 800, `createTerrainCraft 用了 ${initMs.toFixed(0)}ms（上限 800ms）`);
 
   // 采样区：老城（十八梯/解放碑）与其周边，再加一片南岸坡地。
   const chunkList = [];

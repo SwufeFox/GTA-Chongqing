@@ -2116,7 +2116,58 @@ export function buildRealCity(scene, map, opts = {}) {
      这些信号决定房子长成什么样：临崖的吊脚楼、顺坡的退台民居、
      大跨低层的批发市场。坡度取楼四周的地形起伏（高差 / 跨度），
      离江用岸线距离，轨道距离量到最近的轨道中心线。
-     */
+     历史街区、公园、高架道路这类点位很多，逐栋线性扫太慢，
+     先按 64 m 网格打标，查询时只看周边几个格子。
+     ------------------------------------------------------------ */
+  /** 城市信号索引：历史街区 / 公园 / 高架道路。惰性构建，只建一次。 */
+  function contextIndex() {
+    if (buildingContext.index) return buildingContext.index;
+    const CELL = 64;
+    const historic = new Set();
+    const parks = new Set();
+    const elevated = new Set();
+    const key = (cx, cz) => `${cx},${cz}`;
+    const mark = (set, x, z, pad) => {
+      const cx = Math.floor(x / CELL), cz = Math.floor(z / CELL);
+      for (let dx = -pad; dx <= pad; dx++) {
+        for (let dz = -pad; dz <= pad; dz++) set.add(key(cx + dx, cz + dz));
+      }
+    };
+    // 老街核心：十八梯、解放碑、洪崖洞、朝天门一带，加上市里的历史点位
+    for (const anchor of map.storyAnchors || []) {
+      if (!/^(spawn|market|press|hq|club|hospital|safehouse|coastguard|police)$/.test(anchor.id)) continue;
+      mark(historic, anchor.x, anchor.z, 4);
+    }
+    for (const poi of map.pois || []) {
+      if (!/^historic/.test(poi.kind)) continue;
+      mark(historic, poi.x, poi.z, 0);
+    }
+    for (const patch of map.landcover || []) {
+      if (patch.kind !== 'leisure:park') continue;
+      for (const poly of patch.polygons || []) {
+        for (const p of poly.outer || []) mark(parks, p[0], p[1], 0);
+      }
+    }
+    for (const road of map.roads || []) {
+      if (!road.bridge) continue;
+      for (const p of road.centerline || []) mark(elevated, p[0], p[1], 1);
+    }
+    buildingContext.index = { cell: CELL, historic, parks, elevated };
+    return buildingContext.index;
+  }
+
+  /** 查询某个网格集合里是否有周边点位 */
+  function contextNear(index, name, x, z, radiusCells) {
+    const set = index[name];
+    const cx = Math.floor(x / index.cell), cz = Math.floor(z / index.cell);
+    for (let dx = -radiusCells; dx <= radiusCells; dx++) {
+      for (let dz = -radiusCells; dz <= radiusCells; dz++) {
+        if (set.has(`${cx + dx},${cz + dz}`)) return true;
+      }
+    }
+    return false;
+  }
+
   function buildingContext(building, bounds, groundBase, low, high, passage) {
     const cx = Math.floor((bounds.x0 + bounds.x1) * 0.5 - WORLD_MIN_X) / CELL;
     const cy = Math.floor((bounds.z0 + bounds.z1) * 0.5 - WORLD_MIN_Z) / CELL;
@@ -2127,6 +2178,28 @@ export function buildRealCity(scene, map, opts = {}) {
     const nearRiver = waterDist < 120;
     const aboveRiver = Math.max(0, groundBase - WATER_SURFACE_LIFT);
     const district = districtOf(map.dist, Math.floor(cx), Math.floor(cy));
+    const mx = (bounds.x0 + bounds.x1) * 0.5, mz = (bounds.z0 + bounds.z1) * 0.5;
+    const index = contextIndex();
+    // 山脊：四周的地面都比脚下低，楼就骑在一条脊上。
+    // 直接读高程栅格，避免逐点插值地形拖慢构建。
+    let onRidge = false;
+    const heights = map.terrain && map.terrain.heightsMeters;
+    const gw = map.grid ? map.grid.width : 0;
+    if (heights && gw) {
+      const cx = Math.floor((mx - WORLD_MIN_X) / CELL);
+      const cz = Math.floor((mz - WORLD_MIN_Z) / CELL);
+      const base = heights[cz * gw + cx];
+      if (Number.isFinite(base)) {
+        onRidge = true;
+        for (let i = 0; i < 8; i++) {
+          const a = (i / 8) * Math.PI * 2;
+          const sx = Math.floor((mx + Math.cos(a) * 48 - WORLD_MIN_X) / CELL);
+          const sz = Math.floor((mz + Math.sin(a) * 48 - WORLD_MIN_Z) / CELL);
+          const h = heights[sz * gw + sx];
+          if (!Number.isFinite(h) || h > base + 3) { onRidge = false; break; }
+        }
+      }
+    }
     return {
       slope,
       groundRelief: relief,
@@ -2136,8 +2209,15 @@ export function buildRealCity(scene, map, opts = {}) {
       districtId: district?.id ?? '',
       onSteepSlope: slope >= 0.32,
       terrace: Math.max(0, high - groundBase),
-      distanceToRail: railDistance((bounds.x0 + bounds.x1) * 0.5, (bounds.z0 + bounds.z1) * 0.5),
+      distanceToRail: railDistance(mx, mz),
       crossesRail: !!passage,
+      /* 补充信号：贴水的岸线、洪泛滩、山脊、老街核心、桥下、高架沿线、公园边 */
+      nearWaterEdge: waterDist < 30,
+      nearFloodPlain: aboveRiver < 12 && waterDist < 260,
+      onRidge,
+      nearHistoricCore: contextNear(index, 'historic', mx, mz, 4),
+      elevatedRoad: contextNear(index, 'elevated', mx, mz, 1),
+      nearPark: contextNear(index, 'parks', mx, mz, 2),
     };
   }
 
